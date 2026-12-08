@@ -90,6 +90,89 @@ def pm25_level_indicator(pm25_value):
     return info["label"], info["emoji"]
 
 
+def get_theme_palette(dark_mode: bool = False) -> dict:
+    """Return consistent color tokens for Light and Dark dashboard modes."""
+    if dark_mode:
+        return {
+            "bg_app": "#0b1120",
+            "bg_header": "rgba(11, 17, 32, 0.88)",
+            "bg_sidebar": "rgba(17, 24, 39, 0.92)",
+            "bg_card": "rgba(17, 24, 39, 0.90)",
+            "bg_card_solid": "#111827",
+            "bg_control": "#1e293b",
+            "bg_hover": "rgba(96, 165, 250, 0.12)",
+            "border_card": "rgba(51, 65, 85, 0.85)",
+            "border_subtle": "rgba(51, 65, 85, 0.65)",
+            "shadow_card": "0 8px 24px -4px rgba(0, 0, 0, 0.45), 0 2px 8px -2px rgba(0, 0, 0, 0.30)",
+            "shadow_hover": "0 16px 36px -6px rgba(59, 130, 246, 0.28), 0 4px 12px -2px rgba(0, 0, 0, 0.40)",
+            "text_primary": "#f1f5f9",
+            "text_secondary": "#e2e8f0",
+            "text_body": "#cbd5e1",
+            "text_muted": "#a8b8d0",
+            "accent": "#60a5fa",
+            "accent_soft": "rgba(96, 165, 250, 0.16)",
+            "hero_gradient": "linear-gradient(135deg, #1d4ed8 0%, #1e3a8a 55%, #0f172a 100%)",
+            "grid_color": "rgba(148, 163, 184, 0.14)",
+            "zero_line": "#64748b",
+            "mapbox_style": "carto-darkmatter",
+            "hotspot_ring": "rgba(251, 191, 36, 0.45)",
+            "band_fill": "rgba(96, 165, 250, 0.12)",
+            "fore_fill": "rgba(255, 112, 67, 0.12)",
+            "zone_warn": "rgba(255, 145, 0, 0.07)",
+            "zone_danger": "rgba(255, 23, 68, 0.08)",
+            "actual_line": "#60a5fa",
+            "forecast_line": "#ff8a65",
+            "shap_pos": "#f87171",
+            "shap_neg": "#4ade80",
+            "shap_banner_bg": "rgba(59, 130, 246, 0.14)",
+            "shap_banner_border": "#60a5fa",
+            "shap_banner_text": "#bfdbfe",
+            "gain_scale": ["#1d4ed8", "#60a5fa"],
+            "hover_bg": "#0f172a",
+            "scrollbar_track": "rgba(15, 23, 42, 0.7)",
+            "scrollbar_thumb": "rgba(100, 116, 139, 0.55)",
+        }
+    return {
+        "bg_app": "#f8fafc",
+        "bg_header": "rgba(248, 250, 252, 0.88)",
+        "bg_sidebar": "rgba(255, 255, 255, 0.85)",
+        "bg_card": "rgba(255, 255, 255, 0.88)",
+        "bg_card_solid": "#ffffff",
+        "bg_control": "#ffffff",
+        "bg_hover": "rgba(15, 98, 254, 0.04)",
+        "border_card": "rgba(226, 232, 240, 0.85)",
+        "border_subtle": "rgba(226, 232, 240, 0.80)",
+        "shadow_card": "0 4px 20px -2px rgba(148, 163, 184, 0.06), 0 2px 8px -1px rgba(148, 163, 184, 0.03)",
+        "shadow_hover": "0 16px 36px -6px rgba(15, 98, 254, 0.12), 0 4px 12px -2px rgba(15, 98, 254, 0.05)",
+        "text_primary": "#1e293b",
+        "text_secondary": "#334155",
+        "text_body": "#475569",
+        "text_muted": "#64748b",
+        "accent": "#0f62fe",
+        "accent_soft": "rgba(15, 98, 254, 0.08)",
+        "hero_gradient": "linear-gradient(135deg, #0f62fe 0%, #1d4ed8 50%, #1e40af 100%)",
+        "grid_color": "#f1f5f9",
+        "zero_line": "#94a3b8",
+        "mapbox_style": "carto-positron",
+        "hotspot_ring": "rgba(255, 160, 0, 0.30)",
+        "band_fill": "rgba(15, 98, 254, 0.05)",
+        "fore_fill": "rgba(255, 112, 67, 0.05)",
+        "zone_warn": "rgba(255, 145, 0, 0.03)",
+        "zone_danger": "rgba(255, 23, 68, 0.03)",
+        "actual_line": "#0f62fe",
+        "forecast_line": "#ff7043",
+        "shap_pos": "#ef5350",
+        "shap_neg": "#66bb6a",
+        "shap_banner_bg": "#e3f2fd",
+        "shap_banner_border": "#42a5f5",
+        "shap_banner_text": "#1565c0",
+        "gain_scale": ["#93c5fd", "#0f62fe"],
+        "hover_bg": "#ffffff",
+        "scrollbar_track": "rgba(241, 245, 249, 0.5)",
+        "scrollbar_thumb": "rgba(148, 163, 184, 0.4)",
+    }
+
+
 # ─── Feature Engineering ──────────────────────────────────────────────────────
 
 def build_province_features(
@@ -132,14 +215,20 @@ def build_province_features(
 
 # ─── Section 1: 7-Day Forecast ──────────────────────────────────────────────
 
-def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp = None) -> go.Figure:
+def plot_7day_forecast(
+    prov_data: pd.DataFrame,
+    province: str,
+    now: pd.Timestamp = None,
+    dark_mode: bool = False,
+) -> go.Figure:
     """
     Ultra-polished 7-Day Forecast Chart:
       - Smooth spline curves
       - Clean annotations and 'Now' indicator
       - Subtle confidence bands and grid
-      - Removed range slider for a cleaner look
+      - Theme-aware colors for light & dark mode
     """
+    pal = get_theme_palette(dark_mode)
     if now is None:
         now = pd.Timestamp.now().floor('h')
         
@@ -152,14 +241,14 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
     fig = go.Figure()
 
     # 1. Subtle Background Zones for Danger Levels
-    fig.add_hrect(y0=37.5, y1=75, fillcolor="rgba(255, 145, 0, 0.03)", line_width=0, layer="below")
-    fig.add_hrect(y0=75, y1=500, fillcolor="rgba(255, 23, 68, 0.03)", line_width=0, layer="below")
+    fig.add_hrect(y0=37.5, y1=75, fillcolor=pal["zone_warn"], line_width=0, layer="below")
+    fig.add_hrect(y0=75, y1=500, fillcolor=pal["zone_danger"], line_width=0, layer="below")
 
-    # 2. Historical Actual (Smooth Line - Premium Theme Blue)
+    # 2. Historical Actual (Smooth Line - Accent Blue)
     fig.add_trace(go.Scatter(
         x=hist["Datetime"], y=hist["PM25"],
         name="อดีต (Actual)",
-        line=dict(color="#0f62fe", width=3, shape='spline', smoothing=0.8),
+        line=dict(color=pal["actual_line"], width=3, shape='spline', smoothing=0.8),
         mode="lines",
         hovertemplate="<b>%{x|%d %b %H:%M}</b><br>PM2.5 จริง: %{y:.1f} µg/m³<extra></extra>"
     ))
@@ -172,7 +261,7 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
             x=pd.concat([fore["Datetime"], fore["Datetime"].iloc[::-1]]),
             y=pd.concat([upper, lower.iloc[::-1]]),
             fill='toself',
-            fillcolor='rgba(15, 98, 254, 0.05)',
+            fillcolor=pal["band_fill"],
             line=dict(color='rgba(255,255,255,0)', shape='spline', smoothing=0.8),
             hoverinfo="skip",
             showlegend=True,
@@ -183,9 +272,9 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
         fig.add_trace(go.Scatter(
             x=fore["Datetime"], y=fore["predicted"],
             name="พยากรณ์ (Forecast)",
-            line=dict(color="#ff7043", width=3.5, shape='spline', smoothing=0.8),
+            line=dict(color=pal["forecast_line"], width=3.5, shape='spline', smoothing=0.8),
             fill='tozeroy',
-            fillcolor='rgba(255, 112, 67, 0.05)',
+            fillcolor=pal["fore_fill"],
             mode="lines",
             hovertemplate="<b>%{x|%d %b %H:%M}</b><br>พยากรณ์: %{y:.1f} µg/m³<br><extra></extra>"
         ))
@@ -201,12 +290,12 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
             arrowhead=2,
             arrowsize=1,
             arrowwidth=2,
-            arrowcolor="#0f62fe",
+            arrowcolor=pal["accent"],
             ax=0,
             ay=-40,
-            font=dict(color="#0f62fe", size=12, family="Prompt, sans-serif"),
-            bgcolor="rgba(15, 98, 254, 0.08)",
-            bordercolor="#0f62fe",
+            font=dict(color=pal["accent"], size=12, family="Prompt, sans-serif"),
+            bgcolor=pal["accent_soft"],
+            bordercolor=pal["accent"],
             borderwidth=1,
             borderpad=4,
             opacity=0.95
@@ -217,7 +306,7 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
         type="line",
         x0=now, x1=now, y0=0, y1=1,
         xref="x", yref="paper",
-        line=dict(color="#64748b", width=2, dash="dash"),
+        line=dict(color=pal["text_muted"], width=2, dash="dash"),
     )
     fig.add_annotation(
         x=now, y=1,
@@ -225,7 +314,7 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
         text=" ปัจจุบัน",
         showarrow=False,
         xanchor="left", yanchor="top",
-        font=dict(color="#64748b", size=11, family="Prompt, sans-serif")
+        font=dict(color=pal["text_muted"], size=11, family="Prompt, sans-serif")
     )
 
     # 7. Threshold Lines
@@ -241,34 +330,39 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
     fig.update_layout(
         title=dict(
             text=f"แนวโน้มฝุ่น PM2.5 ล่วงหน้า 7 วัน — <b>{province}</b>",
-            font=dict(size=16, family="Prompt, 'Plus Jakarta Sans', sans-serif", color="#1e293b")
+            font=dict(size=16, family="Prompt, 'Plus Jakarta Sans', sans-serif", color=pal["text_primary"])
         ),
         xaxis=dict(
             title="",
             showgrid=True,
-            gridcolor="#f1f5f9",
+            gridcolor=pal["grid_color"],
             gridwidth=1,
             griddash="solid",
             showline=False,
             zeroline=False,
-            tickfont=dict(family="'Plus Jakarta Sans', 'Prompt', sans-serif", color="#64748b", size=11)
+            tickfont=dict(family="'Plus Jakarta Sans', 'Prompt', sans-serif", color=pal["text_muted"], size=11)
         ),
         yaxis=dict(
             title=dict(
                 text="ปริมาณฝุ่น PM2.5 (µg/m³)",
-                font=dict(family="Prompt, sans-serif", color="#64748b", size=12)
+                font=dict(family="Prompt, sans-serif", color=pal["text_muted"], size=12)
             ),
             showgrid=True,
-            gridcolor="#f1f5f9",
+            gridcolor=pal["grid_color"],
             gridwidth=1,
             showline=False,
             zeroline=False,
-            tickfont=dict(family="'Plus Jakarta Sans', sans-serif", color="#64748b", size=11),
+            tickfont=dict(family="'Plus Jakarta Sans', sans-serif", color=pal["text_muted"], size=11),
             range=[0, y_max]
         ),
         height=450,
         margin=dict(l=40, r=20, t=60, b=20),
         hovermode="x unified",
+        hoverlabel=dict(
+            bgcolor=pal["hover_bg"],
+            bordercolor=pal["border_card"],
+            font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+        ),
         legend=dict(
             orientation="h", 
             yanchor="bottom", 
@@ -276,11 +370,11 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
             xanchor="right", 
             x=1,
             bgcolor="rgba(0,0,0,0)",
-            font=dict(size=12, family="Prompt, sans-serif", color="#475569")
+            font=dict(size=12, family="Prompt, sans-serif", color=pal["text_body"])
         ),
         plot_bgcolor="rgba(0,0,0,0)",
         paper_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#1e293b")
+        font=dict(color=pal["text_primary"])
     )
 
     return fig
@@ -288,8 +382,14 @@ def plot_7day_forecast(prov_data: pd.DataFrame, province: str, now: pd.Timestamp
 
 # ─── Section 2: Alert System ──────────────────────────────────────────────────
 
-def render_alert_section(pm25_max: float, province: str, pm25_trend: float = 0.0):
+def render_alert_section(
+    pm25_max: float,
+    province: str,
+    pm25_trend: float = 0.0,
+    dark_mode: bool = False,
+):
     """Overall alert banner + 3 risk-group cards + 7-day calendar."""
+    pal        = get_theme_palette(dark_mode)
     info       = pm25_level_info(pm25_max)
     trend_icon = "📈" if pm25_trend > 2 else "📉" if pm25_trend < -2 else "➡️"
     trend_txt  = (
@@ -300,10 +400,10 @@ def render_alert_section(pm25_max: float, province: str, pm25_trend: float = 0.0
 
     st.markdown(
         clean_html(f"""
-        <div style="background: rgba(255, 255, 255, 0.85);
-                    border: 1px solid rgba(226, 232, 240, 0.8);
+        <div style="background: {pal['bg_card']};
+                    border: 1px solid {pal['border_card']};
                     border-left: 6px solid {info['color']};
-                    box-shadow: 0 10px 25px -5px rgba(148, 163, 184, 0.08), 0 4px 12px -2px rgba(148, 163, 184, 0.03);
+                    box-shadow: {pal['shadow_card']};
                     padding: 24px 28px;
                     border-radius: 16px;
                     margin-bottom: 28px;
@@ -316,17 +416,17 @@ def render_alert_section(pm25_max: float, province: str, pm25_trend: float = 0.0
             <h2 style="margin: 0; color: {info['color']}; font-family: 'Prompt', sans-serif; font-size: 20px; font-weight: 800; display: flex; align-items: center; gap: 8px;">
                {info['emoji']} {info['label']}
             </h2>
-            <p style="margin: 10px 0 0; color: #475569; font-size: 14px; font-weight: 500; line-height: 1.5;">
+            <p style="margin: 10px 0 0; color: {pal['text_body']}; font-size: 14px; font-weight: 500; line-height: 1.5;">
               ความเสี่ยงสูงสุดในอีก 7 วันข้างหน้า: 
-              <b style="color: {info['color']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {info['color']}12; padding: 2px 8px; border-radius: 6px;">{pm25_max:.1f} µg/m³</b>
-              &nbsp;|&nbsp; <span style="font-weight: 600; color: #334155; font-size: 13px;">{trend_txt}</span>
+              <b style="color: {info['color']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {info['color']}18; padding: 2px 8px; border-radius: 6px;">{pm25_max:.1f} µg/m³</b>
+              &nbsp;|&nbsp; <span style="font-weight: 600; color: {pal['text_secondary']}; font-size: 13px;">{trend_txt}</span>
             </p>
-            <div style="margin: 12px 0 0; color: #64748b; font-size: 13px; display: flex; align-items: center; gap: 10px;">
-              <span style="background: {info['color']}15; padding: 3px 10px; border-radius: 6px; font-weight: 700; color: {info['color']}; font-size: 11px; text-transform: uppercase;">คำแนะนำ</span>
-              <span style="color: #475569; font-weight: 500;">{info['advice']}</span>
+            <div style="margin: 12px 0 0; color: {pal['text_muted']}; font-size: 13px; display: flex; align-items: center; gap: 10px;">
+              <span style="background: {info['color']}18; padding: 3px 10px; border-radius: 6px; font-weight: 700; color: {info['color']}; font-size: 11px; text-transform: uppercase;">คำแนะนำ</span>
+              <span style="color: {pal['text_body']}; font-weight: 500;">{info['advice']}</span>
             </div>
           </div>
-          <div style="font-size: 52px; background: {info['color']}10; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; border-radius: 50%; opacity: 0.9; margin-left: 20px;">
+          <div style="font-size: 52px; background: {info['color']}14; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; border-radius: 50%; opacity: 0.9; margin-left: 20px;">
             {info['emoji']}
           </div>
         </div>
@@ -369,7 +469,7 @@ def render_alert_section(pm25_max: float, province: str, pm25_trend: float = 0.0
         border = "#ef4444" if g["alert"] else "#10b981"
         status = "⚠️ แจ้งเตือนระดับสูง" if g["alert"] else "✅ ปกติและปลอดภัย"
         li = "".join(
-            f"<li style='margin: 8px 0; color: #475569; font-size: 13px; line-height: 1.5; list-style-type: none; display: flex; align-items: flex-start; gap: 8px; font-weight: 500;'>"
+            f"<li style='margin: 8px 0; color: {pal['text_body']}; font-size: 13px; line-height: 1.5; list-style-type: none; display: flex; align-items: flex-start; gap: 8px; font-weight: 500;'>"
             f"<span style='color: {border}; font-size: 10px; margin-top: 1px;'>◆</span><span>{a}</span></li>"
             for a in g["actions"]
         )
@@ -378,10 +478,10 @@ def render_alert_section(pm25_max: float, province: str, pm25_trend: float = 0.0
                 clean_html(f"""
                 <div class="premium-card" style="border-top: 4px solid {border}; min-height: 200px; display: flex; flex-direction: column; justify-content: flex-start;">
                   <div style="margin-bottom: 12px;">
-                    <span style="background: {border}12; color: {border}; font-size: 10px; font-weight: 800;
+                    <span style="background: {border}18; color: {border}; font-size: 10px; font-weight: 800;
                                  padding: 4px 12px; border-radius: 9999px; display: inline-block; letter-spacing: 0.5px;">{status}</span>
                   </div>
-                  <b style="font-size: 15px; color: #1e293b; font-family: 'Prompt', sans-serif; font-weight: 700; margin-bottom: 6px; display: block;">{g["title"]}</b>
+                  <b style="font-size: 15px; color: {pal['text_primary']}; font-family: 'Prompt', sans-serif; font-weight: 700; margin-bottom: 6px; display: block;">{g["title"]}</b>
                   <ul style="padding: 0; margin: 6px 0 0; font-family: 'Prompt', sans-serif;">
                     {li}
                   </ul>
@@ -398,6 +498,7 @@ def plot_hotspot_priority_map(
     province: str,
     wind_deg: float = 0.0,
     top_n: int = 20,
+    dark_mode: bool = False,
 ) -> go.Figure:
     """
     Hotspot map with priority score:
@@ -406,6 +507,7 @@ def plot_hotspot_priority_map(
     High priority = intense fire + close to province + upwind position.
     Top-N hotspots are highlighted with yellow rings.
     """
+    pal = get_theme_palette(dark_mode)
     coords = PROVINCE_COORDS[province]
     cx, cy = coords["lat"], coords["lon"]
 
@@ -414,23 +516,26 @@ def plot_hotspot_priority_map(
         fig.add_trace(go.Scattermapbox(
             lat=[cx], lon=[cy],
             mode="markers+text",
-            marker=dict(size=14, color="#0f62fe"),
+            marker=dict(size=14, color=pal["accent"]),
             text=[f"📍 {province}"],
             textposition="bottom right",
-            textfont=dict(color="#1e293b", size=13, family="Prompt, sans-serif"),
+            textfont=dict(color=pal["text_primary"], size=13, family="Prompt, sans-serif"),
             name=province,
         ))
         fig.update_layout(
-            title=f"🗺️ แผนที่จุดความร้อน & ลำดับความสำคัญ — {province} (ไม่พบจุดความร้อน)",
+            title=dict(
+                text=f"🗺️ แผนที่จุดความร้อน & ลำดับความสำคัญ — {province} (ไม่พบจุดความร้อน)",
+                font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+            ),
             mapbox=dict(
-                style="carto-positron",
+                style=pal["mapbox_style"],
                 center={"lat": cx, "lon": cy},
                 zoom=6,
             ),
             height=540,
             paper_bgcolor="rgba(0,0,0,0)",
-            font=dict(color="#1e293b", family="Prompt, sans-serif"),
-            legend=dict(orientation="h", y=-0.06, font=dict(family="Prompt, sans-serif")),
+            font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+            legend=dict(orientation="h", y=-0.06, font=dict(family="Prompt, sans-serif", color=pal["text_body"])),
         )
         return fig
 
@@ -471,7 +576,7 @@ def plot_hotspot_priority_map(
         size_max=18,
         zoom=6,
         center={"lat": cx, "lon": cy},
-        mapbox_style="carto-positron",
+        mapbox_style=pal["mapbox_style"],
         hover_data={
             "latitude": False, "longitude": False,
             "priority_score": ":.3f", "frp": ":.1f", "distance_km": ":.0f",
@@ -487,7 +592,7 @@ def plot_hotspot_priority_map(
     fig.add_trace(go.Scattermapbox(
         lat=top["latitude"], lon=top["longitude"],
         mode="markers",
-        marker=dict(size=22, color="rgba(255,160,0,0.3)"),
+        marker=dict(size=22, color=pal["hotspot_ring"]),
         name=f"🎯 Top {top_n} เป้าหมายดับไฟ",
         hoverinfo="skip",
     ))
@@ -496,23 +601,25 @@ def plot_hotspot_priority_map(
     fig.add_trace(go.Scattermapbox(
         lat=[cx], lon=[cy],
         mode="markers+text",
-        marker=dict(size=14, color="#0f62fe"),
+        marker=dict(size=14, color=pal["accent"]),
         text=[f"📍 {province}"],
         textposition="bottom right",
-        textfont=dict(color="#1e293b", size=13, family="Prompt, sans-serif"),
+        textfont=dict(color=pal["text_primary"], size=13, family="Prompt, sans-serif"),
         name=province,
     ))
 
     fig.update_layout(
         height=540,
         paper_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#1e293b", family="Prompt, sans-serif"),
-        legend=dict(orientation="h", y=-0.06, font=dict(family="Prompt, sans-serif")),
+        font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+        title=dict(font=dict(color=pal["text_primary"], family="Prompt, sans-serif")),
+        legend=dict(orientation="h", y=-0.06, font=dict(family="Prompt, sans-serif", color=pal["text_body"])),
         coloraxis_colorbar=dict(
             title=dict(
                 text="Priority",
-                font=dict(family="Prompt, sans-serif")
+                font=dict(family="Prompt, sans-serif", color=pal["text_primary"])
             ),
+            tickfont=dict(color=pal["text_muted"]),
             thickness=12
         ),
     )
@@ -580,12 +687,14 @@ def plot_shap_waterfall(
     precomputed_shap: pd.DataFrame = None,
     province: str = None,
     target_datetime: str | pd.Timestamp | None = None,
+    dark_mode: bool = False,
 ) -> go.Figure | None:
     """
     SHAP waterfall bar chart for the explained forecast row.
     Red bars = features pushing PM2.5 higher.
     Green bars = features pushing PM2.5 lower.
     """
+    pal = get_theme_palette(dark_mode)
     sv = None
     base_val = 0.0
     final_pred = 0.0
@@ -640,7 +749,7 @@ def plot_shap_waterfall(
             if pd.notna(parsed_target):
                 explained_dt_str = f"{pd.Timestamp(parsed_target).strftime('%d %b %Y %H:%M')} ICT"
 
-    colors = ["#ef5350" if v > 0 else "#66bb6a" for v in feat_df["shap"]]
+    colors = [pal["shap_pos"] if v > 0 else pal["shap_neg"] for v in feat_df["shap"]]
     labels = [
         FEATURE_DISPLAY_NAMES.get(r["feature"], r["feature"])
         + f" ({r['value']:.1f})"
@@ -653,13 +762,29 @@ def plot_shap_waterfall(
         marker_color=colors,
         text=[f"{v:+.2f}" for v in feat_df["shap"]],
         textposition="outside",
+        cliponaxis=False,
+        textfont=dict(color=pal["text_secondary"]),
         hovertemplate="%{y}<br>SHAP: %{x:+.2f} µg/m³<extra></extra>",
     ))
-    fig.add_vline(x=0, line_color="#94a3b8", line_width=1.5)
+    fig.add_vline(x=0, line_color=pal["zero_line"], line_width=1.5)
 
     subtitle = f"Base = {base_val:.1f} | แดง = เพิ่มฝุ่น | เขียว = ลดฝุ่น"
     if explained_dt_str:
         subtitle = f"เวลาพยากรณ์: {explained_dt_str} | {subtitle}"
+
+    shap_vals = pd.to_numeric(feat_df["shap"], errors="coerce").fillna(0.0)
+    min_shap = float(shap_vals.min()) if len(shap_vals) else 0.0
+    max_shap = float(shap_vals.max()) if len(shap_vals) else 0.0
+    max_abs = max(abs(min_shap), abs(max_shap), 0.5)
+    pad_right = max(max_abs * 0.25, 0.7) if max_shap > 0 else max_abs * 0.05
+    x_max = max(0.0, max_shap) + pad_right
+    if min_shap < 0:
+        right_extent = x_max - min_shap
+        pad_left = max(0.45 * right_extent, max_abs * 0.35, 1.2)
+        x_min = min_shap - pad_left
+    else:
+        x_min = 0.0
+    x_range = [x_min, x_max]
 
     fig.update_layout(
         title=dict(
@@ -667,29 +792,42 @@ def plot_shap_waterfall(
                 f"SHAP Waterfall — โมเดลพยากรณ์ <b>{final_pred:.1f} µg/m³</b>"
                 f"<br><sup>{subtitle}</sup>"
             ),
-            font=dict(size=14, family="Prompt, sans-serif", color="#1e293b"),
+            font=dict(size=14, family="Prompt, sans-serif", color=pal["text_primary"]),
         ),
         xaxis=dict(
             title=dict(
                 text="SHAP Value (µg/m³)",
-                font=dict(family="Prompt, sans-serif", color="#64748b", size=12)
+                font=dict(family="Prompt, sans-serif", color=pal["text_muted"], size=12)
             ),
-            tickfont=dict(family="Inter, sans-serif", color="#64748b")
+            range=x_range,
+            gridcolor=pal["grid_color"],
+            tickfont=dict(family="Inter, sans-serif", color=pal["text_muted"])
         ),
         yaxis=dict(
             autorange="reversed",
-            tickfont=dict(family="Prompt, sans-serif", color="#1e293b", size=11)
+            automargin=True,
+            tickfont=dict(family="Prompt, sans-serif", color=pal["text_primary"], size=11)
         ),
         height=480,
         plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#1e293b"),
-        margin=dict(l=240, r=60),
+        font=dict(color=pal["text_primary"]),
+        hoverlabel=dict(
+            bgcolor=pal["hover_bg"],
+            bordercolor=pal["border_card"],
+            font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+        ),
+        margin=dict(l=170, r=45),
     )
     return fig
 
 
-def plot_feature_importance(model, feature_names: list) -> go.Figure:
+def plot_feature_importance(
+    model,
+    feature_names: list,
+    dark_mode: bool = False,
+) -> go.Figure:
     """Global feature importance bar chart (XGBoost Gain)."""
+    pal = get_theme_palette(dark_mode)
     imp = (
         pd.DataFrame({"feature": feature_names,
                       "importance": model.feature_importances_})
@@ -700,18 +838,30 @@ def plot_feature_importance(model, feature_names: list) -> go.Figure:
     )
     fig = px.bar(
         imp, x="importance", y="display", orientation="h",
-        color="importance", color_continuous_scale=["#93c5fd", "#0f62fe"],
+        color="importance", color_continuous_scale=pal["gain_scale"],
         labels={"importance": "Importance (Gain)", "display": "Feature"},
         title="📊 Global Feature Importance — Top 20 (XGBoost Gain)",
     )
     fig.update_layout(
         plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
-        font=dict(color="#1e293b", family="Prompt, sans-serif"), height=520,
+        font=dict(color=pal["text_primary"], family="Prompt, sans-serif"), height=520,
         title=dict(
-            font=dict(size=14, color="#1e293b", family="Prompt, sans-serif")
+            font=dict(size=14, color=pal["text_primary"], family="Prompt, sans-serif")
         ),
-        xaxis=dict(tickfont=dict(family="Inter, sans-serif", color="#64748b")),
-        yaxis=dict(tickfont=dict(family="Prompt, sans-serif", color="#1e293b", size=11)),
+        xaxis=dict(
+            gridcolor=pal["grid_color"],
+            tickfont=dict(family="Inter, sans-serif", color=pal["text_muted"]),
+            title_font=dict(color=pal["text_muted"]),
+        ),
+        yaxis=dict(
+            tickfont=dict(family="Prompt, sans-serif", color=pal["text_primary"], size=11),
+            title_font=dict(color=pal["text_muted"]),
+        ),
+        hoverlabel=dict(
+            bgcolor=pal["hover_bg"],
+            bordercolor=pal["border_card"],
+            font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+        ),
         showlegend=False, coloraxis_showscale=False,
     )
     return fig
@@ -790,10 +940,16 @@ def get_shap_summary_html(
     )
 
 
-def render_province_overview(all_data: pd.DataFrame, now: pd.Timestamp):
+def render_province_overview(
+    all_data: pd.DataFrame,
+    now: pd.Timestamp,
+    dark_mode: bool = False,
+):
     """
     Render 8-province ranking cards based on max predicted PM2.5 in next 24h.
     """
+    pal = get_theme_palette(dark_mode)
+
     # 1. Prepare data
     pred_rows = (
         all_data[all_data["is_predicted"] == True]
@@ -845,16 +1001,16 @@ def render_province_overview(all_data: pd.DataFrame, now: pd.Timestamp):
         with cols[i % 4]:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-top: 4px solid {info['color']}; text-align: center; margin-bottom: 12px; min-height: 200px; padding: 20px 16px; backdrop-filter: blur(10px); background: rgba(255,255,255,0.85);">
-                  <h4 style="margin: 0 0 4px; color: #1e293b; font-size: 16px; font-weight: 750; font-family: 'Prompt', sans-serif;">📍 {prov}</h4>
+                <div class="premium-card" style="border-top: 4px solid {info['color']}; text-align: center; margin-bottom: 12px; min-height: 200px; padding: 20px 16px; backdrop-filter: blur(10px); background: {pal['bg_card']};">
+                  <h4 style="margin: 0 0 4px; color: {pal['text_primary']}; font-size: 16px; font-weight: 750; font-family: 'Prompt', sans-serif;">📍 {prov}</h4>
                   <div style="font-size: 30px; margin: 8px 0; line-height: 1;">{info["emoji"]}</div>
-                  <div style="font-size: 12px; color: #64748b; margin-bottom: 6px; font-family: 'Prompt', sans-serif;">
-                    ปัจจุบัน: <b style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #334155;">{curr_val:.1f}</b> µg/m³
+                  <div style="font-size: 12px; color: {pal['text_muted']}; margin-bottom: 6px; font-family: 'Prompt', sans-serif;">
+                    ปัจจุบัน: <b style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: {pal['text_secondary']};">{curr_val:.1f}</b> µg/m³
                   </div>
-                  <div style="font-size: 13px; color: #475569; font-weight: 600; margin-bottom: 8px; font-family: 'Prompt', sans-serif;">
+                  <div style="font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 8px; font-family: 'Prompt', sans-serif;">
                     พยากรณ์สูงสุด: <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 15px;">{pred_max:.1f}</span>
                   </div>
-                  <div style="font-size: 10px; color: {info['color']}; font-weight: 800; background: {info['color']}12; padding: 3px 10px; border-radius: 9999px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {info['color']}20;">
+                  <div style="font-size: 10px; color: {info['color']}; font-weight: 800; background: {info['color']}18; padding: 3px 10px; border-radius: 9999px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {info['color']}28;">
                     {info["label"]}
                   </div>
                 </div>

@@ -20,6 +20,7 @@ from components import (
     PROVINCE_COORDS,
     clean_html,
     get_shap_summary_html,
+    get_theme_palette,
     plot_7day_forecast,
     plot_feature_importance,
     plot_hotspot_priority_map,
@@ -44,118 +45,355 @@ st.set_page_config(
 
 ROOT = Path(__file__).parent.parent
 
+
+def _detect_native_dark_mode() -> bool:
+    """Safely detect Streamlit's active client theme ('dark' vs 'light')."""
+    try:
+        theme_obj = getattr(st.context, "theme", None)
+        theme_type = getattr(theme_obj, "type", None)
+        if theme_type is None and isinstance(theme_obj, dict):
+            theme_type = theme_obj.get("type")
+        return str(theme_type).lower() == "dark"
+    except Exception:
+        return False
+
+
+def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> None:
+    """Inject theme-aware CSS tokens and component overrides."""
+    df_css = ""
+    if invert_dataframe:
+        df_css = """
+        [data-testid="stDataFrame"] {
+            filter: invert(0.91) hue-rotate(180deg);
+            border-radius: 12px;
+            overflow: hidden;
+        }
+        """
+
+    control_css = ""
+    if dark_mode:
+        control_css = f"""
+        header[data-testid="stHeader"], [data-testid="stToolbar"] {{
+            color: {pal['text_primary']} !important;
+        }}
+        header[data-testid="stHeader"] button,
+        header[data-testid="stHeader"] svg {{
+            color: {pal['text_primary']} !important;
+            fill: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSidebar"] h1,
+        [data-testid="stSidebar"] h2,
+        [data-testid="stSidebar"] h3,
+        [data-testid="stSidebar"] p,
+        [data-testid="stSidebar"] label,
+        [data-testid="stSidebar"] .stMarkdown {{
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{
+            color: {pal['text_muted']} !important;
+        }}
+        .stHeading h1, .stHeading h2, .stHeading h3, .stHeading h4,
+        [data-testid="stWidgetLabel"] p,
+        [data-testid="stMetricValue"],
+        [data-testid="stMetricLabel"] p {{
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stCaptionContainer"] p {{
+            color: {pal['text_muted']} !important;
+        }}
+        /* Selectbox & NumberInput dark surfaces (React Aria + BaseWeb fallback) */
+        [data-testid="stSelectbox"] [role="group"],
+        [data-testid="stSelectbox"] .react-aria-ComboBox > div,
+        div[data-baseweb="select"],
+        div[data-baseweb="select"] > div,
+        div[data-baseweb="select"] > div > div,
+        div[data-baseweb="base-input"],
+        div[data-baseweb="base-input"] > div,
+        [data-testid="stNumberInput"] > div,
+        [data-testid="stNumberInput"] > div > div,
+        [data-testid="stNumberInput"] button {{
+            background: {pal['bg_control']} !important;
+            background-color: {pal['bg_control']} !important;
+            background-image: none !important;
+            color: {pal['text_primary']} !important;
+            border-color: {pal['border_card']} !important;
+        }}
+        [data-testid="stSelectbox"] input[role="combobox"],
+        [data-testid="stSelectbox"] button[aria-label="Open"] {{
+            background: transparent !important;
+            background-color: transparent !important;
+            color: {pal['text_primary']} !important;
+            -webkit-text-fill-color: {pal['text_primary']} !important;
+            caret-color: {pal['text_primary']} !important;
+        }}
+        div[data-baseweb="base-input"] input,
+        [data-testid="stNumberInput"] input {{
+            background-color: {pal['bg_control']} !important;
+            color: {pal['text_primary']} !important;
+            -webkit-text-fill-color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSelectbox"] svg,
+        div[data-baseweb="select"] span,
+        div[data-baseweb="select"] div,
+        div[data-baseweb="select"] svg,
+        [data-testid="stNumberInput"] svg {{
+            color: {pal['text_primary']} !important;
+            fill: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSelectboxVirtualDropdown"],
+        [data-testid="stSelectboxVirtualDropdown"] [role="listbox"],
+        [data-baseweb="popover"],
+        ul[data-baseweb="menu"],
+        ul[data-baseweb="menu"] > div {{
+            background: {pal['bg_card_solid']} !important;
+            background-color: {pal['bg_card_solid']} !important;
+            border: 1px solid {pal['border_card']} !important;
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"],
+        ul[data-baseweb="menu"] li,
+        ul[data-baseweb="menu"] li span {{
+            background-color: {pal['bg_card_solid']} !important;
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"] [data-item-hl] {{
+            background-color: transparent !important;
+            color: inherit !important;
+        }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"]:hover,
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"][data-focused="true"],
+        ul[data-baseweb="menu"] li:hover {{
+            background-color: {pal['bg_hover']} !important;
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"][data-selected="true"],
+        [data-testid="stSelectboxVirtualDropdown"] [role="option"][aria-selected="true"] {{
+            background-color: {pal['bg_hover']} !important;
+            color: {pal['accent']} !important;
+            font-weight: 600 !important;
+        }}
+        /* Tab list scroll buttons (clear Streamlit's white linear-gradient overlay) */
+        .stTabs [data-testid="stTabsScrollLeft"],
+        .stTabs [data-testid="stTabsScrollRight"],
+        .stTabs button[aria-label*="Scroll"],
+        .stTabs [data-testid="stBaseButton-headerNoPadding"] {{
+            background: {pal['bg_control']} !important;
+            background-color: {pal['bg_control']} !important;
+            background-image: none !important;
+            color: {pal['text_primary']} !important;
+            border: 1px solid {pal['border_card']} !important;
+            border-radius: 8px !important;
+            box-shadow: 0 2px 8px rgba(2, 6, 23, 0.55) !important;
+        }}
+        .stTabs [data-testid="stTabsScrollLeft"]::before,
+        .stTabs [data-testid="stTabsScrollLeft"]::after,
+        .stTabs [data-testid="stTabsScrollRight"]::before,
+        .stTabs [data-testid="stTabsScrollRight"]::after,
+        .stTabs button[aria-label*="Scroll"]::before,
+        .stTabs button[aria-label*="Scroll"]::after {{
+            background: transparent !important;
+            background-image: none !important;
+        }}
+        .stTabs [data-testid="stTabsScrollLeft"] svg,
+        .stTabs [data-testid="stTabsScrollRight"] svg,
+        .stTabs button[aria-label*="Scroll"] svg {{
+            fill: {pal['text_primary']} !important;
+            color: {pal['text_primary']} !important;
+        }}
+        button[kind="secondary"],
+        [data-testid="stBaseButton-secondary"] {{
+            background-color: {pal['bg_control']} !important;
+            color: {pal['text_primary']} !important;
+            border: 1px solid {pal['border_card']} !important;
+        }}
+        button[kind="secondary"]:hover,
+        [data-testid="stBaseButton-secondary"]:hover {{
+            border-color: {pal['accent']} !important;
+            color: {pal['accent']} !important;
+        }}
+        [data-testid="stExpander"] {{
+            background-color: {pal['bg_card_solid']} !important;
+            border: 1px solid {pal['border_card']} !important;
+            border-radius: 12px !important;
+        }}
+        [data-testid="stExpander"] summary,
+        [data-testid="stExpander"] summary p {{
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stAlert"] {{
+            background-color: {pal['bg_card_solid']} !important;
+            border: 1px solid {pal['border_card']} !important;
+            color: {pal['text_secondary']} !important;
+        }}
+        [data-testid="stAlert"] p {{
+            color: {pal['text_secondary']} !important;
+        }}
+        hr {{
+            border-color: {pal['border_subtle']} !important;
+        }}
+        """
+
+    st.markdown(
+        f"""
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Prompt:wght@300;400;500;600;700;800&display=swap');
+
+        /* Apply Font & Base Surfaces Globally */
+        html, body, .stApp, [data-testid="stAppViewContainer"] {{
+            font-family: 'Prompt', 'Plus Jakarta Sans', sans-serif !important;
+            background-color: {pal['bg_app']} !important;
+            color: {pal['text_primary']} !important;
+        }}
+        [data-testid="stHeader"] {{
+            background-color: {pal['bg_header']} !important;
+            backdrop-filter: blur(8px);
+        }}
+        .stMarkdown, p, h1, h2, h3, h4, h5, h6 {{
+            font-family: 'Prompt', 'Plus Jakarta Sans', sans-serif !important;
+        }}
+
+        /* Modern Scrollbars */
+        ::-webkit-scrollbar {{
+            width: 8px;
+            height: 8px;
+        }}
+        ::-webkit-scrollbar-track {{
+            background: {pal['scrollbar_track']};
+            border-radius: 9999px;
+        }}
+        ::-webkit-scrollbar-thumb {{
+            background: {pal['scrollbar_thumb']};
+            border-radius: 9999px;
+            border: 2px solid transparent;
+            background-clip: padding-box;
+        }}
+        ::-webkit-scrollbar-thumb:hover {{
+            background: {pal['text_muted']};
+            border: 2px solid transparent;
+            background-clip: padding-box;
+        }}
+
+        /* Clean custom sidebar style */
+        [data-testid="stSidebar"] {{
+            background-color: {pal['bg_sidebar']} !important;
+            border-right: 1px solid {pal['border_subtle']} !important;
+            backdrop-filter: blur(10px);
+        }}
+
+        /* Elegant tabs override */
+        .stTabs [data-baseweb="tab-list"] {{
+            gap: 12px !important;
+            border-bottom: 2px solid {pal['border_subtle']} !important;
+            background-color: transparent !important;
+            padding-top: 8px;
+        }}
+        .stTabs [data-baseweb="tab"] {{
+            font-family: 'Prompt', 'Plus Jakarta Sans', sans-serif !important;
+            font-size: 15px !important;
+            font-weight: 600 !important;
+            color: {pal['text_muted']} !important;
+            background-color: transparent !important;
+            border-radius: 10px 10px 0px 0px !important;
+            padding: 12px 20px !important;
+            border: none !important;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1) !important;
+            margin-bottom: -2px !important;
+        }}
+        .stTabs [data-baseweb="tab"]:hover {{
+            color: {pal['accent']} !important;
+            background-color: {pal['bg_hover']} !important;
+        }}
+        .stTabs [data-baseweb="tab"][aria-selected="true"] {{
+            color: {pal['accent']} !important;
+            background-color: {pal['accent_soft']} !important;
+            border-bottom: 3px solid {pal['accent']} !important;
+        }}
+
+        /* Calendar scroll list */
+        .cal-grid {{
+            display: flex;
+            overflow-x: auto;
+            gap: 16px;
+            padding: 8px 4px 16px 4px;
+            scroll-behavior: smooth;
+        }}
+        .cal-item {{
+            min-width: 125px;
+            flex: 0 0 auto;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }}
+        .cal-item:hover {{
+            transform: translateY(-6px);
+            box-shadow: {pal['shadow_hover']} !important;
+            border-color: {pal['accent']} !important;
+        }}
+
+        /* Premium Cards base style */
+        .premium-card {{
+            background: {pal['bg_card_solid']};
+            border: 1px solid {pal['border_card']};
+            border-radius: 16px;
+            padding: 22px 24px;
+            box-shadow: {pal['shadow_card']};
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            min-height: 145px;
+            position: relative;
+            overflow: hidden;
+        }}
+        .premium-card:hover {{
+            transform: translateY(-5px);
+            box-shadow: {pal['shadow_hover']};
+            border-color: {pal['accent']};
+        }}
+        {control_css}
+        {df_css}
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def _style_plotly_fig(fig: go.Figure, pal: dict) -> go.Figure:
+    """Apply consistent theme-aware colors to Tab 5 Plotly charts."""
+    fig.update_layout(
+        plot_bgcolor="rgba(0,0,0,0)",
+        paper_bgcolor="rgba(0,0,0,0)",
+        font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+        title=dict(font=dict(color=pal["text_primary"], family="Prompt, sans-serif")),
+        legend=dict(
+            font=dict(color=pal["text_body"], family="Prompt, sans-serif"),
+            title=dict(font=dict(color=pal["text_body"], family="Prompt, sans-serif")),
+        ),
+        hoverlabel=dict(
+            bgcolor=pal["hover_bg"],
+            bordercolor=pal["border_card"],
+            font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
+        ),
+    )
+    fig.update_xaxes(
+        gridcolor=pal["grid_color"],
+        tickfont=dict(color=pal["text_muted"]),
+        title_font=dict(color=pal["text_muted"]),
+    )
+    fig.update_yaxes(
+        gridcolor=pal["grid_color"],
+        tickfont=dict(color=pal["text_muted"]),
+        title_font=dict(color=pal["text_muted"]),
+    )
+    return fig
+
+
 # ─── Session State ───────────────────────────────────────────────────────────
 if "selected_province" not in st.session_state:
     st.session_state["selected_province"] = "Chiang Mai"
 
-# ─── CSS Overrides ────────────────────────────────────────────────────────────
-st.markdown(
-    """
-    <style>
-    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Prompt:wght@300;400;500;600;700;800&display=swap');
-    
-    /* Apply Font Globally */
-    html, body, [data-testid="stAppViewContainer"], .stApp, .stMarkdown, p, h1, h2, h3, h4, h5, h6 {
-        font-family: 'Prompt', 'Plus Jakarta Sans', sans-serif !important;
-    }
-    
-    /* Modern Scrollbars */
-    ::-webkit-scrollbar {
-        width: 8px;
-        height: 8px;
-    }
-    ::-webkit-scrollbar-track {
-        background: rgba(241, 245, 249, 0.5);
-        border-radius: 9999px;
-    }
-    ::-webkit-scrollbar-thumb {
-        background: rgba(148, 163, 184, 0.4);
-        border-radius: 9999px;
-        border: 2px solid transparent;
-        background-clip: padding-box;
-    }
-    ::-webkit-scrollbar-thumb:hover {
-        background: rgba(100, 116, 139, 0.6);
-        border: 2px solid transparent;
-        background-clip: padding-box;
-    }
-    
-    /* Clean custom sidebar style */
-    [data-testid="stSidebar"] {
-        background-color: rgba(255, 255, 255, 0.8) !important;
-        border-right: 1px solid rgba(226, 232, 240, 0.8) !important;
-        backdrop-filter: blur(10px);
-    }
-    
-    /* Elegant tabs override */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 12px !important;
-        border-bottom: 2px solid rgba(226, 232, 240, 0.8) !important;
-        background-color: transparent !important;
-        padding-top: 8px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        font-family: 'Prompt', 'Plus Jakarta Sans', sans-serif !important;
-        font-size: 15px !important;
-        font-weight: 600 !important;
-        color: #64748b !important;
-        background-color: transparent !important;
-        border-radius: 10px 10px 0px 0px !important;
-        padding: 12px 20px !important;
-        border: none !important;
-        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1) !important;
-        margin-bottom: -2px !important;
-    }
-    .stTabs [data-baseweb="tab"]:hover {
-        color: #0f62fe !important;
-        background-color: rgba(15, 98, 254, 0.04) !important;
-    }
-    .stTabs [data-baseweb="tab"][aria-selected="true"] {
-        color: #0f62fe !important;
-        background-color: rgba(15, 98, 254, 0.02) !important;
-        border-bottom: 3px solid #0f62fe !important;
-    }
-    
-    /* Calendar scroll list */
-    .cal-grid {
-        display: flex;
-        overflow-x: auto;
-        gap: 16px;
-        padding: 8px 4px 16px 4px;
-        scroll-behavior: smooth;
-    }
-    .cal-item {
-        min-width: 125px;
-        flex: 0 0 auto;
-        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-    }
-    .cal-item:hover {
-        transform: translateY(-6px);
-        box-shadow: 0 12px 24px -8px rgba(15, 98, 254, 0.15) !important;
-        border-color: rgba(15, 98, 254, 0.3) !important;
-    }
-    
-    /* Premium Cards base style */
-    .premium-card {
-        background: #ffffff;
-        border: 1px solid rgba(226, 232, 240, 0.8);
-        border-radius: 16px;
-        padding: 22px 24px;
-        box-shadow: 0 4px 20px -2px rgba(148, 163, 184, 0.06), 0 2px 8px -1px rgba(148, 163, 184, 0.03);
-        transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-        min-height: 145px;
-        position: relative;
-        overflow: hidden;
-    }
-    .premium-card:hover {
-        transform: translateY(-5px);
-        box-shadow: 0 16px 36px -6px rgba(15, 98, 254, 0.12), 0 4px 12px -2px rgba(15, 98, 254, 0.05);
-        border-color: rgba(15, 98, 254, 0.2);
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
+_native_dark = _detect_native_dark_mode()
+if "dark_mode" not in st.session_state:
+    st.session_state["dark_mode"] = _native_dark
+    st.session_state["_last_native_dark"] = _native_dark
+elif st.session_state.get("_last_native_dark") != _native_dark:
+    st.session_state["dark_mode"] = _native_dark
+    st.session_state["_last_native_dark"] = _native_dark
 
 # ─── Data Loading (Cached) ────────────────────────────────────────────────────
 
@@ -453,6 +691,7 @@ all_data = load_dashboard_data()
 with st.sidebar:
     st.title("🌫️ PM2.5 Early Warning")
     st.caption("ระบบเตือนภัยล่วงหน้าฝุ่น PM2.5 ภาคเหนือ")
+    dark_mode = st.toggle("🌙 Dark Mode", key="dark_mode")
     st.divider()
 
     province = st.selectbox(
@@ -474,6 +713,9 @@ with st.sidebar:
 
     last_update = all_data['Datetime'].max()
     st.caption(f"อัปเดตล่าสุด: {last_update.strftime('%d %b %Y %H:%M')} ICT")
+
+pal = get_theme_palette(dark_mode)
+_inject_theme_css(pal, dark_mode=dark_mode, invert_dataframe=(dark_mode != _native_dark))
 
 # ─── Main Content ─────────────────────────────────────────────────────────────
 prov_data = all_data[all_data["Province"] == province].sort_values("Datetime").reset_index(drop=True)
@@ -498,10 +740,11 @@ rh_now = float(latest["relative_humidity_2m"]) if "relative_humidity_2m" in late
 
 st.markdown(
     clean_html(f"""
-    <div style="background: linear-gradient(135deg, #0f62fe 0%, #1d4ed8 50%, #1e40af 100%);
+    <div style="background: {pal['hero_gradient']};
                 padding: 30px 35px;
                 border-radius: 20px;
-                box-shadow: 0 10px 30px -10px rgba(15, 98, 254, 0.25);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                box-shadow: 0 10px 30px -10px rgba(15, 98, 254, 0.28);
                 margin-bottom: 28px;
                 color: #ffffff;
                 position: relative;
@@ -520,8 +763,8 @@ st.markdown(
                 <h1 style="margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px; font-family: 'Prompt', sans-serif; color: #ffffff; line-height: 1.2;">
                     ระบบเตือนภัยล่วงหน้า PM2.5 — จังหวัด{province}
                 </h1>
-                <p style="margin: 8px 0 0 0; font-size: 14px; opacity: 0.9; font-weight: 500; font-family: 'Prompt', sans-serif;">
-                    ข้อมูล ณ เวลา: <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; background: rgba(255,255,255,0.15); padding: 2px 8px; border-radius: 6px; margin-right: 4px;">{latest['Datetime'].strftime('%d %b %Y %H:%M')}</span> ICT | ระบบประมวลผลสภาพอากาศอัจฉริยะ 8 จังหวัดภาคเหนือ
+                <p style="margin: 8px 0 0 0; font-size: 14px; opacity: 0.92; font-weight: 500; font-family: 'Prompt', sans-serif; color: #f8fafc;">
+                    ข้อมูล ณ เวลา: <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; background: rgba(255,255,255,0.16); padding: 2px 8px; border-radius: 6px; margin-right: 4px;">{latest['Datetime'].strftime('%d %b %Y %H:%M')}</span> ICT | ระบบประมวลผลสภาพอากาศอัจฉริยะ 8 จังหวัดภาคเหนือ
                 </p>
             </div>
         </div>
@@ -543,7 +786,7 @@ info_fore = pm25_level_info(pm25_pred_max)
 
 prev_pm25 = float(prev_24h["PM25"]) if pd.notna(prev_24h["PM25"]) else pm25_now
 diff_24h = pm25_now - prev_pm25
-diff_color = "#ef4444" if diff_24h > 0 else "#10b981"
+diff_color = "#f87171" if (dark_mode and diff_24h > 0) else ("#ef4444" if diff_24h > 0 else ("#34d399" if dark_mode else "#10b981"))
 diff_text = f"{diff_24h:+.1f} จาก 24h ก่อน"
 
 with k1:
@@ -551,12 +794,12 @@ with k1:
         clean_html(f"""
         <div class="premium-card" style="border-left: 5px solid {info_now['color']};">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <span style="font-size: 13px; font-weight: 700; color: #64748b; font-family: 'Prompt', sans-serif;">PM2.5 ปัจจุบัน</span>
-            <span style="font-size: 20px; background: {info_now['color']}15; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_now['emoji']}</span>
+            <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif;">PM2.5 ปัจจุบัน</span>
+            <span style="font-size: 20px; background: {info_now['color']}18; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_now['emoji']}</span>
           </div>
           <div style="margin-top: 12px;">
-            <span style="font-size: 28px; font-weight: 800; color: #1e293b; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_now:.1f}</span>
-            <span style="font-size: 13px; font-weight: 600; color: #64748b; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
+            <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_now:.1f}</span>
+            <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
           </div>
           <div style="font-size: 12px; font-weight: 700; color: {diff_color}; margin-top: 10px; display: flex; align-items: center; gap: 4px; font-family: 'Prompt', sans-serif;">
             <span>{diff_text}</span>
@@ -571,14 +814,14 @@ with k2:
         clean_html(f"""
         <div class="premium-card" style="border-left: 5px solid {info_fore['color']};">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <span style="font-size: 13px; font-weight: 700; color: #64748b; font-family: 'Prompt', sans-serif;">สูงสุดพยากรณ์ 7 วัน</span>
-            <span style="font-size: 20px; background: {info_fore['color']}15; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_fore['emoji']}</span>
+            <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif;">สูงสุดพยากรณ์ 7 วัน</span>
+            <span style="font-size: 20px; background: {info_fore['color']}18; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_fore['emoji']}</span>
           </div>
           <div style="margin-top: 12px;">
-            <span style="font-size: 28px; font-weight: 800; color: #1e293b; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_pred_max:.1f}</span>
-            <span style="font-size: 13px; font-weight: 600; color: #64748b; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
+            <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_pred_max:.1f}</span>
+            <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
           </div>
-          <div style="font-size: 11px; font-weight: 700; color: {info_fore['color']}; background: {info_fore['color']}12; padding: 2px 8px; border-radius: 6px; display: inline-block; margin-top: 8px; font-family: 'Prompt', sans-serif;">
+          <div style="font-size: 11px; font-weight: 700; color: {info_fore['color']}; background: {info_fore['color']}18; padding: 2px 8px; border-radius: 6px; display: inline-block; margin-top: 8px; font-family: 'Prompt', sans-serif;">
             {info_fore['label']}
           </div>
         </div>
@@ -591,14 +834,14 @@ with k3:
         clean_html(f"""
         <div class="premium-card" style="border-left: 5px solid #ff7043;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <span style="font-size: 13px; font-weight: 700; color: #64748b; font-family: 'Prompt', sans-serif;">จุดความร้อน (24h ล่าสุด)</span>
-            <span style="font-size: 20px; background: #ff704315; padding: 4px 8px; border-radius: 8px; line-height: 1;">🔥</span>
+            <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif;">จุดความร้อน (24h ล่าสุด)</span>
+            <span style="font-size: 20px; background: #ff704318; padding: 4px 8px; border-radius: 8px; line-height: 1;">🔥</span>
           </div>
           <div style="margin-top: 12px;">
-            <span style="font-size: 28px; font-weight: 800; color: #1e293b; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{len(recent_firms):,}</span>
-            <span style="font-size: 13px; font-weight: 600; color: #64748b; font-family: 'Prompt', sans-serif; margin-left: 4px;">จุด</span>
+            <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{len(recent_firms):,}</span>
+            <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">จุด</span>
           </div>
-          <div style="font-size: 12px; font-weight: 600; color: #475569; margin-top: 10px; font-family: 'Prompt', sans-serif;">
+          <div style="font-size: 12px; font-weight: 600; color: {pal['text_body']}; margin-top: 10px; font-family: 'Prompt', sans-serif;">
             FRP รวม <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;">{recent_firms['frp'].sum() if not recent_firms.empty else 0:.0f}</span> MW
           </div>
         </div>
@@ -609,17 +852,17 @@ with k3:
 with k4:
     st.markdown(
         clean_html(f"""
-        <div class="premium-card" style="border-left: 5px solid #0f62fe;">
+        <div class="premium-card" style="border-left: 5px solid {pal['accent']};">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-            <span style="font-size: 13px; font-weight: 700; color: #64748b; font-family: 'Prompt', sans-serif;">อุณหภูมิ / ความชื้น</span>
-            <span style="font-size: 20px; background: #0f62fe15; padding: 4px 8px; border-radius: 8px; line-height: 1;">🌡️</span>
+            <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif;">อุณหภูมิ / ความชื้น</span>
+            <span style="font-size: 20px; background: {pal['accent_soft']}; padding: 4px 8px; border-radius: 8px; line-height: 1;">🌡️</span>
           </div>
           <div style="margin-top: 12px;">
-            <span style="font-size: 28px; font-weight: 800; color: #1e293b; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{temp_now:.1f}</span>
-            <span style="font-size: 13px; font-weight: 600; color: #64748b; font-family: 'Prompt', sans-serif; margin-left: 4px;">°C</span>
+            <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{temp_now:.1f}</span>
+            <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">°C</span>
           </div>
-          <div style="font-size: 12px; font-weight: 600; color: #475569; margin-top: 10px; font-family: 'Prompt', sans-serif;">
-            ความชื้น <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #0f62fe;">{rh_now:.0f}%</span>
+          <div style="font-size: 12px; font-weight: 600; color: {pal['text_body']}; margin-top: 10px; font-family: 'Prompt', sans-serif;">
+            ความชื้น <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: {pal['accent']};">{rh_now:.0f}%</span>
           </div>
         </div>
         """),
@@ -633,10 +876,10 @@ tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs([
 ])
 
 with tab0:
-    render_province_overview(all_data, now)
+    render_province_overview(all_data, now, dark_mode=dark_mode)
 
 with tab1:
-    st.plotly_chart(plot_7day_forecast(prov_data, province, now=now), use_container_width=True)
+    st.plotly_chart(plot_7day_forecast(prov_data, province, now=now, dark_mode=dark_mode), use_container_width=True)
     st.subheader("📋 สรุปพยากรณ์รายวัน (7 วันข้างหน้า)")
     if not fore_period.empty:
         daily_rows = fore_period.copy()
@@ -647,7 +890,7 @@ with tab1:
         st.dataframe(daily_tbl[["วันที่", "mean", "max", "min", "ระดับ"]].round(1), use_container_width=True, hide_index=True)
 
 with tab2:
-    render_alert_section(pm25_pred_max, province, pm25_trend)
+    render_alert_section(pm25_pred_max, province, pm25_trend, dark_mode=dark_mode)
     st.divider()
     st.subheader("📅 ปฏิทินความเสี่ยง (7 วันข้างหน้า)")
     if not fore_period.empty:
@@ -658,20 +901,20 @@ with tab2:
         for _, row in daily_max.iterrows():
             info = pm25_level_info(row["predicted"])
             st.markdown(clean_html(f"""
-                <div class="cal-item" style="background: rgba(255, 255, 255, 0.85);
-                             border: 1px solid rgba(226, 232, 240, 0.8);
+                <div class="cal-item" style="background: {pal['bg_card']};
+                             border: 1px solid {pal['border_card']};
                              border-top: 4px solid {info['color']};
                              text-align: center;
                              padding: 16px 12px;
                              border-radius: 16px;
-                             box-shadow: 0 4px 12px -2px rgba(148, 163, 184, 0.05);
+                             box-shadow: {pal['shadow_card']};
                              min-width: 120px;
                              backdrop-filter: blur(8px);
                              font-family: 'Prompt', sans-serif;">
                   <div style="font-size: 28px; margin-bottom: 8px; line-height: 1;">{info["emoji"]}</div>
-                  <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase; font-family: 'Prompt', sans-serif; letter-spacing: 0.5px;">{row["date"].strftime("%d %b")}</div>
-                  <div style="font-weight: 800; color: #1e293b; font-size: 20px; margin: 6px 0; font-family: 'Plus Jakarta Sans', sans-serif;">{row["predicted"]:.0f}</div>
-                  <div style="font-size: 10px; font-weight: 800; color: {info['color']}; background: {info['color']}12; padding: 3px 8px; border-radius: 6px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {info['color']}20;">
+                  <div style="font-size: 11px; font-weight: 700; color: {pal['text_muted']}; text-transform: uppercase; font-family: 'Prompt', sans-serif; letter-spacing: 0.5px;">{row["date"].strftime("%d %b")}</div>
+                  <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 20px; margin: 6px 0; font-family: 'Plus Jakarta Sans', sans-serif;">{row["predicted"]:.0f}</div>
+                  <div style="font-size: 10px; font-weight: 800; color: {info['color']}; background: {info['color']}18; padding: 3px 8px; border-radius: 6px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {info['color']}28;">
                     {info["label"]}
                   </div>
                 </div>
@@ -691,7 +934,7 @@ with tab3:
             if not firms.empty and firms["acq_date"].notna().any()
             else firms
         )
-        st.plotly_chart(plot_hotspot_priority_map(recent_firms_tab, province, wind_override, top_n), use_container_width=True)
+        st.plotly_chart(plot_hotspot_priority_map(recent_firms_tab, province, wind_override, top_n, dark_mode=dark_mode), use_container_width=True)
 
 with tab4:
     st.subheader("🧠 อธิบายการตัดสินใจของโมเดล (SHAP)")
@@ -764,7 +1007,7 @@ with tab4:
     )
     if summary_html:
         st.markdown(
-            f"<div style='background:#e3f2fd;border-left:4px solid #42a5f5;padding:14px;border-radius:8px;margin-bottom:16px;color:#1565c0'>{summary_html}</div>",
+            f"<div style='background:{pal['shap_banner_bg']};border-left:4px solid {pal['shap_banner_border']};padding:14px;border-radius:8px;margin-bottom:16px;color:{pal['shap_banner_text']}'>{summary_html}</div>",
             unsafe_allow_html=True,
         )
     c1, c2 = st.columns(2)
@@ -776,13 +1019,14 @@ with tab4:
             precomputed_shap=shap_df,
             province=province,
             target_datetime=explained_dt,
+            dark_mode=dark_mode,
         )
         if wf_fig:
             st.plotly_chart(wf_fig, use_container_width=True)
         else:
             st.warning("ไม่สามารถแสดง SHAP Waterfall ได้")
     with c2:
-        st.plotly_chart(plot_feature_importance(model, feature_names), use_container_width=True)
+        st.plotly_chart(plot_feature_importance(model, feature_names, dark_mode=dark_mode), use_container_width=True)
 
 with tab5:
     st.subheader("📈 การติดตามความแม่นยำของโมเดล (Live Evaluation & Backtest)")
@@ -897,7 +1141,7 @@ with tab5:
                     name="XGBoost",
                     x=horizon_summary["horizon_label"],
                     y=horizon_summary["mae_xgb"],
-                    marker_color="#0f62fe",
+                    marker_color=pal["accent"],
                 ))
                 if horizon_summary["mae_persistence"].notna().any():
                     fig_mae_h.add_trace(go.Bar(
@@ -911,7 +1155,7 @@ with tab5:
                         name="Open-Meteo AQ",
                         x=horizon_summary["horizon_label"],
                         y=horizon_summary["mae_openmeteo"],
-                        marker_color="#ff7043",
+                        marker_color=pal["forecast_line"],
                     ))
                 fig_mae_h.update_layout(
                     title="เปรียบเทียบ MAE ตาม Horizon",
@@ -919,10 +1163,9 @@ with tab5:
                     xaxis_title="Forecast Horizon",
                     yaxis_title="MAE (µg/m³)",
                     height=380,
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    paper_bgcolor="rgba(0,0,0,0)",
                     legend=dict(orientation="h", y=1.12),
                 )
+                _style_plotly_fig(fig_mae_h, pal)
                 st.plotly_chart(fig_mae_h, use_container_width=True)
 
             with col_rmse:
@@ -931,7 +1174,7 @@ with tab5:
                     name="XGBoost",
                     x=horizon_summary["horizon_label"],
                     y=horizon_summary["rmse_xgb"],
-                    marker_color="#0f62fe",
+                    marker_color=pal["accent"],
                 ))
                 if horizon_summary["rmse_persistence"].notna().any():
                     fig_rmse_h.add_trace(go.Bar(
@@ -945,7 +1188,7 @@ with tab5:
                         name="Open-Meteo AQ",
                         x=horizon_summary["horizon_label"],
                         y=horizon_summary["rmse_openmeteo"],
-                        marker_color="#ff7043",
+                        marker_color=pal["forecast_line"],
                     ))
                 fig_rmse_h.update_layout(
                     title="เปรียบเทียบ RMSE ตาม Horizon",
@@ -953,10 +1196,9 @@ with tab5:
                     xaxis_title="Forecast Horizon",
                     yaxis_title="RMSE (µg/m³)",
                     height=380,
-                    plot_bgcolor="rgba(0,0,0,0)",
-                    paper_bgcolor="rgba(0,0,0,0)",
                     legend=dict(orientation="h", y=1.12),
                 )
+                _style_plotly_fig(fig_rmse_h, pal)
                 st.plotly_chart(fig_rmse_h, use_container_width=True)
 
             # Daily MAE trend chart
@@ -974,7 +1216,7 @@ with tab5:
             fig_trend.add_trace(go.Scatter(
                 x=trend_df["date"], y=trend_df["mae_xgb"],
                 name="XGBoost", mode="lines+markers",
-                line=dict(color="#0f62fe", width=2.5),
+                line=dict(color=pal["accent"], width=2.5),
             ))
             if trend_df["mae_persistence"].notna().any():
                 fig_trend.add_trace(go.Scatter(
@@ -986,7 +1228,7 @@ with tab5:
                 fig_trend.add_trace(go.Scatter(
                     x=trend_df["date"], y=trend_df["mae_openmeteo"],
                     name="Open-Meteo AQ", mode="lines+markers",
-                    line=dict(color="#ff7043", width=2, dash="dot"),
+                    line=dict(color=pal["forecast_line"], width=2, dash="dot"),
                 ))
             fig_trend.update_layout(
                 title=f"แนวโน้ม MAE รายวัน (Horizon {selected_trend_h}h)",
@@ -994,10 +1236,9 @@ with tab5:
                 yaxis_title="MAE (µg/m³)",
                 height=360,
                 hovermode="x unified",
-                plot_bgcolor="rgba(0,0,0,0)",
-                paper_bgcolor="rgba(0,0,0,0)",
                 legend=dict(orientation="h", y=1.12),
             )
+            _style_plotly_fig(fig_trend, pal)
             st.plotly_chart(fig_trend, use_container_width=True)
 
             # Per-province error breakdown
@@ -1030,16 +1271,15 @@ with tab5:
                         y="Province",
                         orientation="h",
                         color="MAE (XGBoost)",
-                        color_continuous_scale=["#93c5fd", "#0f62fe"],
+                        color_continuous_scale=pal["gain_scale"],
                         title="MAE รายจังหวัด (ทุก Horizon รวม)",
                     )
                     fig_prov.update_layout(
                         height=360,
-                        plot_bgcolor="rgba(0,0,0,0)",
-                        paper_bgcolor="rgba(0,0,0,0)",
                         showlegend=False,
                         coloraxis_showscale=False,
                     )
+                    _style_plotly_fig(fig_prov, pal)
                     st.plotly_chart(fig_prov, use_container_width=True)
                 with c_ptbl:
                     st.dataframe(prov_df.round(2), use_container_width=True, hide_index=True)
@@ -1066,18 +1306,18 @@ with tab5:
                         color="Method",
                         barmode="group",
                         color_discrete_map={
-                            "XGBoost (Recursive)": "#0f62fe",
+                            "XGBoost (Recursive)": pal["accent"],
                             "Persistence": "#94a3b8",
-                            "Diurnal Persistence": "#ff7043",
+                            "Diurnal Persistence": pal["forecast_line"],
                         },
                         title="Recursive Backtest 2025 — Window MAE",
                     )
                     fig_bt.update_layout(
-                        height=360,
-                        plot_bgcolor="rgba(0,0,0,0)",
-                        paper_bgcolor="rgba(0,0,0,0)",
-                        legend=dict(orientation="h", y=1.15),
+                        height=380,
+                        margin=dict(t=75),
+                        legend=dict(orientation="h", y=1.14, title_text=""),
                     )
+                    _style_plotly_fig(fig_bt, pal)
                     st.plotly_chart(fig_bt, use_container_width=True)
                 with c_bt_tbl:
                     st.dataframe(rec_df.round(3), use_container_width=True, hide_index=True)

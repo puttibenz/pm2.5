@@ -1,8 +1,8 @@
 # 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย
 
-[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://share.streamlit.io/)
+[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)
 
-> 🔗 **Live Dashboard Placeholder**: ลิงก์ Badge ด้านบนตั้งค่าเริ่มต้นไว้ที่ `https://share.streamlit.io/` — เมื่อ Deploy เสร็จแล้ว ให้แทนที่ด้วย URL จริงของแอป (เช่น `https://<your-app>.streamlit.app`) และนำ URL เดียวกันไปตั้งใน Secret `DASHBOARD_URL`
+> 🌐 **Live Dashboard**: [https://5t4stradfd2gjqkwszcvyr.streamlit.app/](https://5t4stradfd2gjqkwszcvyr.streamlit.app/) (รองรับทั้ง **Light / Dark Mode** — สลับได้จาก Sidebar หรือธีมของระบบ)
 
 ระบบเตือนภัยล่วงหน้าค่าฝุ่น PM2.5 สำหรับ **8 จังหวัดภาคเหนือ** พยากรณ์ล่วงหน้ารายชั่วโมง **7 วัน (168 ชั่วโมง)** ด้วยโมเดล XGBoost (Native JSON, 69 features) ผสานข้อมูลจุดความร้อนจาก **NASA FIRMS VIIRS** และสภาพอากาศจาก **Open-Meteo API** พร้อมการตรวจสอบคุณภาพผลพยากรณ์อัตโนมัติ (Sanity Check), คำอธิบายผลด้วย **SHAP**, การประเมินผลเทียบ Baseline แบบ **Live**, และแจ้งเตือนผ่าน **Telegram / LINE Messaging API** ทุกวันผ่าน GitHub Actions
 
@@ -15,6 +15,7 @@
 - **ระบบแจ้งเตือนอัตโนมัติ & ปฏิทินความเสี่ยง 7 วัน** — แบ่งระดับตามมาตรฐาน PM2.5 ของไทย และส่งสรุปจังหวัดเสี่ยง 24 ชม. ข้างหน้าผ่าน **Telegram Bot API** และ **LINE Messaging API** (Push / Broadcast)
 - **SHAP Explainability (24h Peak)** — อธิบายปัจจัยหลักที่ผลักดันค่าฝุ่น ณ ชั่วโมงที่พยากรณ์สูงสุดใน 24 ชั่วโมงข้างหน้าของแต่ละจังหวัด
 - **Live Operational & Backtest Benchmark** — ติดตามค่า MAE, RMSE และ Bias รายวันข้าม Horizon (`1, 6, 12, 24, 48, 72, 120, 168h`) เทียบกับ **Persistence Baseline** และ **Open-Meteo Air Quality Forecast** บน Dashboard
+- **Light & Dark Mode Dashboard** — ปรับสีการ์ด กราฟ Plotly และแผนที่ (`carto-positron` / `carto-darkmatter`) อัตโนมัติตามธีมระบบหรือปุ่มสลับ `🌙 Dark Mode` บน Sidebar
 - **Pipeline อัตโนมัติ & CI Testing** — ดึงข้อมูล + พยากรณ์ + Sanity Check (`app/sanity_check.py`) + แจ้งเตือน + ประเมินผลรายวันทุกวัน **07:00 ICT** พร้อมชุดทดสอบอัตโนมัติ `pytest`
 
 ---
@@ -27,7 +28,7 @@
 
 ## ☁️ Live Dashboard & การ Deploy บน Streamlit Cloud
 
-Streamlit Dashboard (`app/main.py`) อ่านข้อมูลที่ Pipeline อัปเดตและ commit ไว้ใน `data/processed/`, `predictions/` และ `artifacts/` โดยตรง **จึงไม่จำเป็นต้องพึ่งไฟล์ข้อมูลดิบใน `data/raw/`** และพร้อม Deploy บน [Streamlit Community Cloud](https://share.streamlit.io/) ทันที:
+เปิดใช้งานได้ที่ **[https://5t4stradfd2gjqkwszcvyr.streamlit.app/](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)** — Streamlit Dashboard (`app/main.py`) อ่านข้อมูลที่ Pipeline อัปเดตและ commit ไว้ใน `data/processed/`, `predictions/` และ `artifacts/` โดยตรง **จึงไม่จำเป็นต้องพึ่งไฟล์ข้อมูลดิบใน `data/raw/`** หากต้องการ Deploy ใหม่บน [Streamlit Community Cloud](https://share.streamlit.io/):
 
 1. ตรวจสอบว่าไฟล์ที่ใช้งานในหน้าเว็บถูก push ขึ้น branch `main` แล้ว (`artifacts/xgb_pm25.json`, `artifacts/feature_list.json`, `data/processed/dashboard_data.csv`, `data/processed/shap_latest.csv`, `data/processed/backtest_metrics.json`, `predictions/predictions_history.csv`)
 2. ไปที่ [share.streamlit.io](https://share.streamlit.io/) → คลิก **Create app** (หรือ **Deploy an app**)
@@ -36,7 +37,7 @@ Streamlit Dashboard (`app/main.py`) อ่านข้อมูลที่ Pipe
    - **Main file path**: `app/main.py`
 4. เปิดเมนู **Advanced settings** แล้วเลือก **Python version**: `3.11` (รองรับ Python `3.11+` ตาม `requirements.txt`)
 5. *(ไม่บังคับ)* ส่วน **Secrets** ไม่จำเป็นต้องใส่สำหรับการแสดงผล Dashboard
-6. กด **Deploy!** เมื่อได้ URL จริงแล้ว สามารถนำมาแทนที่ลิงก์ Badge ด้านบนของ `README.md` และใส่ใน GitHub Secret `DASHBOARD_URL` เพื่อให้ข้อความแจ้งเตือนแนบลิงก์มายัง Dashboard โดยตรง
+6. กด **Deploy!** เมื่อได้ URL แล้ว ให้นำไปใส่ใน GitHub Secret `DASHBOARD_URL` เพื่อให้ข้อความแจ้งเตือน Telegram แนบลิงก์มายัง Dashboard โดยตรง
 
 Dashboard ประกอบด้วย 6 แท็บหลัก:
 `📊 ภาพรวม 8 จังหวัด` · `🔮 พยากรณ์ 7 วัน` · `🚨 ระบบแจ้งเตือน` · `🗺️ แผนที่จุดเสี่ยง` · `🧠 อธิบายโมเดล (SHAP)` · `📈 Model Performance`
