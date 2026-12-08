@@ -50,13 +50,20 @@ jobs:
       - name: Run predictions
         run: python app/predict.py
 
-      # 6. ส่ง Line notification และรันประเมินผลประสิทธิภาพรายวัน
+      - name: Sanity check predictions & SHAP
+        run: python app/sanity_check.py
+
+      # 6. ส่งแจ้งเตือน (Telegram / LINE Messaging API) และรันประเมินผลประสิทธิภาพรายวัน
       - name: Send notifications
         env:
-          LINE_NOTIFY_TOKEN: ${{ secrets.LINE_NOTIFY_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_TO_ID: ${{ secrets.LINE_TO_ID }}
+          DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
         run: python app/notify.py
 
-      - name: Evaluate yesterday predictions
+      - name: Evaluate realized predictions
         run: python app/evaluate_daily.py
 
       # 7. Commit และ push ไฟล์ CSV ใหม่กลับเข้า repo
