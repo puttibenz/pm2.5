@@ -3,10 +3,12 @@
 # รันโดย GitHub Actions ทุกวัน 07:00 ICT (00:00 UTC)
 
 import os
+import sys
 import requests
 import pandas as pd
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 import time
 import geopandas as gpd
@@ -36,21 +38,35 @@ def _get_with_retry(
             time.sleep(wait)
 
 # ── config ────────────────────────────────────────────────────
-from config import PROVINCE_COORDS as NORTHERN_CITIES, PROVINCES as TARGET_PROVINCES
-
-FIRMS_API_KEY = os.getenv("MAP_KEY")  
-
 APP_ROOT = Path(__file__).resolve().parent
 REPO_ROOT = APP_ROOT.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+try:
+    from app.config import (
+        PROVINCE_COORDS as NORTHERN_CITIES,
+        PROVINCES as TARGET_PROVINCES,
+        TIMEZONE,
+    )
+except ImportError:  # pragma: no cover
+    from config import (
+        PROVINCE_COORDS as NORTHERN_CITIES,
+        PROVINCES as TARGET_PROVINCES,
+        TIMEZONE,
+    )
+
+FIRMS_API_KEY = os.getenv("MAP_KEY")
+
 RAW_DATA_DIR = REPO_ROOT / "data" / "raw"
 RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
 PROCESSED_DATA_DIR = REPO_ROOT / "data" / "processed"
 PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
 
-SHP_PATH = REPO_ROOT / "notebooks" / "gadm_thailand" / "gadm41_THA_1.shp"
+GEO_PATH = REPO_ROOT / "data" / "geo" / "northern_8_provinces.geojson"
+BANGKOK_TZ = ZoneInfo(TIMEZONE)
 
-
-TODAY = datetime.utcnow().date()
+TODAY = datetime.now(BANGKOK_TZ).date()
 YESTERDAY = TODAY - timedelta(days=1)
 
 # ══════════════════════════════════════════════════════════════
@@ -176,15 +192,53 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
     Spatial join lat/lon → จังหวัด แล้ว aggregate เป็น daily × Province
     คืนค่า DataFrame ที่มีคอลัมน์: date, Province, hotspot_count, frp_sum, frp_mean
     """
-    # โหลด shapefile ภาคเหนือ 8 จังหวัด
-    thailand = gpd.read_file(SHP_PATH)
-    north = thailand[thailand["NAME_1"].isin(TARGET_PROVINCES)].copy()
-    north["Province"] = north["NAME_1"]
-    north = north.to_crs("EPSG:4326")
+    # โหลด GeoJSON ภาคเหนือ 8 จังหวัด (filtered & EPSG:4326)
+    north = gpd.read_file(GEO_PATH)
+    if north.crs is None or north.crs.to_string() != "EPSG:4326":
+        north = north.to_crs("EPSG:4326")
+
+    # กำหนดช่วงวันที่จาก df หรือ fallback เป็นวันปัจจุบันใน Asia/Bangkok เพื่อป้องกัน NaT ใน date_range
+    if not df.empty and "acq_date" in df.columns:
+        acq_dates = pd.to_datetime(df["acq_date"], errors="coerce").dropna().dt.normalize()
+    else:
+        acq_dates = pd.Series(dtype="datetime64[ns]")
+
+    if not acq_dates.empty:
+        all_dates = pd.date_range(
+            start=acq_dates.min(),
+            end=acq_dates.max(),
+            freq="D",
+        )
+    else:
+        all_dates = pd.DatetimeIndex(
+            [pd.Timestamp.now(tz=TIMEZONE).tz_localize(None).normalize()]
+        )
+
+    full_grid = pd.MultiIndex.from_product(
+        [all_dates, TARGET_PROVINCES],
+        names=["date", "Province"],
+    ).to_frame(index=False)
+
+    if df.empty:
+        print("  Points outside all provinces: 0 (0.0%)")
+        print("  Points matched to province: 0")
+        hotspot_daily = full_grid.copy()
+        hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        print(f"  FIRMS daily shape: {hotspot_daily.shape}")
+        return hotspot_daily
+
+    valid_df = df.dropna(subset=["latitude", "longitude"]).copy()
+    if valid_df.empty:
+        print(f"  Points outside all provinces: {len(df):,} (100.0%)")
+        print("  Points matched to province: 0")
+        hotspot_daily = full_grid.copy()
+        hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        print(f"  FIRMS daily shape: {hotspot_daily.shape}")
+        return hotspot_daily
 
     # แปลง FIRMS เป็น GeoDataFrame
-    geometry = [Point(xy) for xy in zip(df["longitude"], df["latitude"])]
-    firms_geo = gpd.GeoDataFrame(df, geometry=geometry, crs="EPSG:4326")
+    geometry = [Point(xy) for xy in zip(valid_df["longitude"], valid_df["latitude"])]
+    firms_geo = gpd.GeoDataFrame(valid_df, geometry=geometry, crs="EPSG:4326")
 
     # Point-in-polygon join
     joined = gpd.sjoin(
@@ -193,15 +247,30 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
         how="left",
         predicate="within",
     )
+    joined = joined[~joined.index.duplicated(keep="first")]
 
-    outside = joined["Province"].isna().sum()
-    print(f"  Points outside all provinces: {outside:,} ({outside/len(joined)*100:.1f}%)")
+    outside = int(joined["Province"].isna().sum())
+    pct_outside = (outside / len(joined) * 100) if len(joined) > 0 else 0.0
+    print(f"  Points outside all provinces: {outside:,} ({pct_outside:.1f}%)")
 
-    joined = joined.dropna(subset=["Province"])
+    joined = joined.dropna(subset=["Province"]).copy()
     print(f"  Points matched to province: {len(joined):,}")
 
+    if joined.empty:
+        hotspot_daily = full_grid.copy()
+        hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        print(f"  FIRMS daily shape: {hotspot_daily.shape}")
+        return hotspot_daily
+
     # Aggregate รายวัน × จังหวัด
-    joined["acq_date"] = pd.to_datetime(joined["acq_date"])
+    joined["acq_date"] = pd.to_datetime(joined["acq_date"], errors="coerce").dt.normalize()
+    joined = joined.dropna(subset=["acq_date"])
+    if joined.empty:
+        hotspot_daily = full_grid.copy()
+        hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        print(f"  FIRMS daily shape: {hotspot_daily.shape}")
+        return hotspot_daily
+
     hotspot_daily = (
         joined
         .groupby(["acq_date", "Province"])
@@ -214,20 +283,9 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
         .rename(columns={"acq_date": "date"})
     )
 
-    # Fill zero-fire days
-    all_dates = pd.date_range(
-        start=joined["acq_date"].min(),
-        end=joined["acq_date"].max(),
-        freq="D",
-    )
-    full_grid = pd.MultiIndex.from_product(
-        [all_dates, TARGET_PROVINCES],
-        names=["date", "Province"],
-    ).to_frame(index=False)
-
     hotspot_daily = full_grid.merge(hotspot_daily, on=["date", "Province"], how="left")
     hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = (
-        hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]].fillna(0)
+        hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]].fillna(0.0)
     )
 
     print(f"  FIRMS daily shape: {hotspot_daily.shape}")
@@ -266,7 +324,7 @@ def append_to_master(new_df: pd.DataFrame, path: Path, date_col: str):
 # 4. Main
 # ══════════════════════════════════════════════════════════════
 if __name__ == "__main__":
-    print(f"[{datetime.now().strftime('%Y-%m-%d %H:%M')}] Starting daily fetch...")
+    print(f"[{datetime.now(BANGKOK_TZ).strftime('%Y-%m-%d %H:%M')} ICT] Starting daily fetch...")
 
     # Open Meteo
     print("\nOpen Meteo + PM2.5:")
