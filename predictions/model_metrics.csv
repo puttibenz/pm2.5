@@ -1,0 +1,2 @@
+date,horizon_h,n_samples,mae_xgb,rmse_xgb,bias_xgb,mae_persistence,rmse_persistence,mae_openmeteo,rmse_openmeteo
+2026-12-08,1,8,1.249602437019348,1.3739335859221045,-0.1623773336410521,0.825,1.0271319292087064,0.0,0.0
