@@ -1,6 +1,10 @@
 # Shared configurations for PM2.5 Early Warning System
 
+# Broader northern haze season (Jan–Apr) used for UI/contextual references
 IS_HAZE_MONTHS = [1, 2, 3, 4]
+# Peak haze months (Mar–Apr) matching notebooks/modeling.ipynb used to train xgb_pm25.json
+MODEL_HAZE_MONTHS = [3, 4]
+
 PM25_THRESHOLDS = [25, 37.5, 50, 75]
 FIRMS_BBOX_THAILAND = "97.3,17.5,102.5,20.5"
 FIRMS_BBOX_GMS = "92.0,13.0,106.0,26.0"
@@ -8,6 +12,18 @@ FORECAST_DAYS = 7
 NOTIFY_THRESHOLD_MODERATE = 37.5
 NOTIFY_THRESHOLD_HIGH = 50
 NOTIFY_THRESHOLD_DANGER = 75
+
+# Feature engineering & evaluation constants
+LAG_HOURS = [1, 2, 3, 6, 12, 24, 48, 72]
+FIRE_LAGS = [24, 48, 72]
+WINDOWS = [3, 6, 12, 24, 48, 168]
+FIRE_ROLL_WINDOWS = [24, 48, 168]
+HISTORY_HORIZONS = [1, 6, 12, 24, 48, 72, 120, 168]
+
+# Timezone & artifact paths (relative to repo root)
+TIMEZONE = "Asia/Bangkok"
+MODEL_PATH_REL = "artifacts/xgb_pm25.json"
+GEOJSON_PATH_REL = "data/geo/northern_8_provinces.geojson"
 
 PROVINCE_COORDS = {
     "Chiang Mai":   {"lat": 18.7883, "lon": 98.9853},

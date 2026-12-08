@@ -1,16 +1,43 @@
 """Reusable UI components for PM2.5 Early Warning Dashboard."""
 
+from pathlib import Path
+import sys
+import textwrap
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-import textwrap
-from config import IS_HAZE_MONTHS
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+try:
+    from app.config import (
+        IS_HAZE_MONTHS,
+        MODEL_HAZE_MONTHS,
+        PROVINCE_COORDS,
+        PROVINCE_LABELS,
+        PROVINCE_MEAN_MAP,
+    )
+except ImportError:
+    from config import (
+        IS_HAZE_MONTHS,
+        MODEL_HAZE_MONTHS,
+        PROVINCE_COORDS,
+        PROVINCE_LABELS,
+        PROVINCE_MEAN_MAP,
+    )
+
+from src.preprocessing.build_features import build_features_batch
+
 
 def clean_html(html_str: str) -> str:
     """Helper to strip all leading/trailing whitespace from each line of HTML to prevent Markdown code blocks."""
     return "\n".join(line.strip() for line in html_str.splitlines())
+
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 # Thailand PM2.5 standards (µg/m³)
@@ -21,19 +48,6 @@ LEVELS = [
     (90,          "เริ่มมีผลต่อสุขภาพ",  "#ff1744", "🔴", "ทุกคนควรลดกิจกรรมกลางแจ้ง"),
     (float("inf"),"มีผลต่อสุขภาพ",       "#d500f9", "🟣", "หยุดทุกกิจกรรมกลางแจ้ง สวมหน้ากาก N95"),
 ]
-
-PROVINCE_COORDS = {
-    "Chiang Mai":   {"lat": 18.7883, "lon": 98.9853},
-    "Chiang Rai":   {"lat": 19.9105, "lon": 99.8253},
-    "Mae Hong Son": {"lat": 19.3003, "lon": 97.9654},
-    "Lamphun":      {"lat": 18.5745, "lon": 99.0087},
-    "Lampang":      {"lat": 18.2888, "lon": 99.4930},
-    "Phayao":       {"lat": 19.1666, "lon": 99.9022},
-    "Phrae":        {"lat": 18.1446, "lon": 100.1403},
-    "Nan":          {"lat": 18.7756, "lon": 100.7730},
-}
-
-PROVINCE_LABELS = {p: i for i, p in enumerate(sorted(PROVINCE_COORDS.keys()))}
 
 FEATURE_DISPLAY_NAMES = {
     "pm25_lag_24h":         "PM2.5 เมื่อ 24h ก่อน",
@@ -78,78 +92,42 @@ def pm25_level_indicator(pm25_value):
 
 # ─── Feature Engineering ──────────────────────────────────────────────────────
 
-def build_province_features(df: pd.DataFrame, province: str,
-                             province_target_enc: dict) -> pd.DataFrame:
+def build_province_features(
+    df: pd.DataFrame,
+    province: str,
+    province_target_enc: dict | None = None,
+) -> pd.DataFrame:
     """
     Reconstruct the 69-feature matrix from the merged CSV for a single province.
-
-    Required input columns:
-        Datetime, PM25, temperature_2m, relative_humidity_2m, precipitation,
-        surface_pressure, wind_speed_10m, wind_direction_10m,
-        hotspot_count, frp_sum, frp_mean
+    Delegates to `src.preprocessing.build_features.build_features_batch` so
+    feature engineering (`temp_x_humidity = temp * rh / 100`, `day/365`,
+    `MODEL_HAZE_MONTHS=[3,4]`, `ddof=1`) matches training and inference.
     """
-    d = df.sort_values("Datetime").copy().reset_index(drop=True)
-    dt = d["Datetime"]
+    if df is None or df.empty:
+        return pd.DataFrame() if df is None else df.copy()
 
-    # Log transforms
-    d["precipitation_log"] = np.log1p(d["precipitation"])
-    d["hotspot_log"]       = np.log1p(d["hotspot_count"])
-    d["frp_sum_log"]       = np.log1p(d["frp_sum"])
-    d["frp_mean_log"]      = np.log1p(d["frp_mean"])
+    d = df.copy()
+    if "Province" in d.columns:
+        d = d[d["Province"] == province].copy()
+        if d.empty:
+            return d
+    else:
+        d["Province"] = province
 
-    # Wind — cyclical encoding
-    wr = np.radians(d["wind_direction_10m"])
-    d["wind_dir_sin"] = np.sin(wr)
-    d["wind_dir_cos"] = np.cos(wr)
+    mean_map = dict(PROVINCE_MEAN_MAP)
+    if province_target_enc:
+        mean_map.update(province_target_enc)
+    if province not in mean_map:
+        mean_map[province] = float(d["PM25"].mean()) if "PM25" in d.columns and d["PM25"].notna().any() else 0.0
 
-    # Time — cyclical encoding
-    d["hour_sin"]  = np.sin(2 * np.pi * dt.dt.hour  / 24)
-    d["hour_cos"]  = np.cos(2 * np.pi * dt.dt.hour  / 24)
-    d["month_sin"] = np.sin(2 * np.pi * dt.dt.month / 12)
-    d["month_cos"] = np.cos(2 * np.pi * dt.dt.month / 12)
-    d["day_sin"]   = np.sin(2 * np.pi * dt.dt.day   / 31)
-    d["day_cos"]   = np.cos(2 * np.pi * dt.dt.day   / 31)
-    d["is_haze_season"] = dt.dt.month.isin([1, 2, 3, 4]).astype(int)
-    d["year"]           = dt.dt.year
-
-    # Province encoding
-    d["province_label"]      = PROVINCE_LABELS.get(province, 0)
-    d["province_target_enc"] = province_target_enc.get(province, d["PM25"].mean())
-
-    # Interaction features
-    d["temp_x_humidity"] = d["temperature_2m"] * d["relative_humidity_2m"]
-    d["hotspot_x_haze"]  = d["hotspot_log"] * d["is_haze_season"]
-    d["frp_x_haze"]      = d["frp_sum_log"] * d["is_haze_season"]
-    d["wind_x_hotspot"]  = d["wind_speed_10m"] * d["hotspot_log"]
-
-    # PM2.5 lag features
-    for lag in [1, 2, 3, 6, 12, 24, 48, 72]:
-        d[f"pm25_lag_{lag}h"] = d["PM25"].shift(lag)
-
-    # Hotspot / FRP lag features
-    for lag in [24, 48, 72]:
-        d[f"hotspot_lag_{lag}h"]     = d["hotspot_count"].shift(lag)
-        d[f"frp_sum_lag_{lag}h"]     = d["frp_sum"].shift(lag)
-        d[f"hotspot_log_lag_{lag}h"] = d["hotspot_log"].shift(lag)
-
-    # PM2.5 rolling features
-    for w in [3, 6, 12, 24, 48, 168]:
-        d[f"pm25_roll_mean_{w}h"] = d["PM25"].rolling(w).mean()
-        d[f"pm25_roll_std_{w}h"]  = d["PM25"].rolling(w).std()
-        d[f"pm25_roll_max_{w}h"]  = d["PM25"].rolling(w).max()
-
-    # Hotspot / FRP rolling features
-    for w in [24, 48, 168]:
-        d[f"hotspot_roll_sum_{w}h"] = d["hotspot_count"].rolling(w).sum()
-        d[f"frp_roll_sum_{w}h"]     = d["frp_sum"].rolling(w).sum()
-
-    # Delta features
-    d["pm25_delta_1h"]      = d["PM25"].diff(1)
-    d["pm25_delta_24h"]     = d["PM25"].diff(24)
-    d["humidity_delta_1h"]  = d["relative_humidity_2m"].diff(1)
-    d["humidity_delta_24h"] = d["relative_humidity_2m"].diff(24)
-
-    return d.dropna(subset=["pm25_lag_72h"]).reset_index(drop=True)
+    featured = build_features_batch(
+        d,
+        province_mean_map=mean_map,
+        province_labels=PROVINCE_LABELS,
+    )
+    if "pm25_lag_72h" in featured.columns and featured["pm25_lag_72h"].notna().any():
+        featured = featured.dropna(subset=["pm25_lag_72h"])
+    return featured.reset_index(drop=True)
 
 
 # ─── Section 1: 7-Day Forecast ──────────────────────────────────────────────
@@ -431,18 +409,43 @@ def plot_hotspot_priority_map(
     coords = PROVINCE_COORDS[province]
     cx, cy = coords["lat"], coords["lon"]
 
+    if firms_df is None or firms_df.empty:
+        fig = go.Figure()
+        fig.add_trace(go.Scattermapbox(
+            lat=[cx], lon=[cy],
+            mode="markers+text",
+            marker=dict(size=14, color="#0f62fe"),
+            text=[f"📍 {province}"],
+            textposition="bottom right",
+            textfont=dict(color="#1e293b", size=13, family="Prompt, sans-serif"),
+            name=province,
+        ))
+        fig.update_layout(
+            title=f"🗺️ แผนที่จุดความร้อน & ลำดับความสำคัญ — {province} (ไม่พบจุดความร้อน)",
+            mapbox=dict(
+                style="carto-positron",
+                center={"lat": cx, "lon": cy},
+                zoom=6,
+            ),
+            height=540,
+            paper_bgcolor="rgba(0,0,0,0)",
+            font=dict(color="#1e293b", family="Prompt, sans-serif"),
+            legend=dict(orientation="h", y=-0.06, font=dict(family="Prompt, sans-serif")),
+        )
+        return fig
+
     df = firms_df.copy()
-    
+
     # 4.5 Cross-border Hotspot identification (Simple BBox fallback)
     def identify_country(lat, lon):
         if 5.6 <= lat <= 20.5 and 97.3 <= lon <= 105.6:
             return "Thailand"
         return "Cross-border"
-    
+
     df["country"] = df.apply(lambda r: identify_country(r["latitude"], r["longitude"]), axis=1)
 
     # Haversine distance to province centroid
-    dlat = np.radians(df["latitude"]  - cx)
+    dlat = np.radians(df["latitude"] - cx)
     dlon = np.radians(df["longitude"] - cy)
     a = (
         np.sin(dlat / 2) ** 2
@@ -453,7 +456,7 @@ def plot_hotspot_priority_map(
     df["distance_km"] = 6371 * 2 * np.arcsin(np.sqrt(a.clip(0, 1)))
 
     # Wind alignment: hotspots upwind of province score higher
-    bearing    = np.degrees(np.arctan2(df["longitude"] - cy, df["latitude"] - cx)) % 360
+    bearing = np.degrees(np.arctan2(df["longitude"] - cy, df["latitude"] - cx)) % 360
     angle_diff = np.abs(((bearing - wind_deg + 180) % 360) - 180)
     wind_factor = (1 + np.cos(np.radians(angle_diff))) / 2  # 0=downwind → 1=upwind
 
@@ -519,21 +522,67 @@ def plot_hotspot_priority_map(
 # ─── Section 4: SHAP Explainability ──────────────────────────────────────────
 
 def _compute_shap(model, X_row: pd.DataFrame):
-    """Compute SHAP values for a single row. Returns (shap_values, base_val) or None."""
+    """Compute SHAP values for a single row. Returns (shap_values, base_val) or (None, None)."""
     try:
         import shap
     except ImportError:
         return None, None
-    explainer   = shap.TreeExplainer(model)
-    shap_values = explainer.shap_values(X_row)
-    return shap_values[0], float(explainer.expected_value)
+    if X_row is None or X_row.empty:
+        return None, None
+    X_single = X_row.iloc[[-1]] if len(X_row) > 1 else X_row
+    explainer = shap.TreeExplainer(model)
+    shap_values = explainer.shap_values(X_single)
+    base_val = float(np.asarray(explainer.expected_value).reshape(-1)[0])
+    sv = np.asarray(shap_values).reshape(-1)
+    return sv, base_val
 
 
-def plot_shap_waterfall(model, X_latest: pd.DataFrame,
-                        feature_names: list, precomputed_shap: pd.DataFrame = None, 
-                        province: str = None) -> go.Figure | None:
+def _select_precomputed_shap_rows(
+    precomputed_shap: pd.DataFrame | None,
+    province: str | None,
+    target_datetime: str | pd.Timestamp | None = None,
+) -> tuple[pd.DataFrame, str]:
+    """Filter precomputed SHAP DataFrame for a province and single target_datetime."""
+    if (
+        precomputed_shap is None
+        or precomputed_shap.empty
+        or province is None
+        or "Province" not in precomputed_shap.columns
+    ):
+        return pd.DataFrame(), ""
+
+    prov_shap = precomputed_shap[precomputed_shap["Province"] == province].copy()
+    if prov_shap.empty:
+        return pd.DataFrame(), ""
+
+    explained_dt_str = ""
+    if "target_datetime" in prov_shap.columns and prov_shap["target_datetime"].notna().any():
+        prov_shap["_target_dt"] = pd.to_datetime(prov_shap["target_datetime"], errors="coerce")
+        valid_dt = prov_shap["_target_dt"].dropna()
+        if not valid_dt.empty:
+            chosen_dt = None
+            if target_datetime is not None:
+                parsed_target = pd.to_datetime(target_datetime, errors="coerce")
+                if pd.notna(parsed_target) and (prov_shap["_target_dt"] == parsed_target).any():
+                    chosen_dt = parsed_target
+            if chosen_dt is None:
+                chosen_dt = valid_dt.max()
+            prov_shap = prov_shap[prov_shap["_target_dt"] == chosen_dt].copy()
+            explained_dt_str = f"{pd.Timestamp(chosen_dt).strftime('%d %b %Y %H:%M')} ICT"
+
+    return prov_shap, explained_dt_str
+
+
+def plot_shap_waterfall(
+    model,
+    X_latest: pd.DataFrame,
+    feature_names: list,
+    precomputed_shap: pd.DataFrame = None,
+    province: str = None,
+    target_datetime: str | pd.Timestamp | None = None,
+) -> go.Figure | None:
     """
-    SHAP waterfall bar chart for the latest prediction.
+    SHAP waterfall bar chart for the explained forecast row.
     Red bars = features pushing PM2.5 higher.
     Green bars = features pushing PM2.5 lower.
     """
@@ -541,36 +590,55 @@ def plot_shap_waterfall(model, X_latest: pd.DataFrame,
     base_val = 0.0
     final_pred = 0.0
     feat_df = pd.DataFrame()
+    explained_dt_str = ""
 
     # 1. Try to use precomputed data
-    if precomputed_shap is not None and province is not None:
-        prov_shap = precomputed_shap[precomputed_shap['Province'] == province]
-        if not prov_shap.empty:
-            base_val = float(prov_shap['base_value'].iloc[0])
-            final_pred = float(prov_shap['predicted_pm25'].iloc[0])
-            feat_df = (
-                prov_shap.rename(columns={'feature_name': 'feature', 'shap_value': 'shap', 'feature_value': 'value'})
-                .assign(abs_shap=lambda d: d["shap"].abs())
-                .nlargest(15, "abs_shap")
-            )
-            sv = feat_df['shap'].values # Just to trigger next steps
+    prov_shap, explained_dt_str = _select_precomputed_shap_rows(
+        precomputed_shap, province, target_datetime=target_datetime
+    )
+    if not prov_shap.empty:
+        base_vals = (
+            pd.to_numeric(prov_shap["base_value"], errors="coerce").dropna()
+            if "base_value" in prov_shap.columns
+            else pd.Series(dtype=float)
+        )
+        pred_vals = (
+            pd.to_numeric(prov_shap["predicted_pm25"], errors="coerce").dropna()
+            if "predicted_pm25" in prov_shap.columns
+            else pd.Series(dtype=float)
+        )
+        feat_df = prov_shap.rename(
+            columns={"feature_name": "feature", "shap_value": "shap", "feature_value": "value"}
+        ).copy()
+        feat_df["shap"] = pd.to_numeric(feat_df["shap"], errors="coerce").fillna(0.0)
+        feat_df["value"] = pd.to_numeric(feat_df["value"], errors="coerce").fillna(0.0)
+        base_val = float(base_vals.iloc[0]) if not base_vals.empty else 0.0
+        final_pred = float(pred_vals.iloc[0]) if not pred_vals.empty else (base_val + float(feat_df["shap"].sum()))
+        feat_df = feat_df.assign(abs_shap=lambda d: d["shap"].abs()).nlargest(15, "abs_shap")
+        sv = feat_df["shap"].values
 
     # 2. Fallback to live computation
     if sv is None:
+        if X_latest is None or X_latest.empty:
+            return None
         sv, base_val = _compute_shap(model, X_latest.iloc[[-1]])
         if sv is None:
             return None
-        
+
         final_pred = base_val + float(sv.sum())
         feat_df = (
             pd.DataFrame({
                 "feature": feature_names,
-                "shap":    sv,
-                "value":   X_latest.iloc[-1].values,
+                "shap": sv,
+                "value": X_latest.iloc[-1].values,
             })
             .assign(abs_shap=lambda d: d["shap"].abs())
             .nlargest(15, "abs_shap")
         )
+        if target_datetime is not None:
+            parsed_target = pd.to_datetime(target_datetime, errors="coerce")
+            if pd.notna(parsed_target):
+                explained_dt_str = f"{pd.Timestamp(parsed_target).strftime('%d %b %Y %H:%M')} ICT"
 
     colors = ["#ef5350" if v > 0 else "#66bb6a" for v in feat_df["shap"]]
     labels = [
@@ -589,11 +657,15 @@ def plot_shap_waterfall(model, X_latest: pd.DataFrame,
     ))
     fig.add_vline(x=0, line_color="#94a3b8", line_width=1.5)
 
+    subtitle = f"Base = {base_val:.1f} | แดง = เพิ่มฝุ่น | เขียว = ลดฝุ่น"
+    if explained_dt_str:
+        subtitle = f"เวลาพยากรณ์: {explained_dt_str} | {subtitle}"
+
     fig.update_layout(
         title=dict(
             text=(
                 f"SHAP Waterfall — โมเดลพยากรณ์ <b>{final_pred:.1f} µg/m³</b>"
-                f"<br><sup>Base = {base_val:.1f} | แดง = เพิ่มฝุ่น | เขียว = ลดฝุ่น</sup>"
+                f"<br><sup>{subtitle}</sup>"
             ),
             font=dict(size=14, family="Prompt, sans-serif", color="#1e293b"),
         ),
@@ -645,28 +717,47 @@ def plot_feature_importance(model, feature_names: list) -> go.Figure:
     return fig
 
 
-def get_shap_summary_html(model, X_latest: pd.DataFrame,
-                          feature_names: list, pm25_pred: float,
-                          precomputed_shap: pd.DataFrame = None, 
-                          province: str = None) -> str:
+def get_shap_summary_html(
+    model,
+    X_latest: pd.DataFrame,
+    feature_names: list,
+    pm25_pred: float,
+    precomputed_shap: pd.DataFrame = None,
+    province: str = None,
+    target_datetime: str | pd.Timestamp | None = None,
+) -> str:
     """
     Return an HTML sentence explaining the top driving factors.
     e.g. "โมเดลคาดว่าฝุ่นจะสูง 82.3 µg/m³ เพราะ: จุดความร้อน 42%, ค่าฝุ่นเมื่อวาน 31%"
     """
     feat_df = None
+    display_pred = pm25_pred
 
     # 1. Try precomputed
-    if precomputed_shap is not None and province is not None:
-        prov_shap = precomputed_shap[precomputed_shap['Province'] == province]
-        if not prov_shap.empty:
-            feat_df = prov_shap.rename(columns={'feature_name': 'feature', 'shap_value': 'shap'})
+    prov_shap, _ = _select_precomputed_shap_rows(
+        precomputed_shap, province, target_datetime=target_datetime
+    )
+    if not prov_shap.empty:
+        feat_df = prov_shap.rename(columns={"feature_name": "feature", "shap_value": "shap"}).copy()
+        feat_df["shap"] = pd.to_numeric(feat_df["shap"], errors="coerce").fillna(0.0)
+        if display_pred is None and "predicted_pm25" in prov_shap.columns:
+            valid_pred = pd.to_numeric(prov_shap["predicted_pm25"], errors="coerce").dropna()
+            if not valid_pred.empty:
+                display_pred = float(valid_pred.iloc[0])
 
     # 2. Fallback live
     if feat_df is None:
-        sv, _ = _compute_shap(model, X_latest.iloc[[-1]])
+        if X_latest is None or X_latest.empty:
+            return ""
+        sv, base_val = _compute_shap(model, X_latest.iloc[[-1]])
         if sv is None:
             return ""
         feat_df = pd.DataFrame({"feature": feature_names, "shap": sv})
+        if display_pred is None:
+            display_pred = base_val + float(sv.sum())
+
+    if display_pred is None:
+        display_pred = 0.0
 
     total_abs = np.abs(feat_df["shap"]).sum() + 1e-9
 
@@ -674,15 +765,28 @@ def get_shap_summary_html(model, X_latest: pd.DataFrame,
     pos = feat_df[feat_df["shap"] > 0].nlargest(3, "shap")
     parts = []
     for _, row in pos.iterrows():
-        pct  = abs(row["shap"]) / total_abs * 100
+        pct = abs(row["shap"]) / total_abs * 100
         name = FEATURE_DISPLAY_NAMES.get(row["feature"], row["feature"])
         parts.append(f"<b>{name}</b> {pct:.0f}%")
 
-    if not parts:
+    if parts:
+        return (
+            f"💬 โมเดลคาดว่าฝุ่นจะ <b style='color:#ff7043'>{display_pred:.1f} µg/m³</b> "
+            f"เพราะ: " + " &nbsp;·&nbsp; ".join(parts)
+        )
+
+    neg = feat_df[feat_df["shap"] < 0].nsmallest(3, "shap")
+    neg_parts = []
+    for _, row in neg.iterrows():
+        pct = abs(row["shap"]) / total_abs * 100
+        name = FEATURE_DISPLAY_NAMES.get(row["feature"], row["feature"])
+        neg_parts.append(f"<b>{name}</b> {pct:.0f}%")
+
+    if not neg_parts:
         return ""
     return (
-        f"💬 โมเดลคาดว่าฝุ่นจะ <b style='color:#ff7043'>{pm25_pred:.1f} µg/m³</b> "
-        f"เพราะ: " + " &nbsp;·&nbsp; ".join(parts)
+        f"💬 โมเดลคาดว่าฝุ่นจะอยู่ที่ <b style='color:#10b981'>{display_pred:.1f} µg/m³</b> "
+        f"โดยปัจจัยลดฝุ่นหลักคือ: " + " &nbsp;·&nbsp; ".join(neg_parts)
     )
 
 
@@ -691,30 +795,53 @@ def render_province_overview(all_data: pd.DataFrame, now: pd.Timestamp):
     Render 8-province ranking cards based on max predicted PM2.5 in next 24h.
     """
     # 1. Prepare data
-    forecast_24h = all_data[
-        (all_data["Datetime"] > now) & 
-        (all_data["Datetime"] <= now + pd.Timedelta(hours=24))
+    pred_rows = (
+        all_data[all_data["is_predicted"] == True]
+        if "is_predicted" in all_data.columns
+        else all_data
+    )
+    forecast_24h = pred_rows[
+        (pred_rows["Datetime"] > now)
+        & (pred_rows["Datetime"] <= now + pd.Timedelta(hours=24))
     ]
-    
-    current_vals = all_data[all_data["Datetime"] <= now].groupby("Province")["PM25"].last().to_dict()
-    
+    if forecast_24h.empty and not pred_rows.empty:
+        forecast_24h = (
+            pred_rows.sort_values("Datetime")
+            .groupby("Province", as_index=False)
+            .head(24)
+        )
+
+    actual_rows = all_data[all_data["PM25"].notna()]
+    if "is_predicted" in actual_rows.columns:
+        actual_rows = actual_rows[actual_rows["is_predicted"] == False]
+    current_vals = (
+        actual_rows.sort_values("Datetime")
+        .groupby("Province")["PM25"]
+        .last()
+        .to_dict()
+    )
+
     ranking = (
         forecast_24h.groupby("Province")["predicted"]
         .max()
         .reset_index()
         .sort_values("predicted", ascending=False)
     )
-    
+
     # 2. Render Grid
     st.subheader("📊 สรุปสถานการณ์ 8 จังหวัดภาคเหนือ (พยากรณ์ 24h)")
-    
+
+    if ranking.empty:
+        st.info("ยังไม่มีข้อมูลพยากรณ์สำหรับแสดงสรุป 8 จังหวัด")
+        return
+
     cols = st.columns(4)
     for i, (_, row) in enumerate(ranking.iterrows()):
         prov = row["Province"]
-        pred_max = row["predicted"]
-        curr_val = current_vals.get(prov, 0)
+        pred_max = float(row["predicted"]) if pd.notna(row["predicted"]) else 0.0
+        curr_val = float(current_vals.get(prov, 0.0) or 0.0)
         info = pm25_level_info(pred_max)
-        
+
         with cols[i % 4]:
             st.markdown(
                 clean_html(f"""
@@ -734,7 +861,7 @@ def render_province_overview(all_data: pd.DataFrame, now: pd.Timestamp):
                 """),
                 unsafe_allow_html=True,
             )
-            
+
             # Select province button styled cleanly under the card
             if st.button(
                 f"เลือก {prov}",

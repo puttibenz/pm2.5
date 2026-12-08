@@ -1,0 +1,316 @@
+"""Offline unit tests for app/notify.py."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+import requests
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from app import notify  # noqa: E402
+from app.notify import (  # noqa: E402
+    build_alert_message,
+    run_notify,
+    send_line_messaging,
+    send_telegram,
+)
+
+
+def _write_dashboard_csv(path: Path, rows: list[dict]) -> None:
+    cols = ["Datetime", "Province", "PM25", "predicted", "is_predicted"]
+    pd.DataFrame(rows, columns=cols).to_csv(path, index=False)
+
+
+def test_bangkok_window_excludes_actuals_and_uses_bangkok_date(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DASHBOARD_URL", raising=False)
+    data_path = tmp_path / "dashboard_data.csv"
+
+    # 2026-03-14 20:00 UTC == 2026-03-15 03:00 Asia/Bangkok
+    now_utc = pd.Timestamp("2026-03-14T20:00:00+00:00")
+
+    _write_dashboard_csv(
+        data_path,
+        [
+            # Actual row inside 24h window MUST be excluded (is_predicted == False)
+            {
+                "Datetime": "2026-03-15 06:00:00",
+                "Province": "Chiang Mai",
+                "PM25": 180.0,
+                "predicted": 180.0,
+                "is_predicted": False,
+            },
+            # Forecast at exact now_th (<= now_th) MUST be excluded
+            {
+                "Datetime": "2026-03-15 03:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 150.0,
+                "is_predicted": True,
+            },
+            # Forecast at +25h (> 24h) MUST be excluded
+            {
+                "Datetime": "2026-03-16 04:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 160.0,
+                "is_predicted": True,
+            },
+            # Forecast exactly at threshold 50.0 (not > 50) MUST be excluded
+            {
+                "Datetime": "2026-03-15 12:00:00",
+                "Province": "Nan",
+                "PM25": float("nan"),
+                "predicted": 50.0,
+                "is_predicted": True,
+            },
+            # Valid moderate-high alert (>50, <=75)
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Chiang Rai",
+                "PM25": float("nan"),
+                "predicted": 62.5,
+                "is_predicted": True,
+            },
+            # Valid danger alert (>75) exactly at +24h boundary
+            {
+                "Datetime": "2026-03-16 03:00:00",
+                "Province": "Lampang",
+                "PM25": float("nan"),
+                "predicted": 88.3,
+                "is_predicted": True,
+            },
+        ],
+    )
+
+    msg = build_alert_message(data_path=data_path, now_th=now_utc)
+    assert msg is not None
+    # Uses Asia/Bangkok date (15 Mar 2026), not UTC date (14 Mar 2026)
+    assert "[15 Mar 2026]" in msg
+    assert "[14 Mar 2026]" not in msg
+
+    assert "Chiang Mai" not in msg
+    assert "Nan" not in msg
+    assert "🔴 Lampang: 88.3 µg/m³ (มีผลต่อสุขภาพ)" in msg
+    assert "🟠 Chiang Rai: 62.5 µg/m³ (เริ่มมีผลต่อสุขภาพ)" in msg
+    # Sorted descending by predicted value
+    assert msg.index("Lampang") < msg.index("Chiang Rai")
+    # No placeholder URL when DASHBOARD_URL is unset
+    assert "pm25-warning.streamlit.app" not in msg
+    assert "ดูรายละเอียด" not in msg
+
+
+def test_threshold_returns_none_and_dashboard_url_conditional(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_path = tmp_path / "dashboard_data.csv"
+    now_th = pd.Timestamp("2026-03-15 07:00:00")
+
+    # All below threshold -> None
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-03-15 14:00:00",
+                "Province": "Phrae",
+                "PM25": float("nan"),
+                "predicted": 48.0,
+                "is_predicted": True,
+            }
+        ],
+    )
+    assert build_alert_message(data_path=data_path, now_th=now_th) is None
+
+    # Above threshold with DASHBOARD_URL set
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-03-15 14:00:00",
+                "Province": "Phrae",
+                "PM25": float("nan"),
+                "predicted": 78.2,
+                "is_predicted": True,
+            }
+        ],
+    )
+    msg_with_url = build_alert_message(
+        data_path=data_path,
+        dashboard_url="https://pm25-north.example.com",
+        now_th=now_th,
+    )
+    assert msg_with_url is not None
+    assert "ดูรายละเอียด:\nhttps://pm25-north.example.com" in msg_with_url
+
+    # Placeholder URL must not exist in notify.py source either
+    notify_source = (REPO_ROOT / "app" / "notify.py").read_text(encoding="utf-8")
+    assert "pm25-warning.streamlit.app" not in notify_source
+    assert "notify-api.line.me" not in notify_source
+
+
+def test_send_telegram_success_error_and_redaction(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[tuple] = []
+
+    def fake_post_ok(url: str, json: dict, timeout: int):
+        calls.append((url, json, timeout))
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post_ok)
+    assert send_telegram("PM2.5 alert", "bot_secret_tok", "-10012345") is True
+    assert len(calls) == 1
+    assert calls[0][0] == "https://api.telegram.org/botbot_secret_tok/sendMessage"
+    assert calls[0][1] == {"chat_id": "-10012345", "text": "PM2.5 alert"}
+    assert calls[0][2] == notify.HTTP_TIMEOUT
+
+    def fake_post_err(url: str, json: dict, timeout: int):
+        resp = MagicMock()
+        resp.status_code = 401
+        resp.text = "Unauthorized"
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post_err)
+    assert send_telegram("PM2.5 alert", "bot_secret_tok", "-10012345") is False
+
+    def fake_post_exc(url: str, json: dict, timeout: int):
+        raise requests.RequestException("Failed connecting to botbot_secret_tok")
+
+    monkeypatch.setattr(notify.requests, "post", fake_post_exc)
+    assert send_telegram("PM2.5 alert", "bot_secret_tok", "-10012345") is False
+    out = capsys.readouterr().out
+    assert "bot_secret_tok" not in out
+    assert "***" in out
+
+    # Missing credentials should skip without calling requests.post
+    called = False
+
+    def should_not_call(*args, **kwargs):
+        nonlocal called
+        called = True
+        return MagicMock(status_code=200)
+
+    monkeypatch.setattr(notify.requests, "post", should_not_call)
+    assert send_telegram("msg", "", "123") is False
+    assert send_telegram("msg", "tok", "") is False
+    assert called is False
+
+
+def test_send_line_messaging_push_and_broadcast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: list[dict] = []
+
+    def fake_post(url: str, headers: dict, json: dict, timeout: int):
+        recorded.append(
+            {"url": url, "headers": headers, "json": json, "timeout": timeout}
+        )
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post)
+
+    # Push mode when to_id is provided
+    assert send_line_messaging("Haze alert", "line_tok_1", to_id="U123456") is True
+    assert recorded[-1]["url"] == "https://api.line.me/v2/bot/message/push"
+    assert recorded[-1]["headers"]["Authorization"] == "Bearer line_tok_1"
+    assert recorded[-1]["json"] == {
+        "to": "U123456",
+        "messages": [{"type": "text", "text": "Haze alert"}],
+    }
+
+    # Broadcast mode when to_id is empty or None
+    assert send_line_messaging("Haze alert", "line_tok_1", to_id="") is True
+    assert recorded[-1]["url"] == "https://api.line.me/v2/bot/message/broadcast"
+    assert recorded[-1]["json"] == {
+        "messages": [{"type": "text", "text": "Haze alert"}],
+    }
+    assert send_line_messaging("Haze alert", "line_tok_1", to_id=None) is True
+    assert recorded[-1]["url"] == "https://api.line.me/v2/bot/message/broadcast"
+
+    # Error handling
+    def fake_post_500(*args, **kwargs):
+        resp = MagicMock()
+        resp.status_code = 500
+        resp.text = "Server Error"
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post_500)
+    assert send_line_messaging("Haze alert", "line_tok_1", to_id="U123456") is False
+    assert send_line_messaging("Haze alert", "line_tok_1", to_id=None) is False
+    assert send_line_messaging("Haze alert", "") is False
+
+
+def test_run_notify_graceful_skip_and_multichannel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_path = tmp_path / "dashboard_data.csv"
+    now_bkk = pd.Timestamp.now(tz="Asia/Bangkok").tz_localize(None)
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": (now_bkk + pd.Timedelta(hours=2)).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 95.0,
+                "is_predicted": True,
+            }
+        ],
+    )
+
+    for var in (
+        "TELEGRAM_BOT_TOKEN",
+        "TELEGRAM_CHAT_ID",
+        "LINE_CHANNEL_ACCESS_TOKEN",
+        "LINE_TO_ID",
+        "DASHBOARD_URL",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    posted: list[str] = []
+
+    def fake_post(url: str, **kwargs):
+        posted.append(url)
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post)
+
+    # No credentials -> graceful skip (True, zero HTTP calls)
+    assert run_notify(data_path=data_path) is True
+    assert posted == []
+
+    # Partial Telegram config -> graceful skip
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "only_token")
+    assert run_notify(data_path=data_path) is True
+    assert posted == []
+
+    # Dry-run -> builds message without HTTP requests
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "chat_1")
+    assert run_notify(data_path=data_path, dry_run=True) is True
+    assert posted == []
+
+    # Configured Telegram + LINE Push + DASHBOARD_URL -> sends to both
+    monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "line_tok")
+    monkeypatch.setenv("LINE_TO_ID", "U_TARGET")
+    monkeypatch.setenv("DASHBOARD_URL", "https://dash.example.org")
+    assert run_notify(data_path=data_path, dry_run=False) is True
+    assert posted == [
+        "https://api.telegram.org/botonly_token/sendMessage",
+        "https://api.line.me/v2/bot/message/push",
+    ]

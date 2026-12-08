@@ -1,0 +1,217 @@
+{
+  "metadata": {
+    "evaluated_at_utc": "2026-12-08T15:23:56.509955+00:00",
+    "model_path": "artifacts/xgb_pm25.json",
+    "feature_list_path": "artifacts/feature_list.json",
+    "data_path": "data/processed/openmeteo_firms_merged.csv",
+    "n_features": 69,
+    "best_iteration": 233,
+    "num_boosted_rounds": 284,
+    "train_end": "2024-06-30 23:00:00",
+    "val_end": "2024-12-31 23:00:00",
+    "provinces": [
+      "Chiang Mai",
+      "Chiang Rai",
+      "Lampang",
+      "Lamphun",
+      "Mae Hong Son",
+      "Nan",
+      "Phayao",
+      "Phrae"
+    ],
+    "notebook_training_note": "notebooks/modeling.ipynb Cell 1 had return indented inside `for prov`, so artifacts/xgb_pm25.json was trained on Chiang Mai only (base_score=21.587774). train_xgboost.py uses build_features_batch() across all 8 provinces.",
+    "recursive_backtest": {
+      "origin_start": "2025-01-01 00:00:00",
+      "origin_end": "2025-12-24 00:00:00",
+      "n_origins": 358,
+      "n_provinces": 8,
+      "n_trajectories": 2864,
+      "horizon_hours": 168,
+      "hotspot_proxy_rule": "3-day trailing mean (date in [t0_date - 3d, t0_date]) applied to future days (date > t0_date), matching app/predict.py",
+      "meteorology_source": "observed actual meteorology for t0 + 1h .. t0 + 168h",
+      "vectorized_parity_check": {
+        "sample_origin": "2025-03-15 00:00:00",
+        "sample_province": "Chiang Mai",
+        "steps_checked": 168,
+        "max_feature_abs_diff": 5.820766091346741e-11,
+        "max_prediction_abs_diff": 0.0
+      }
+    }
+  },
+  "one_step": {
+    "all_8_provinces": {
+      "train": {
+        "mae": 1.3374069549823548,
+        "rmse": 3.102414397532472,
+        "r2": 0.9453345829898749,
+        "mape": 13.960522344660534,
+        "n_samples": 104448
+      },
+      "validation": {
+        "mae": 1.1265742110263934,
+        "rmse": 1.6904646542985533,
+        "r2": 0.9492623644257233,
+        "mape": 20.093885755147355,
+        "n_samples": 35328
+      },
+      "test": {
+        "mae": 1.7010400919153539,
+        "rmse": 3.2129578807249963,
+        "r2": 0.9477748957717559,
+        "mape": 21.430740029237498,
+        "n_samples": 70080
+      }
+    },
+    "chiang_mai": {
+      "train": {
+        "mae": 0.9658280505561362,
+        "rmse": 1.4966466922115547,
+        "r2": 0.9855892080267756,
+        "mape": 6.019875838133243,
+        "n_samples": 13056
+      },
+      "validation": {
+        "mae": 1.379969023330056,
+        "rmse": 2.217666439386916,
+        "r2": 0.9594931427534606,
+        "mape": 8.998959625329077,
+        "n_samples": 4416
+      },
+      "test": {
+        "mae": 2.091762865667474,
+        "rmse": 3.905250418680458,
+        "r2": 0.9344892967682655,
+        "mape": 11.551388199187834,
+        "n_samples": 8760
+      }
+    }
+  },
+  "recursive_2025": {
+    "day_1": {
+      "window_hours": "1-24",
+      "exact_horizon_h": 24,
+      "n_samples": 68736,
+      "n_exact_samples": 2864,
+      "xgboost": {
+        "window": {
+          "mae": 7.04283784631383,
+          "rmse": 9.592275618167312,
+          "r2": 0.5404104141113636
+        },
+        "exact_h": {
+          "mae": 8.705554863361007,
+          "rmse": 11.507268236696095,
+          "r2": 0.35977134180072856
+        }
+      },
+      "persistence": {
+        "window": {
+          "mae": 6.622152874767226,
+          "rmse": 9.561369097024954,
+          "r2": 0.5433672582453091
+        },
+        "exact_h": {
+          "mae": 6.4548184357541905,
+          "rmse": 9.270578423252564,
+          "r2": 0.5844681656686548
+        }
+      },
+      "diurnal_persistence": {
+        "window": {
+          "mae": 5.895526361731844,
+          "rmse": 8.708224337859143,
+          "r2": 0.6212208209323036
+        },
+        "exact_h": {
+          "mae": 6.4548184357541905,
+          "rmse": 9.270578423252564,
+          "r2": 0.5844681656686548
+        }
+      }
+    },
+    "day_3": {
+      "window_hours": "49-72",
+      "exact_horizon_h": 72,
+      "n_samples": 68736,
+      "n_exact_samples": 2864,
+      "xgboost": {
+        "window": {
+          "mae": 9.26478886322727,
+          "rmse": 12.388629709866834,
+          "r2": 0.2325630956104927
+        },
+        "exact_h": {
+          "mae": 9.054616913948646,
+          "rmse": 12.265896936569597,
+          "r2": 0.27214000616459944
+        }
+      },
+      "persistence": {
+        "window": {
+          "mae": 9.04355505121043,
+          "rmse": 12.685612802375283,
+          "r2": 0.1953277248727302
+        },
+        "exact_h": {
+          "mae": 8.25520251396648,
+          "rmse": 11.907728787987581,
+          "r2": 0.3140268832835169
+        }
+      },
+      "diurnal_persistence": {
+        "window": {
+          "mae": 7.501353002793296,
+          "rmse": 10.983583245363109,
+          "r2": 0.39676820114943545
+        },
+        "exact_h": {
+          "mae": 8.25520251396648,
+          "rmse": 11.907728787987581,
+          "r2": 0.3140268832835169
+        }
+      }
+    },
+    "day_7": {
+      "window_hours": "145-168",
+      "exact_horizon_h": 168,
+      "n_samples": 68736,
+      "n_exact_samples": 2864,
+      "xgboost": {
+        "window": {
+          "mae": 9.094511241662824,
+          "rmse": 12.520727956517774,
+          "r2": 0.2151361070540323
+        },
+        "exact_h": {
+          "mae": 9.414132888723353,
+          "rmse": 12.692831335483962,
+          "r2": 0.2190177968110939
+        }
+      },
+      "persistence": {
+        "window": {
+          "mae": 10.050301152234637,
+          "rmse": 14.12834289248282,
+          "r2": 0.0006499366888295111
+        },
+        "exact_h": {
+          "mae": 9.231215083798883,
+          "rmse": 13.237495680809166,
+          "r2": 0.15055398749430393
+        }
+      },
+      "diurnal_persistence": {
+        "window": {
+          "mae": 8.507133088919927,
+          "rmse": 12.559836480055234,
+          "r2": 0.21022540124133904
+        },
+        "exact_h": {
+          "mae": 9.231215083798883,
+          "rmse": 13.237495680809166,
+          "r2": 0.15055398749430393
+        }
+      }
+    }
+  }
+}

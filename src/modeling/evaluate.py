@@ -1,54 +1,644 @@
-"""ประเมินผลโมเดลและสร้างรายงาน"""
+"""Evaluate the trained XGBoost PM2.5 model in 1-step and recursive multi-horizon modes.
 
-import os
-import pandas as pd
+Implements two complementary evaluations on ``data/processed/openmeteo_firms_merged.csv``
+using ``artifacts/xgb_pm25.json`` and ``artifacts/feature_list.json``:
+  (A) 1-Step (Teacher-Forced) Evaluation across Train / Validation / Test 2025
+      for both All 8 Provinces and Chiang Mai individually.
+  (B) Rolling-Origin Recursive Multi-Horizon Backtest across daily 00:00 origins
+      in 2025 (2025-01-01 .. 2025-12-24, 168h horizon) comparing recursive XGBoost
+      against persistence and diurnal persistence baselines at Day 1, Day 3, and Day 7.
+
+Saves structured results to ``data/processed/backtest_metrics.json`` and prints
+Markdown summary tables.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
 import numpy as np
-import joblib
-import matplotlib.pyplot as plt
+import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-def load_model(model_path=None):
-    """โหลดโมเดลที่เทรนแล้ว"""
-    if model_path is None:
-        model_path = os.path.join("app", "saved_models", "xgboost_pm25.joblib")
-    return joblib.load(model_path)
+from app.config import (  # noqa: E402
+    FIRE_LAGS,
+    FIRE_ROLL_WINDOWS,
+    LAG_HOURS,
+    MODEL_HAZE_MONTHS,
+    PROVINCE_LABELS,
+    PROVINCE_MEAN_MAP,
+    PROVINCES,
+    WINDOWS,
+)
+from src.preprocessing.build_features import (  # noqa: E402
+    TARGET,
+    build_features_batch,
+    build_features_single_row,
+    load_feature_list,
+    load_native_model,
+)
+
+TRAIN_END = "2024-06-30 23:00:00"
+VAL_END = "2024-12-31 23:00:00"
+TEST_START = "2025-01-01 00:00:00"
+HORIZON_HOURS = 168
+
+DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "openmeteo_firms_merged.csv"
+DEFAULT_OUTPUT_JSON = REPO_ROOT / "data" / "processed" / "backtest_metrics.json"
 
 
-def evaluate_model(model, X_test, y_test):
-    """ประเมินผลโมเดล"""
-    y_pred = model.predict(X_test)
+def _resolve_path(path: Path | str) -> Path:
+    p = Path(path)
+    if not p.is_absolute() and not p.exists():
+        candidate = REPO_ROOT / p
+        if candidate.exists():
+            return candidate
+    return p
 
-    metrics = {
-        "MAE": mean_absolute_error(y_test, y_pred),
-        "RMSE": np.sqrt(mean_squared_error(y_test, y_pred)),
-        "R2": r2_score(y_test, y_pred),
+
+def compute_regression_metrics(
+    y_true: np.ndarray | pd.Series,
+    y_pred: np.ndarray,
+    *,
+    include_mape: bool = False,
+    include_n: bool = False,
+) -> dict[str, float | int]:
+    """Compute clipped (>= 0) MAE, RMSE (via sqrt), R2, and optionally MAPE."""
+    yt = np.asarray(y_true, dtype=float)
+    yp = np.clip(np.asarray(y_pred, dtype=float), 0.0, None)
+    out: dict[str, float | int] = {
+        "mae": float(mean_absolute_error(yt, yp)),
+        "rmse": float(np.sqrt(mean_squared_error(yt, yp))),
+        "r2": float(r2_score(yt, yp)),
+    }
+    if include_mape:
+        out["mape"] = float(np.mean(np.abs((yt - yp) / (yt + 1e-8))) * 100.0)
+    if include_n:
+        out["n_samples"] = int(len(yt))
+    return out
+
+
+def evaluate_one_step(
+    df: pd.DataFrame,
+    model: Any,
+    feature_list: list[str],
+    train_end: str = TRAIN_END,
+    val_end: str = VAL_END,
+) -> dict[str, dict[str, dict[str, float | int]]]:
+    """Run Mode (A): 1-step (teacher-forced) evaluation across splits and scopes."""
+    df_train_raw = df[df["Datetime"] <= train_end].copy()
+    df_val_raw = df[(df["Datetime"] > train_end) & (df["Datetime"] <= val_end)].copy()
+    df_test_raw = df[df["Datetime"] > val_end].copy()
+
+    df_train_feat = build_features_batch(
+        df_train_raw,
+        history_df=None,
+        province_mean_map=PROVINCE_MEAN_MAP,
+        province_labels=PROVINCE_LABELS,
+    ).dropna(subset=feature_list)
+    df_val_feat = build_features_batch(
+        df_val_raw,
+        history_df=df_train_raw,
+        province_mean_map=PROVINCE_MEAN_MAP,
+        province_labels=PROVINCE_LABELS,
+    ).dropna(subset=feature_list)
+    history_for_test = pd.concat([df_train_raw, df_val_raw], ignore_index=True)
+    df_test_feat = build_features_batch(
+        df_test_raw,
+        history_df=history_for_test,
+        province_mean_map=PROVINCE_MEAN_MAP,
+        province_labels=PROVINCE_LABELS,
+    ).dropna(subset=feature_list)
+
+    splits = {
+        "train": df_train_feat,
+        "validation": df_val_feat,
+        "test": df_test_feat,
     }
 
-    print("=== ผลการประเมินโมเดล ===")
-    for name, value in metrics.items():
-        print(f"{name}: {value:.4f}")
+    all_8: dict[str, dict[str, float | int]] = {}
+    chiang_mai: dict[str, dict[str, float | int]] = {}
 
-    return metrics, y_pred
+    for split_name, feat_df in splits.items():
+        preds = np.clip(model.predict(feat_df[feature_list]), 0.0, None)
+        all_8[split_name] = compute_regression_metrics(
+            feat_df[TARGET], preds, include_mape=True, include_n=True
+        )
+        cm_mask = (feat_df["Province"] == "Chiang Mai").to_numpy()
+        chiang_mai[split_name] = compute_regression_metrics(
+            feat_df.loc[cm_mask, TARGET],
+            preds[cm_mask],
+            include_mape=True,
+            include_n=True,
+        )
+
+    return {
+        "all_8_provinces": all_8,
+        "chiang_mai": chiang_mai,
+    }
 
 
-def plot_predictions(y_test, y_pred, save_path=None):
-    """พล็อตกราฟเปรียบเทียบค่าจริง vs ค่าพยากรณ์"""
-    fig, ax = plt.subplots(figsize=(12, 5))
-    ax.plot(y_test.values, label="ค่าจริง", alpha=0.8)
-    ax.plot(y_pred, label="ค่าพยากรณ์", alpha=0.8)
-    ax.set_xlabel("ลำดับข้อมูล")
-    ax.set_ylabel("PM2.5 (µg/m³)")
-    ax.set_title("เปรียบเทียบค่าจริง vs ค่าพยากรณ์ PM2.5")
-    ax.legend()
-    plt.tight_layout()
+def _verify_vectorized_parity(
+    df: pd.DataFrame,
+    model: Any,
+    feature_list: list[str],
+    origins: pd.DatetimeIndex,
+    vec_features_sample: np.ndarray,
+    vec_preds_sample: np.ndarray,
+    sample_origin: pd.Timestamp,
+    sample_province: str,
+) -> dict[str, float | str]:
+    """Verify vectorized 168-step rollout matches build_features_single_row()."""
+    if sample_origin not in origins:
+        raise ValueError(f"Sample origin {sample_origin} not found in origins.")
 
-    if save_path:
-        plt.savefig(save_path, dpi=150)
-        print(f"บันทึกกราฟสำเร็จ: {save_path}")
-    plt.show()
+    t0_date = sample_origin.normalize()
+    df_p = df[df["Province"] == sample_province].sort_values("Datetime").reset_index(drop=True)
+    recent_mask = (df_p["date"] >= t0_date - pd.Timedelta(days=3)) & (df_p["date"] <= t0_date)
+    proxy_vals = df_p.loc[recent_mask, ["hotspot_count", "frp_sum", "frp_mean"]].mean()
+
+    df_sim = (
+        df_p[
+            (df_p["Datetime"] >= sample_origin - pd.Timedelta(hours=170))
+            & (df_p["Datetime"] <= sample_origin + pd.Timedelta(hours=HORIZON_HOURS))
+        ]
+        .copy()
+        .reset_index(drop=True)
+    )
+    future_day_mask = df_sim["date"] > t0_date
+    for col in ["hotspot_count", "frp_sum", "frp_mean"]:
+        df_sim.loc[future_day_mask, col] = float(proxy_vals[col])
+    df_sim.loc[df_sim["Datetime"] > sample_origin, "PM25"] = np.nan
+
+    origin_idx = int(df_sim.index[df_sim["Datetime"] == sample_origin][0])
+    single_feats = np.empty((HORIZON_HOURS, len(feature_list)), dtype=float)
+    single_preds = np.empty(HORIZON_HOURS, dtype=float)
+
+    for h in range(1, HORIZON_HOURS + 1):
+        idx = origin_idx + h
+        x_row = build_features_single_row(df_sim, idx, feature_list)
+        pred = max(0.0, float(model.predict(x_row)[0]))
+        df_sim.at[idx, "PM25"] = pred
+        single_feats[h - 1, :] = x_row.to_numpy(dtype=float)[0]
+        single_preds[h - 1] = pred
+
+    max_feat_diff = float(np.max(np.abs(vec_features_sample - single_feats)))
+    max_pred_diff = float(np.max(np.abs(vec_preds_sample - single_preds)))
+
+    if not np.allclose(vec_features_sample, single_feats, rtol=1e-9, atol=1e-9):
+        raise AssertionError(
+            f"Vectorized feature parity check failed for {sample_province} @ {sample_origin}: "
+            f"max_abs_diff={max_feat_diff:.3e}"
+        )
+    if not np.allclose(vec_preds_sample, single_preds, rtol=1e-5, atol=1e-5):
+        raise AssertionError(
+            f"Vectorized prediction parity check failed for {sample_province} @ {sample_origin}: "
+            f"max_abs_diff={max_pred_diff:.3e}"
+        )
+
+    return {
+        "sample_origin": str(sample_origin),
+        "sample_province": sample_province,
+        "steps_checked": HORIZON_HOURS,
+        "max_feature_abs_diff": max_feat_diff,
+        "max_prediction_abs_diff": max_pred_diff,
+    }
+
+
+def evaluate_recursive_2025(
+    df: pd.DataFrame,
+    model: Any,
+    feature_list: list[str],
+    test_start: str = TEST_START,
+    horizon_hours: int = HORIZON_HOURS,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run Mode (B): rolling-origin recursive multi-horizon backtest for Test 2025."""
+    provinces = sorted(PROVINCES)
+    n_prov = len(provinces)
+
+    dt_index = df[df["Province"] == provinces[0]]["Datetime"].reset_index(drop=True)
+    for prov in provinces[1:]:
+        prov_dts = df[df["Province"] == prov]["Datetime"].reset_index(drop=True)
+        if not (prov_dts == dt_index).all():
+            raise ValueError(f"Timestamp grid mismatch for province {prov}.")
+
+    max_dt = pd.Timestamp(dt_index.max())
+    last_origin = (max_dt - pd.Timedelta(hours=horizon_hours)).floor("D")
+    origins = pd.date_range(start=test_start, end=last_origin, freq="D")
+    n_orig = len(origins)
+    n_traj = n_orig * n_prov
+
+    dt_to_pos = pd.Series(np.arange(len(dt_index)), index=dt_index)
+    orig_pos = dt_to_pos.loc[origins].to_numpy()
+
+    cols_needed = [
+        "PM25",
+        "temperature_2m",
+        "relative_humidity_2m",
+        "precipitation",
+        "surface_pressure",
+        "wind_speed_10m",
+        "wind_direction_10m",
+        "hotspot_count",
+        "frp_sum",
+        "frp_mean",
+    ]
+    arr = {
+        col: np.stack(
+            [df[df["Province"] == p][col].to_numpy(dtype=float) for p in provinces],
+            axis=0,
+        )
+        for col in cols_needed
+    }
+
+    # Operational 3-day trailing hotspot proxy: date in [t0_date - 3d, t0_date] (4 calendar days)
+    daily = (
+        df.groupby(["Province", "date"], as_index=False)[
+            ["hotspot_count", "frp_sum", "frp_mean"]
+        ]
+        .mean()
+        .sort_values(["Province", "date"])
+    )
+    for col in ["hotspot_count", "frp_sum", "frp_mean"]:
+        daily[f"proxy_{col}"] = daily.groupby("Province")[col].transform(
+            lambda s: s.rolling(4, min_periods=1).mean()
+        )
+    proxy_lookup = daily.set_index(["Province", "date"])[
+        ["proxy_hotspot_count", "proxy_frp_sum", "proxy_frp_mean"]
+    ]
+
+    # Buffer spans [t0 - 170h .. t0 + 168h]; index 170 = t0, indices 171..338 = t0+1h..t0+168h
+    h_hist = 171
+    offsets = np.arange(-170, horizon_hours + 1)
+    pos_grid = orig_pos[:, None] + offsets[None, :]
+
+    traj_prov_idx = np.repeat(np.arange(n_prov), n_orig)
+    traj_orig_idx = np.tile(np.arange(n_orig), n_prov)
+    traj_pos = pos_grid[traj_orig_idx, :]
+
+    pm25_all = arr["PM25"][traj_prov_idx[:, None], traj_pos].copy()
+    y_true_fut = pm25_all[:, h_hist:].copy()
+
+    # Baseline 1: persistence y_hat(t0 + h) = y(t0)
+    y_t0 = pm25_all[:, h_hist - 1]
+    preds_persistence = np.repeat(y_t0[:, None], horizon_hours, axis=1)
+
+    # Baseline 2: diurnal persistence y_hat(t0 + h) = y(t0 - 24h + ((h - 1) % 24) + 1)
+    diurnal_offsets = -24 + ((np.arange(1, horizon_hours + 1) - 1) % 24) + 1
+    diurnal_indices = (h_hist - 1) + diurnal_offsets
+    preds_diurnal = pm25_all[:, diurnal_indices]
+
+    # Recursive XGBoost buffers (actual PM2.5 <= t0, NaN for future)
+    pm25_buf = pm25_all.copy()
+    pm25_buf[:, h_hist:] = np.nan
+
+    temp_buf = arr["temperature_2m"][traj_prov_idx[:, None], traj_pos]
+    rh_buf = arr["relative_humidity_2m"][traj_prov_idx[:, None], traj_pos]
+    precip_buf = arr["precipitation"][traj_prov_idx[:, None], traj_pos]
+    press_buf = arr["surface_pressure"][traj_prov_idx[:, None], traj_pos]
+    ws_buf = arr["wind_speed_10m"][traj_prov_idx[:, None], traj_pos]
+    wd_buf = arr["wind_direction_10m"][traj_prov_idx[:, None], traj_pos]
+
+    hs_buf = arr["hotspot_count"][traj_prov_idx[:, None], traj_pos].copy()
+    frp_sum_buf = arr["frp_sum"][traj_prov_idx[:, None], traj_pos].copy()
+    frp_mean_buf = arr["frp_mean"][traj_prov_idx[:, None], traj_pos].copy()
+
+    orig_dates = origins.normalize()
+    p_hs = np.empty(n_traj, dtype=float)
+    p_fs = np.empty(n_traj, dtype=float)
+    p_fm = np.empty(n_traj, dtype=float)
+    for p_i, p_name in enumerate(provinces):
+        sub = proxy_lookup.loc[p_name].loc[orig_dates]
+        sl = slice(p_i * n_orig, (p_i + 1) * n_orig)
+        p_hs[sl] = sub["proxy_hotspot_count"].to_numpy(dtype=float)
+        p_fs[sl] = sub["proxy_frp_sum"].to_numpy(dtype=float)
+        p_fm[sl] = sub["proxy_frp_mean"].to_numpy(dtype=float)
+
+    # Future days (date > t0_date, i.e., offsets >= 24 => buf index >= h_hist + 23) use operational proxy
+    hs_buf[:, h_hist + 23 :] = p_hs[:, None]
+    frp_sum_buf[:, h_hist + 23 :] = p_fs[:, None]
+    frp_mean_buf[:, h_hist + 23 :] = p_fm[:, None]
+
+    feat_idx = {feat: i for i, feat in enumerate(feature_list)}
+    x_step = np.empty((n_traj, len(feature_list)), dtype=float)
+    prov_label_vec = np.array([PROVINCE_LABELS[provinces[pi]] for pi in traj_prov_idx], dtype=float)
+    prov_enc_vec = np.array([PROVINCE_MEAN_MAP[provinces[pi]] for pi in traj_prov_idx], dtype=float)
+    step_dts_per_orig = [
+        pd.DatetimeIndex(origins + pd.Timedelta(hours=h)) for h in range(1, horizon_hours + 1)
+    ]
+
+    sample_prov = "Chiang Mai"
+    sample_origin = pd.Timestamp("2025-03-15 00:00:00")
+    if sample_origin not in origins:
+        sample_origin = origins[len(origins) // 2]
+    sample_traj_idx = provinces.index(sample_prov) * n_orig + int(np.where(origins == sample_origin)[0][0])
+    sample_feats = np.empty((horizon_hours, len(feature_list)), dtype=float)
+
+    preds_xgb = np.empty((n_traj, horizon_hours), dtype=float)
+
+    for h_idx in range(horizon_hours):
+        idx = h_hist + h_idx
+        dt_o = step_dts_per_orig[h_idx]
+        yr = np.tile(dt_o.year.to_numpy(dtype=float), n_prov)
+        mo = np.tile(dt_o.month.to_numpy(dtype=float), n_prov)
+        dy = np.tile(dt_o.day.to_numpy(dtype=float), n_prov)
+        hr = np.tile(dt_o.hour.to_numpy(dtype=float), n_prov)
+        haze = np.isin(mo, MODEL_HAZE_MONTHS).astype(float)
+
+        t2m = temp_buf[:, idx]
+        rh = rh_buf[:, idx]
+        prec = precip_buf[:, idx]
+        pres = press_buf[:, idx]
+        ws = ws_buf[:, idx]
+        wd = wd_buf[:, idx]
+        hs = hs_buf[:, idx]
+        fs = frp_sum_buf[:, idx]
+        fm = frp_mean_buf[:, idx]
+
+        hs_log = np.log1p(hs)
+        fs_log = np.log1p(fs)
+        fm_log = np.log1p(fm)
+
+        x_step[:, feat_idx["temperature_2m"]] = t2m
+        x_step[:, feat_idx["relative_humidity_2m"]] = rh
+        x_step[:, feat_idx["precipitation_log"]] = np.log1p(prec)
+        x_step[:, feat_idx["surface_pressure"]] = pres
+        x_step[:, feat_idx["wind_speed_10m"]] = ws
+        x_step[:, feat_idx["wind_dir_sin"]] = np.sin(np.radians(wd))
+        x_step[:, feat_idx["wind_dir_cos"]] = np.cos(np.radians(wd))
+        x_step[:, feat_idx["hotspot_log"]] = hs_log
+        x_step[:, feat_idx["frp_sum_log"]] = fs_log
+        x_step[:, feat_idx["frp_mean_log"]] = fm_log
+        x_step[:, feat_idx["hour_sin"]] = np.sin(2.0 * np.pi * hr / 24.0)
+        x_step[:, feat_idx["hour_cos"]] = np.cos(2.0 * np.pi * hr / 24.0)
+        x_step[:, feat_idx["month_sin"]] = np.sin(2.0 * np.pi * mo / 12.0)
+        x_step[:, feat_idx["month_cos"]] = np.cos(2.0 * np.pi * mo / 12.0)
+        x_step[:, feat_idx["day_sin"]] = np.sin(2.0 * np.pi * dy / 365.0)
+        x_step[:, feat_idx["day_cos"]] = np.cos(2.0 * np.pi * dy / 365.0)
+        x_step[:, feat_idx["is_haze_season"]] = haze
+        x_step[:, feat_idx["year"]] = yr
+        x_step[:, feat_idx["province_label"]] = prov_label_vec
+        x_step[:, feat_idx["province_target_enc"]] = prov_enc_vec
+        x_step[:, feat_idx["temp_x_humidity"]] = t2m * rh / 100.0
+        x_step[:, feat_idx["hotspot_x_haze"]] = hs_log * haze
+        x_step[:, feat_idx["frp_x_haze"]] = fs_log * haze
+        x_step[:, feat_idx["wind_x_hotspot"]] = ws * hs_log
+
+        for lag in LAG_HOURS:
+            x_step[:, feat_idx[f"pm25_lag_{lag}h"]] = pm25_buf[:, idx - lag]
+        for lag in FIRE_LAGS:
+            hs_l = hs_buf[:, idx - lag]
+            x_step[:, feat_idx[f"hotspot_lag_{lag}h"]] = hs_l
+            x_step[:, feat_idx[f"frp_sum_lag_{lag}h"]] = frp_sum_buf[:, idx - lag]
+            x_step[:, feat_idx[f"hotspot_log_lag_{lag}h"]] = np.log1p(hs_l)
+
+        for w in WINDOWS:
+            sl_pm = pm25_buf[:, idx - w : idx]
+            x_step[:, feat_idx[f"pm25_roll_mean_{w}h"]] = sl_pm.mean(axis=1)
+            x_step[:, feat_idx[f"pm25_roll_std_{w}h"]] = sl_pm.std(axis=1, ddof=1)
+            x_step[:, feat_idx[f"pm25_roll_max_{w}h"]] = sl_pm.max(axis=1)
+
+        for w in FIRE_ROLL_WINDOWS:
+            x_step[:, feat_idx[f"hotspot_roll_sum_{w}h"]] = hs_buf[:, idx - w : idx].sum(axis=1)
+            x_step[:, feat_idx[f"frp_roll_sum_{w}h"]] = frp_sum_buf[:, idx - w : idx].sum(axis=1)
+
+        x_step[:, feat_idx["pm25_delta_1h"]] = pm25_buf[:, idx - 1] - pm25_buf[:, idx - 2]
+        x_step[:, feat_idx["pm25_delta_24h"]] = pm25_buf[:, idx - 1] - pm25_buf[:, idx - 25]
+        x_step[:, feat_idx["humidity_delta_1h"]] = rh - rh_buf[:, idx - 1]
+        x_step[:, feat_idx["humidity_delta_24h"]] = rh - rh_buf[:, idx - 24]
+
+        sample_feats[h_idx, :] = x_step[sample_traj_idx, :]
+        y_hat = np.clip(model.predict(x_step), 0.0, None)
+        pm25_buf[:, idx] = y_hat
+        preds_xgb[:, h_idx] = y_hat
+
+    parity_info = _verify_vectorized_parity(
+        df=df,
+        model=model,
+        feature_list=feature_list,
+        origins=origins,
+        vec_features_sample=sample_feats,
+        vec_preds_sample=preds_xgb[sample_traj_idx, :],
+        sample_origin=sample_origin,
+        sample_province=sample_prov,
+    )
+
+    horizon_specs = [
+        ("day_1", "1-24", 0, 24, 24),
+        ("day_3", "49-72", 48, 72, 72),
+        ("day_7", "145-168", 144, 168, 168),
+    ]
+    model_preds = {
+        "xgboost": preds_xgb,
+        "persistence": preds_persistence,
+        "diurnal_persistence": preds_diurnal,
+    }
+
+    recursive_results: dict[str, Any] = {}
+    for key, win_label, start_idx, end_idx, exact_h in horizon_specs:
+        yt_win = y_true_fut[:, start_idx:end_idx].reshape(-1)
+        yt_exact = y_true_fut[:, exact_h - 1]
+        day_block: dict[str, Any] = {
+            "window_hours": win_label,
+            "exact_horizon_h": exact_h,
+            "n_samples": int(len(yt_win)),
+            "n_exact_samples": int(len(yt_exact)),
+        }
+        for model_name, pred_arr in model_preds.items():
+            yp_win = pred_arr[:, start_idx:end_idx].reshape(-1)
+            yp_exact = pred_arr[:, exact_h - 1]
+            day_block[model_name] = {
+                "window": compute_regression_metrics(yt_win, yp_win),
+                "exact_h": compute_regression_metrics(yt_exact, yp_exact),
+            }
+        recursive_results[key] = day_block
+
+    backtest_meta = {
+        "origin_start": str(origins[0]),
+        "origin_end": str(origins[-1]),
+        "n_origins": int(n_orig),
+        "n_provinces": int(n_prov),
+        "n_trajectories": int(n_traj),
+        "horizon_hours": int(horizon_hours),
+        "hotspot_proxy_rule": (
+            "3-day trailing mean (date in [t0_date - 3d, t0_date]) applied to "
+            "future days (date > t0_date), matching app/predict.py"
+        ),
+        "meteorology_source": "observed actual meteorology for t0 + 1h .. t0 + 168h",
+        "vectorized_parity_check": parity_info,
+    }
+    return recursive_results, backtest_meta
+
+
+def print_markdown_report(metrics: dict[str, Any]) -> None:
+    """Print Markdown tables summarizing 1-step and recursive 2025 backtest metrics."""
+    print("\n## Mode A: 1-Step (Teacher-Forced) Evaluation\n")
+    print("| Scope | Split | Samples | MAE (µg/m³) | RMSE (µg/m³) | R² | MAPE (%) |")
+    print("|---|---|---:|---:|---:|---:|---:|")
+    for scope_key, scope_label in [
+        ("all_8_provinces", "All 8 Provinces"),
+        ("chiang_mai", "Chiang Mai Only"),
+    ]:
+        for split_key, split_label in [
+            ("train", "Train"),
+            ("validation", "Validation"),
+            ("test", "Test 2025"),
+        ]:
+            m = metrics["one_step"][scope_key][split_key]
+            print(
+                f"| {scope_label} | {split_label} | {m['n_samples']:,} | "
+                f"{m['mae']:.3f} | {m['rmse']:.3f} | {m['r2']:.4f} | {m['mape']:.2f}% |"
+            )
+
+    print("\n## Mode B: Rolling-Origin Recursive Multi-Horizon Backtest (Test 2025)\n")
+    meta = metrics["metadata"]["recursive_backtest"]
+    parity = meta["vectorized_parity_check"]
+    print(
+        f"- Origins: `{meta['origin_start']}` to `{meta['origin_end']}` "
+        f"({meta['n_origins']} daily 00:00 origins × {meta['n_provinces']} provinces = "
+        f"{meta['n_trajectories']:,} trajectories)"
+    )
+    print(
+        f"- Vectorized vs `build_features_single_row` parity ({parity['sample_province']} @ "
+        f"{parity['sample_origin']}, {parity['steps_checked']} steps): "
+        f"`max_feature_abs_diff={parity['max_feature_abs_diff']:.3e}`, "
+        f"`max_prediction_abs_diff={parity['max_prediction_abs_diff']:.3e}`\n"
+    )
+
+    print(
+        "| Horizon | Slice | n_samples | Model | MAE (µg/m³) | RMSE (µg/m³) | R² |"
+    )
+    print("|---|---|---:|---|---:|---:|---:|")
+    for day_key, day_label in [("day_1", "Day 1"), ("day_3", "Day 3"), ("day_7", "Day 7")]:
+        d = metrics["recursive_2025"][day_key]
+        for slice_key, slice_label, n_val in [
+            ("window", f"{d['window_hours']}h window", d["n_samples"]),
+            ("exact_h", f"h={d['exact_horizon_h']}h exact", d["n_exact_samples"]),
+        ]:
+            for model_key, model_label in [
+                ("xgboost", "XGBoost (Recursive)"),
+                ("persistence", "Persistence"),
+                ("diurnal_persistence", "Diurnal Persistence"),
+            ]:
+                m = d[model_key][slice_key]
+                print(
+                    f"| {day_label} | {slice_label} | {n_val:,} | {model_label} | "
+                    f"{m['mae']:.3f} | {m['rmse']:.3f} | {m['r2']:.4f} |"
+                )
+
+
+def run_evaluation(
+    model_path: Path | None = None,
+    feature_path: Path | None = None,
+    data_path: Path = DEFAULT_DATA_PATH,
+    output_json: Path = DEFAULT_OUTPUT_JSON,
+) -> dict[str, Any]:
+    """Load artifacts and dataset, run 1-step + recursive 2025 backtest, and save JSON."""
+    resolved_data = _resolve_path(data_path)
+    resolved_out = Path(output_json)
+    if not resolved_out.is_absolute():
+        resolved_out = REPO_ROOT / resolved_out
+
+    model = load_native_model(model_path)
+    feature_list = load_feature_list(feature_path)
+
+    df = pd.read_csv(resolved_data)
+    df["Datetime"] = pd.to_datetime(df["Datetime"])
+    df["date"] = df["Datetime"].dt.normalize()
+    df = df.sort_values(["Province", "Datetime"]).reset_index(drop=True)
+
+    one_step_metrics = evaluate_one_step(df, model, feature_list)
+    recursive_metrics, recursive_meta = evaluate_recursive_2025(df, model, feature_list)
+
+    best_iter = getattr(model, "best_iteration", None)
+    try:
+        n_trees = int(model.get_booster().num_boosted_rounds())
+    except Exception:
+        n_trees = None
+
+    results: dict[str, Any] = {
+        "metadata": {
+            "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
+            "model_path": str(model_path) if model_path is not None else "artifacts/xgb_pm25.json",
+            "feature_list_path": (
+                str(feature_path) if feature_path is not None else "artifacts/feature_list.json"
+            ),
+            "data_path": "data/processed/openmeteo_firms_merged.csv",
+            "n_features": int(len(feature_list)),
+            "best_iteration": int(best_iter) if best_iter is not None else None,
+            "num_boosted_rounds": n_trees,
+            "train_end": TRAIN_END,
+            "val_end": VAL_END,
+            "provinces": sorted(PROVINCES),
+            "notebook_training_note": (
+                "notebooks/modeling.ipynb Cell 1 had return indented inside `for prov`, so "
+                "artifacts/xgb_pm25.json was trained on Chiang Mai only (base_score=21.587774). "
+                "train_xgboost.py uses build_features_batch() across all 8 provinces."
+            ),
+            "recursive_backtest": recursive_meta,
+        },
+        "one_step": one_step_metrics,
+        "recursive_2025": recursive_metrics,
+    }
+
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    with open(resolved_out, "w", encoding="utf-8") as f:
+        json.dump(results, f, indent=2, ensure_ascii=False)
+
+    print_markdown_report(results)
+    print(f"\nSaved backtest metrics -> {resolved_out}")
+    return results
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Evaluate XGBoost PM2.5 model (1-step and 2025 recursive backtest)."
+    )
+    parser.add_argument(
+        "--model-path",
+        type=Path,
+        default=None,
+        help="Path to native XGBoost JSON model (defaults to artifacts/xgb_pm25.json).",
+    )
+    parser.add_argument(
+        "--feature-path",
+        type=Path,
+        default=None,
+        help="Path to feature_list.json (defaults to artifacts/feature_list.json).",
+    )
+    parser.add_argument(
+        "--data-path",
+        type=Path,
+        default=DEFAULT_DATA_PATH,
+        help="Path to merged dataset CSV.",
+    )
+    parser.add_argument(
+        "--output-json",
+        type=Path,
+        default=DEFAULT_OUTPUT_JSON,
+        help="Path to output backtest_metrics.json.",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    run_evaluation(
+        model_path=args.model_path,
+        feature_path=args.feature_path,
+        data_path=args.data_path,
+        output_json=args.output_json,
+    )
 
 
 if __name__ == "__main__":
-    # TODO: โหลดข้อมูล test set และรันประเมินผล
-    print("กรุณาเตรียม test set ก่อนรัน evaluate.py")
+    main()
