@@ -1,18 +1,20 @@
 """Streamlit Dashboard — PM2.5 Early Warning System, Northern Thailand"""
 
-import sys
+import json
 import os
+import sys
+from pathlib import Path
+
 # เพิ่ม root และ app directory เข้า path เพื่อให้ import ได้ทุกสภาพแวดล้อม
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 sys.path.insert(0, os.path.abspath(os.path.dirname(__file__)))
 
 import numpy as np
 import pandas as pd
-import joblib
-import textwrap
-import streamlit as st
 import plotly.express as px
-from pathlib import Path
+import plotly.graph_objects as go
+import streamlit as st
+from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 from components import (
     PROVINCE_COORDS,
@@ -25,6 +27,11 @@ from components import (
     pm25_level_info,
     render_alert_section,
     render_province_overview,
+)
+from src.preprocessing.build_features import (
+    build_features_single_row,
+    load_feature_list,
+    load_native_model,
 )
 
 # ─── Page Config ──────────────────────────────────────────────────────────────
@@ -155,17 +162,8 @@ st.markdown(
 @st.cache_resource(show_spinner="⚙️ กำลังโหลดโมเดล...")
 def load_model_artifacts():
     try:
-        model  = joblib.load(ROOT / "artifacts" / "xgboost_pm25.pkl")
-        
-        # Try to load feature list from JSON (PRD BUG-03)
-        feat_path = ROOT / "artifacts" / "feature_list.json"
-        if feat_path.exists():
-            import json
-            with open(feat_path, encoding='utf-8') as f:
-                feature_names = json.load(f)
-        else:
-            feature_names = list(model.feature_names_in_)
-            
+        model = load_native_model(ROOT / "artifacts" / "xgb_pm25.json")
+        feature_names = load_feature_list(ROOT / "artifacts" / "feature_list.json")
         return model, feature_names
     except Exception as e:
         st.error(f"❌ ไม่สามารถโหลด Model Artifacts ได้: {e}")
@@ -190,19 +188,263 @@ def load_dashboard_data() -> pd.DataFrame:
 @st.cache_data(show_spinner="🛰️ กำลังโหลดข้อมูล FIRMS...", ttl=3600)
 def load_firms_data() -> pd.DataFrame:
     path = ROOT / "data" / "processed" / "firms_recent_hotspots.csv"
-    if not path.exists():
+    if not path.exists() or path.stat().st_size == 0:
         return pd.DataFrame(columns=["acq_date", "latitude", "longitude", "frp"])
-    df = pd.read_csv(path)
-    df["acq_date"] = pd.to_datetime(df["acq_date"])
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame(columns=["acq_date", "latitude", "longitude", "frp"])
+    if df.empty:
+        return pd.DataFrame(columns=["acq_date", "latitude", "longitude", "frp"])
+    df["acq_date"] = pd.to_datetime(df["acq_date"], errors="coerce")
     return df
 
 
 @st.cache_data(show_spinner="🧠 กำลังโหลด SHAP values...", ttl=3600)
 def load_shap_data() -> pd.DataFrame | None:
     path = ROOT / "data" / "processed" / "shap_latest.csv"
-    if path.exists():
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
         return pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return None
+
+
+@st.cache_data(show_spinner="📊 กำลังโหลดผลประเมินรายวัน...", ttl=1800)
+def load_model_metrics() -> pd.DataFrame:
+    path = ROOT / "predictions" / "model_metrics.csv"
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    required = {"date", "horizon_h", "n_samples", "mae_xgb", "rmse_xgb"}
+    if df.empty or not required.issubset(df.columns):
+        return pd.DataFrame()
+    df = df.copy()
+    df["date"] = df["date"].astype(str)
+    for col in (
+        "horizon_h",
+        "n_samples",
+        "mae_xgb",
+        "rmse_xgb",
+        "bias_xgb",
+        "mae_persistence",
+        "rmse_persistence",
+        "mae_openmeteo",
+        "rmse_openmeteo",
+    ):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            df[col] = np.nan
+    df = df[df["horizon_h"].notna() & df["n_samples"].notna()].copy()
+    df["horizon_h"] = df["horizon_h"].astype(int)
+    df["n_samples"] = df["n_samples"].astype(int)
+    return df
+
+
+@st.cache_data(show_spinner="📜 กำลังโหลดประวัติพยากรณ์...", ttl=1800)
+def load_predictions_history() -> pd.DataFrame:
+    path = ROOT / "predictions" / "predictions_history.csv"
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    required = {"origin_datetime", "target_datetime", "Province", "horizon_h", "predicted_pm25"}
+    if df.empty or not required.issubset(df.columns):
+        return pd.DataFrame()
+    df = df.copy()
+    df["origin_datetime"] = pd.to_datetime(df["origin_datetime"], errors="coerce")
+    df["target_datetime"] = pd.to_datetime(df["target_datetime"], errors="coerce")
+    df["horizon_h"] = pd.to_numeric(df["horizon_h"], errors="coerce")
+    df["predicted_pm25"] = pd.to_numeric(df["predicted_pm25"], errors="coerce")
+    for col in ("openmeteo_aq_pred", "persistence_pred"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            df[col] = np.nan
+    df = df[
+        df["target_datetime"].notna()
+        & df["horizon_h"].notna()
+        & df["predicted_pm25"].notna()
+    ].copy()
+    df["horizon_h"] = df["horizon_h"].astype(int)
+    return df
+
+
+@st.cache_data(show_spinner="🧪 กำลังโหลดผล Backtest...", ttl=3600)
+def load_backtest_metrics() -> dict | None:
+    path = ROOT / "data" / "processed" / "backtest_metrics.json"
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+# ─── Performance & Evaluation Helpers ──────────────────────────────────────────
+
+def _weighted_mean(df: pd.DataFrame, val_col: str, w_col: str = "n_samples") -> float | None:
+    if df.empty or val_col not in df.columns or w_col not in df.columns:
+        return None
+    valid = df[df[val_col].notna() & df[w_col].notna() & (df[w_col] > 0)]
+    if valid.empty:
+        return None
+    return float((valid[val_col] * valid[w_col]).sum() / valid[w_col].sum())
+
+
+def _weighted_rmse(df: pd.DataFrame, val_col: str, w_col: str = "n_samples") -> float | None:
+    if df.empty or val_col not in df.columns or w_col not in df.columns:
+        return None
+    valid = df[df[val_col].notna() & df[w_col].notna() & (df[w_col] > 0)]
+    if valid.empty:
+        return None
+    return float(np.sqrt(((valid[val_col] ** 2) * valid[w_col]).sum() / valid[w_col].sum()))
+
+
+def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
+    cols = [
+        "date", "horizon_h", "n_samples",
+        "mae_xgb", "rmse_xgb", "bias_xgb",
+        "mae_persistence", "rmse_persistence",
+        "mae_openmeteo", "rmse_openmeteo",
+    ]
+    if joined.empty:
+        return pd.DataFrame(columns=cols)
+
+    df = joined.copy()
+    df["date"] = df["target_datetime"].dt.strftime("%Y-%m-%d")
+    records = []
+    for (date_str, horizon_h), grp in df.groupby(["date", "horizon_h"], sort=True):
+        y_true = grp["PM25"].to_numpy(dtype=float)
+        y_pred = grp["predicted_pm25"].to_numpy(dtype=float)
+        mae_xgb = float(mean_absolute_error(y_true, y_pred))
+        rmse_xgb = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+        bias_xgb = float((y_pred - y_true).mean())
+
+        valid_p = grp[grp["persistence_pred"].notna()]
+        mae_p = float(mean_absolute_error(valid_p["PM25"], valid_p["persistence_pred"])) if not valid_p.empty else np.nan
+        rmse_p = float(np.sqrt(mean_squared_error(valid_p["PM25"], valid_p["persistence_pred"]))) if not valid_p.empty else np.nan
+
+        valid_om = grp[grp["openmeteo_aq_pred"].notna()]
+        mae_om = float(mean_absolute_error(valid_om["PM25"], valid_om["openmeteo_aq_pred"])) if not valid_om.empty else np.nan
+        rmse_om = float(np.sqrt(mean_squared_error(valid_om["PM25"], valid_om["openmeteo_aq_pred"]))) if not valid_om.empty else np.nan
+
+        records.append({
+            "date": str(date_str),
+            "horizon_h": int(horizon_h),
+            "n_samples": int(len(grp)),
+            "mae_xgb": mae_xgb,
+            "rmse_xgb": rmse_xgb,
+            "bias_xgb": bias_xgb,
+            "mae_persistence": mae_p,
+            "rmse_persistence": rmse_p,
+            "mae_openmeteo": mae_om,
+            "rmse_openmeteo": rmse_om,
+        })
+    return pd.DataFrame(records, columns=cols).sort_values(["date", "horizon_h"]).reset_index(drop=True)
+
+
+def _metric_val(d: dict | None, *keys: str) -> float | None:
+    if not isinstance(d, dict):
+        return None
+    for k in keys:
+        if k in d and d[k] is not None:
+            try:
+                return float(d[k])
+            except (TypeError, ValueError):
+                return None
     return None
+
+
+def _build_backtest_recursive_df(backtest: dict) -> pd.DataFrame:
+    rec = backtest.get("recursive_2025")
+    if not isinstance(rec, dict):
+        return pd.DataFrame()
+
+    day_labels = {
+        "day_1": "Day 1",
+        "day_3": "Day 3",
+        "day_7": "Day 7",
+    }
+    method_labels = {
+        "xgboost": "XGBoost (Recursive)",
+        "persistence": "Persistence",
+        "diurnal_persistence": "Diurnal Persistence",
+    }
+
+    rows = []
+    for day_key, day_title in day_labels.items():
+        block = rec.get(day_key)
+        if not isinstance(block, dict):
+            continue
+        window_hours = block.get("window_hours", "")
+        exact_h = block.get("exact_horizon_h", "")
+        n_samples = block.get("n_samples", np.nan)
+        horizon_label = f"{day_title} ({window_hours}h)" if window_hours else day_title
+
+        for m_key, m_label in method_labels.items():
+            m_data = block.get(m_key)
+            if not isinstance(m_data, dict):
+                continue
+            win = m_data.get("window", m_data) if isinstance(m_data.get("window", m_data), dict) else {}
+            ex = m_data.get("exact_h", {}) if isinstance(m_data.get("exact_h"), dict) else {}
+            rows.append({
+                "Horizon": horizon_label,
+                "Method": m_label,
+                "Window MAE": _metric_val(win, "mae", "MAE"),
+                "Window RMSE": _metric_val(win, "rmse", "RMSE"),
+                "Window R²": _metric_val(win, "r2", "R2"),
+                "Exact Horizon": f"{exact_h}h" if exact_h != "" else "-",
+                "Exact MAE": _metric_val(ex, "mae", "MAE"),
+                "Exact RMSE": _metric_val(ex, "rmse", "RMSE"),
+                "Exact R²": _metric_val(ex, "r2", "R2"),
+                "Samples": int(n_samples) if pd.notna(n_samples) else np.nan,
+            })
+    return pd.DataFrame(rows)
+
+
+def _build_backtest_onestep_df(backtest: dict) -> pd.DataFrame:
+    one_step = backtest.get("one_step")
+    if not isinstance(one_step, dict):
+        return pd.DataFrame()
+
+    scope_labels = {
+        "all_8_provinces": "All 8 Provinces",
+        "chiang_mai": "Chiang Mai",
+    }
+    split_labels = {
+        "train": "Train",
+        "validation": "Validation",
+        "test": "Test 2025",
+    }
+
+    rows = []
+    for scope_key, scope_name in scope_labels.items():
+        scope_data = one_step.get(scope_key)
+        if not isinstance(scope_data, dict):
+            continue
+        for split_key, split_name in split_labels.items():
+            metrics = scope_data.get(split_key)
+            if not isinstance(metrics, dict):
+                continue
+            rows.append({
+                "Dataset": scope_name,
+                "Split": split_name,
+                "MAE": _metric_val(metrics, "mae", "MAE"),
+                "RMSE": _metric_val(metrics, "rmse", "RMSE"),
+                "R²": _metric_val(metrics, "r2", "R2"),
+                "MAPE (%)": _metric_val(metrics, "mape", "MAPE"),
+                "Samples": metrics.get("n_samples", np.nan),
+            })
+    return pd.DataFrame(rows)
 
 
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
@@ -229,7 +471,7 @@ with st.sidebar:
     st.caption("🌤️ สภาพอากาศ: Open-Meteo API")
     st.caption("🤖 โมเดล: XGBoost (69 features)")
     st.divider()
-    
+
     last_update = all_data['Datetime'].max()
     st.caption(f"อัปเดตล่าสุด: {last_update.strftime('%d %b %Y %H:%M')} ICT")
 
@@ -238,14 +480,21 @@ prov_data = all_data[all_data["Province"] == province].sort_values("Datetime").r
 firms = load_firms_data()
 now = pd.Timestamp.now(tz='Asia/Bangkok').tz_localize(None).floor('h')
 
-actual_data = prov_data[prov_data["is_predicted"] == False]
+is_actual_row = prov_data["is_predicted"].astype(str).str.strip().str.lower().isin(["false", "0"])
+actual_data = prov_data[is_actual_row & prov_data["PM25"].notna()]
 latest = actual_data.iloc[-1] if not actual_data.empty else prov_data.iloc[0]
-fore_period = prov_data[prov_data["is_predicted"] == True].head(168)
+fore_period = prov_data[(~is_actual_row) & prov_data["predicted"].notna()].head(168)
 
-pm25_now = float(latest["PM25"])
+pm25_now = float(latest["PM25"]) if pd.notna(latest["PM25"]) else 0.0
 pm25_pred_max = float(fore_period["predicted"].max()) if not fore_period.empty else pm25_now
-pm25_trend = float(fore_period["predicted"].mean() - actual_data.tail(168)["PM25"].mean()) if not fore_period.empty and not actual_data.empty else 0.0
-wind_deg = float(latest.get("wind_direction_10m", 0))
+pm25_trend = (
+    float(fore_period["predicted"].mean() - actual_data.tail(168)["PM25"].mean())
+    if not fore_period.empty and not actual_data.empty
+    else 0.0
+)
+wind_deg = float(latest["wind_direction_10m"]) if "wind_direction_10m" in latest and pd.notna(latest["wind_direction_10m"]) else 0.0
+temp_now = float(latest["temperature_2m"]) if "temperature_2m" in latest and pd.notna(latest["temperature_2m"]) else 0.0
+rh_now = float(latest["relative_humidity_2m"]) if "relative_humidity_2m" in latest and pd.notna(latest["relative_humidity_2m"]) else 0.0
 
 st.markdown(
     clean_html(f"""
@@ -282,13 +531,18 @@ st.markdown(
 )
 
 k1, k2, k3, k4 = st.columns(4)
-prev_24h_data = prov_data[prov_data["Datetime"] <= now - pd.Timedelta(days=1)]
+prev_24h_data = actual_data[actual_data["Datetime"] <= latest["Datetime"] - pd.Timedelta(days=1)] if not actual_data.empty else actual_data
 prev_24h = prev_24h_data.iloc[-1] if not prev_24h_data.empty else latest
-recent_firms = firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=1)]
+recent_firms = (
+    firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=1)]
+    if not firms.empty and firms["acq_date"].notna().any()
+    else firms
+)
 info_now = pm25_level_info(pm25_now)
 info_fore = pm25_level_info(pm25_pred_max)
 
-diff_24h = pm25_now - float(prev_24h['PM25'])
+prev_pm25 = float(prev_24h["PM25"]) if pd.notna(prev_24h["PM25"]) else pm25_now
+diff_24h = pm25_now - prev_pm25
 diff_color = "#ef4444" if diff_24h > 0 else "#10b981"
 diff_text = f"{diff_24h:+.1f} จาก 24h ก่อน"
 
@@ -345,7 +599,7 @@ with k3:
             <span style="font-size: 13px; font-weight: 600; color: #64748b; font-family: 'Prompt', sans-serif; margin-left: 4px;">จุด</span>
           </div>
           <div style="font-size: 12px; font-weight: 600; color: #475569; margin-top: 10px; font-family: 'Prompt', sans-serif;">
-            FRP รวม <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;">{recent_firms['frp'].sum():.0f}</span> MW
+            FRP รวม <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;">{recent_firms['frp'].sum() if not recent_firms.empty else 0:.0f}</span> MW
           </div>
         </div>
         """),
@@ -361,11 +615,11 @@ with k4:
             <span style="font-size: 20px; background: #0f62fe15; padding: 4px 8px; border-radius: 8px; line-height: 1;">🌡️</span>
           </div>
           <div style="margin-top: 12px;">
-            <span style="font-size: 28px; font-weight: 800; color: #1e293b; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{latest.get('temperature_2m', 0):.1f}</span>
+            <span style="font-size: 28px; font-weight: 800; color: #1e293b; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{temp_now:.1f}</span>
             <span style="font-size: 13px; font-weight: 600; color: #64748b; font-family: 'Prompt', sans-serif; margin-left: 4px;">°C</span>
           </div>
           <div style="font-size: 12px; font-weight: 600; color: #475569; margin-top: 10px; font-family: 'Prompt', sans-serif;">
-            ความชื้น <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #0f62fe;">{latest.get('relative_humidity_2m', 0):.0f}%</span>
+            ความชื้น <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #0f62fe;">{rh_now:.0f}%</span>
           </div>
         </div>
         """),
@@ -432,41 +686,405 @@ with tab3:
         top_n = st.slider("Top N จุดสำคัญ", 5, 50, 20)
         wind_override = st.number_input("ทิศทางลม (องศา)", 0.0, 360.0, float(wind_deg), step=5.0)
     with col_map:
-        recent_firms = firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=days_back)]
-        st.plotly_chart(plot_hotspot_priority_map(recent_firms, province, wind_override, top_n), use_container_width=True)
+        recent_firms_tab = (
+            firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=days_back)]
+            if not firms.empty and firms["acq_date"].notna().any()
+            else firms
+        )
+        st.plotly_chart(plot_hotspot_priority_map(recent_firms_tab, province, wind_override, top_n), use_container_width=True)
 
 with tab4:
     st.subheader("🧠 อธิบายการตัดสินใจของโมเดล (SHAP)")
     model, feature_names = load_model_artifacts()
     shap_df = load_shap_data()
-    X_latest_full = pd.DataFrame(0.0, index=[0], columns=feature_names)
-    for f in feature_names:
-        if f in prov_data.columns: X_latest_full.at[0, f] = float(prov_data[f].iloc[-1])
-    pm25_latest_pred = float(prov_data["predicted"].iloc[-1])
-    summary_html = get_shap_summary_html(model, X_latest_full, feature_names, pm25_latest_pred, precomputed_shap=shap_df, province=province)
-    if summary_html: st.markdown(f"<div style='background:#e3f2fd;border-left:4px solid #42a5f5;padding:14px;border-radius:8px;margin-bottom:16px;color:#1565c0'>{summary_html}</div>", unsafe_allow_html=True)
+
+    explained_dt = None
+    pm25_latest_pred = None
+    if shap_df is not None and not shap_df.empty and "Province" in shap_df.columns:
+        prov_shap = shap_df[shap_df["Province"] == province]
+        if not prov_shap.empty:
+            if "target_datetime" in prov_shap.columns and prov_shap["target_datetime"].notna().any():
+                parsed_dt = pd.to_datetime(prov_shap["target_datetime"].dropna().iloc[0], errors="coerce")
+                if pd.notna(parsed_dt):
+                    explained_dt = pd.Timestamp(parsed_dt)
+            if "predicted_pm25" in prov_shap.columns and prov_shap["predicted_pm25"].notna().any():
+                pred_num = pd.to_numeric(prov_shap["predicted_pm25"], errors="coerce").dropna()
+                if not pred_num.empty:
+                    pm25_latest_pred = float(pred_num.iloc[0])
+
+    fore_24h = fore_period.head(24)
+    target_idx = None
+    if explained_dt is not None and not prov_data.empty:
+        dt_matches = prov_data.index[prov_data["Datetime"] == explained_dt]
+        if len(dt_matches) > 0:
+            target_idx = int(dt_matches[-1])
+
+    if target_idx is None:
+        if not fore_24h.empty and fore_24h["predicted"].notna().any():
+            target_idx = int(fore_24h["predicted"].idxmax())
+            if explained_dt is None:
+                explained_dt = pd.Timestamp(prov_data.loc[target_idx, "Datetime"])
+        elif not prov_data.empty:
+            target_idx = len(prov_data) - 1
+            if explained_dt is None:
+                explained_dt = pd.Timestamp(prov_data.loc[target_idx, "Datetime"])
+
+    if pm25_latest_pred is None:
+        if target_idx is not None and not prov_data.empty:
+            val = prov_data.loc[target_idx, "predicted"]
+            if pd.isna(val):
+                val = prov_data.loc[target_idx, "PM25"]
+            pm25_latest_pred = float(val) if pd.notna(val) else 0.0
+        else:
+            pm25_latest_pred = 0.0
+
+    if explained_dt is not None:
+        st.caption(
+            f"🎯 อธิบายช่วงพยากรณ์สูงสุดใน 24 ชม. ข้างหน้า: "
+            f"**{explained_dt.strftime('%d %b %Y %H:%M')} ICT** "
+            f"(ค่าพยากรณ์ {pm25_latest_pred:.1f} µg/m³)"
+        )
+
+    if target_idx is not None and not prov_data.empty:
+        p_for_feat = prov_data.copy()
+        if "predicted" in p_for_feat.columns:
+            p_for_feat["PM25"] = p_for_feat["PM25"].fillna(p_for_feat["predicted"])
+        X_latest_full = build_features_single_row(p_for_feat, target_idx, feature_names)
+    else:
+        X_latest_full = pd.DataFrame(0.0, index=[0], columns=feature_names)
+
+    summary_html = get_shap_summary_html(
+        model,
+        X_latest_full,
+        feature_names,
+        pm25_latest_pred,
+        precomputed_shap=shap_df,
+        province=province,
+        target_datetime=explained_dt,
+    )
+    if summary_html:
+        st.markdown(
+            f"<div style='background:#e3f2fd;border-left:4px solid #42a5f5;padding:14px;border-radius:8px;margin-bottom:16px;color:#1565c0'>{summary_html}</div>",
+            unsafe_allow_html=True,
+        )
     c1, c2 = st.columns(2)
-    with c1: 
-        wf_fig = plot_shap_waterfall(model, X_latest_full, feature_names, precomputed_shap=shap_df, province=province)
+    with c1:
+        wf_fig = plot_shap_waterfall(
+            model,
+            X_latest_full,
+            feature_names,
+            precomputed_shap=shap_df,
+            province=province,
+            target_datetime=explained_dt,
+        )
         if wf_fig:
             st.plotly_chart(wf_fig, use_container_width=True)
         else:
             st.warning("ไม่สามารถแสดง SHAP Waterfall ได้")
-    with c2: st.plotly_chart(plot_feature_importance(model, feature_names), use_container_width=True)
+    with c2:
+        st.plotly_chart(plot_feature_importance(model, feature_names), use_container_width=True)
 
 with tab5:
-    st.subheader("📈 การติดตามความแม่นยำของโมเดล (MAE / RMSE)")
+    st.subheader("📈 การติดตามความแม่นยำของโมเดล (Live Evaluation & Backtest)")
     try:
-        hist_path, actual_path = ROOT / "predictions" / "predictions_history.csv", ROOT / "data" / "raw" / "openmeteo_all_provinces.csv"
-        if hist_path.exists() and actual_path.exists():
-            h_df, a_df = pd.read_csv(hist_path, parse_dates=["predict_datetime"]), pd.read_csv(actual_path, parse_dates=["Datetime"])
-            perf = h_df.merge(a_df[["Datetime", "Province", "PM25"]], left_on=["predict_datetime", "Province"], right_on=["Datetime", "Province"])
-            if not perf.empty:
-                perf["error"] = (perf["pred_24h"] - perf["PM25"]).abs()
-                m1, m2 = st.columns(2)
-                m1.metric("MAE (24h Forecast)", f"{perf['error'].mean():.2f} µg/m³")
-                m2.metric("Samples", len(perf))
-                st.plotly_chart(px.histogram(perf, x="error", color="Province", title="การกระจายตัวของความคลาดเคลื่อน (Absolute Error)"), use_container_width=True)
-            else: st.info("ยังไม่มีข้อมูลจริงมาเทียบกับประวัติพยากรณ์")
-        else: st.info("ไม่พบไฟล์ประวัติพยากรณ์หรือข้อมูลจริง")
-    except Exception as e: st.error(f"เกิดข้อผิดพลาด: {e}")
+        metrics_df = load_model_metrics()
+        hist_df = load_predictions_history()
+
+        actual_all = all_data.copy()
+        actual_mask = actual_all["is_predicted"].astype(str).str.strip().str.lower().isin(["false", "0"])
+        actual_all["PM25"] = pd.to_numeric(actual_all["PM25"], errors="coerce")
+        actual_all = (
+            actual_all[actual_mask & actual_all["PM25"].notna()][["Province", "Datetime", "PM25"]]
+            .drop_duplicates(subset=["Province", "Datetime"], keep="last")
+        )
+
+        live_joined = pd.DataFrame()
+        if not hist_df.empty and not actual_all.empty:
+            live_joined = hist_df.merge(
+                actual_all,
+                left_on=["Province", "target_datetime"],
+                right_on=["Province", "Datetime"],
+                how="inner",
+            )
+
+        live_eval_from_hist = _compute_live_metrics_from_joined(live_joined)
+        if not metrics_df.empty and not live_eval_from_hist.empty:
+            eval_df = (
+                pd.concat([metrics_df, live_eval_from_hist], ignore_index=True)
+                .drop_duplicates(subset=["date", "horizon_h"], keep="last")
+                .sort_values(["date", "horizon_h"])
+                .reset_index(drop=True)
+            )
+        elif not metrics_df.empty:
+            eval_df = metrics_df.sort_values(["date", "horizon_h"]).reset_index(drop=True)
+        else:
+            eval_df = live_eval_from_hist
+
+        st.markdown("### 📡 Live Forecast Evaluation")
+        if eval_df.empty:
+            st.info(
+                "⏳ ระบบเพิ่งอัปเกรดเป็น long-format multi-horizon — "
+                "Metrics แบบ Live จะเริ่มแสดงหลังครบรอบการพยากรณ์และตรวจวัดจริง 24 ชม."
+            )
+            if not hist_df.empty:
+                latest_origin = hist_df["origin_datetime"].max()
+                origin_txt = latest_origin.strftime("%d %b %Y %H:%M ICT") if pd.notna(latest_origin) else "-"
+                st.caption(
+                    f"บันทึกการพยากรณ์ล่วงหน้าแล้ว {len(hist_df):,} แถว "
+                    f"(Origin ล่าสุด: {origin_txt}) รอค่าตรวจวัดจริงเพื่อคำนวณผลประเมิน"
+                )
+        else:
+            focus_h = 24 if (eval_df["horizon_h"] == 24).any() else int(eval_df["horizon_h"].min())
+            focus_df = eval_df[eval_df["horizon_h"] == focus_h]
+
+            mae_xgb_h = _weighted_mean(focus_df, "mae_xgb")
+            rmse_xgb_h = _weighted_rmse(focus_df, "rmse_xgb")
+            mae_pers_h = _weighted_mean(focus_df, "mae_persistence")
+            mae_om_h = _weighted_mean(focus_df, "mae_openmeteo")
+            total_samples = int(eval_df["n_samples"].sum())
+            focus_samples = int(focus_df["n_samples"].sum())
+
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric(
+                f"MAE ({focus_h}h XGBoost)",
+                f"{mae_xgb_h:.2f} µg/m³" if mae_xgb_h is not None else "N/A",
+            )
+            m2.metric(
+                f"RMSE ({focus_h}h XGBoost)",
+                f"{rmse_xgb_h:.2f} µg/m³" if rmse_xgb_h is not None else "N/A",
+            )
+            if mae_pers_h is not None and mae_xgb_h is not None:
+                m3.metric(
+                    f"vs Persistence ({focus_h}h)",
+                    f"{mae_pers_h:.2f} µg/m³",
+                    delta=f"{mae_xgb_h - mae_pers_h:+.2f} MAE",
+                    delta_color="inverse",
+                )
+            else:
+                m3.metric(f"vs Persistence ({focus_h}h)", "N/A")
+
+            if mae_om_h is not None and mae_xgb_h is not None:
+                m4.metric(
+                    f"vs Open-Meteo AQ ({focus_h}h)",
+                    f"{mae_om_h:.2f} µg/m³",
+                    delta=f"{mae_xgb_h - mae_om_h:+.2f} MAE",
+                    delta_color="inverse",
+                )
+            else:
+                m4.metric(f"vs Open-Meteo AQ ({focus_h}h)", "N/A")
+
+            m5.metric("Total Samples", f"{total_samples:,}", delta=f"{focus_h}h: {focus_samples:,}")
+
+            # Grouped bar chart across horizon_h
+            horizon_rows = []
+            for h, h_grp in eval_df.groupby("horizon_h", sort=True):
+                horizon_rows.append({
+                    "horizon_h": int(h),
+                    "horizon_label": f"{int(h)}h",
+                    "mae_xgb": _weighted_mean(h_grp, "mae_xgb"),
+                    "mae_persistence": _weighted_mean(h_grp, "mae_persistence"),
+                    "mae_openmeteo": _weighted_mean(h_grp, "mae_openmeteo"),
+                    "rmse_xgb": _weighted_rmse(h_grp, "rmse_xgb"),
+                    "rmse_persistence": _weighted_rmse(h_grp, "rmse_persistence"),
+                    "rmse_openmeteo": _weighted_rmse(h_grp, "rmse_openmeteo"),
+                })
+            horizon_summary = pd.DataFrame(horizon_rows).sort_values("horizon_h")
+
+            col_mae, col_rmse = st.columns(2)
+            with col_mae:
+                fig_mae_h = go.Figure()
+                fig_mae_h.add_trace(go.Bar(
+                    name="XGBoost",
+                    x=horizon_summary["horizon_label"],
+                    y=horizon_summary["mae_xgb"],
+                    marker_color="#0f62fe",
+                ))
+                if horizon_summary["mae_persistence"].notna().any():
+                    fig_mae_h.add_trace(go.Bar(
+                        name="Persistence",
+                        x=horizon_summary["horizon_label"],
+                        y=horizon_summary["mae_persistence"],
+                        marker_color="#94a3b8",
+                    ))
+                if horizon_summary["mae_openmeteo"].notna().any():
+                    fig_mae_h.add_trace(go.Bar(
+                        name="Open-Meteo AQ",
+                        x=horizon_summary["horizon_label"],
+                        y=horizon_summary["mae_openmeteo"],
+                        marker_color="#ff7043",
+                    ))
+                fig_mae_h.update_layout(
+                    title="เปรียบเทียบ MAE ตาม Horizon",
+                    barmode="group",
+                    xaxis_title="Forecast Horizon",
+                    yaxis_title="MAE (µg/m³)",
+                    height=380,
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    legend=dict(orientation="h", y=1.12),
+                )
+                st.plotly_chart(fig_mae_h, use_container_width=True)
+
+            with col_rmse:
+                fig_rmse_h = go.Figure()
+                fig_rmse_h.add_trace(go.Bar(
+                    name="XGBoost",
+                    x=horizon_summary["horizon_label"],
+                    y=horizon_summary["rmse_xgb"],
+                    marker_color="#0f62fe",
+                ))
+                if horizon_summary["rmse_persistence"].notna().any():
+                    fig_rmse_h.add_trace(go.Bar(
+                        name="Persistence",
+                        x=horizon_summary["horizon_label"],
+                        y=horizon_summary["rmse_persistence"],
+                        marker_color="#94a3b8",
+                    ))
+                if horizon_summary["rmse_openmeteo"].notna().any():
+                    fig_rmse_h.add_trace(go.Bar(
+                        name="Open-Meteo AQ",
+                        x=horizon_summary["horizon_label"],
+                        y=horizon_summary["rmse_openmeteo"],
+                        marker_color="#ff7043",
+                    ))
+                fig_rmse_h.update_layout(
+                    title="เปรียบเทียบ RMSE ตาม Horizon",
+                    barmode="group",
+                    xaxis_title="Forecast Horizon",
+                    yaxis_title="RMSE (µg/m³)",
+                    height=380,
+                    plot_bgcolor="rgba(0,0,0,0)",
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    legend=dict(orientation="h", y=1.12),
+                )
+                st.plotly_chart(fig_rmse_h, use_container_width=True)
+
+            # Daily MAE trend chart
+            avail_horizons = sorted(eval_df["horizon_h"].unique().tolist())
+            default_idx = avail_horizons.index(focus_h) if focus_h in avail_horizons else 0
+            selected_trend_h = st.selectbox(
+                "เลือก Horizon สำหรับแนวโน้ม MAE รายวัน",
+                avail_horizons,
+                index=default_idx,
+                format_func=lambda h: f"{h} ชั่วโมง ({h}h)",
+                key="perf_trend_horizon",
+            )
+            trend_df = eval_df[eval_df["horizon_h"] == selected_trend_h].sort_values("date")
+            fig_trend = go.Figure()
+            fig_trend.add_trace(go.Scatter(
+                x=trend_df["date"], y=trend_df["mae_xgb"],
+                name="XGBoost", mode="lines+markers",
+                line=dict(color="#0f62fe", width=2.5),
+            ))
+            if trend_df["mae_persistence"].notna().any():
+                fig_trend.add_trace(go.Scatter(
+                    x=trend_df["date"], y=trend_df["mae_persistence"],
+                    name="Persistence", mode="lines+markers",
+                    line=dict(color="#94a3b8", width=2, dash="dash"),
+                ))
+            if trend_df["mae_openmeteo"].notna().any():
+                fig_trend.add_trace(go.Scatter(
+                    x=trend_df["date"], y=trend_df["mae_openmeteo"],
+                    name="Open-Meteo AQ", mode="lines+markers",
+                    line=dict(color="#ff7043", width=2, dash="dot"),
+                ))
+            fig_trend.update_layout(
+                title=f"แนวโน้ม MAE รายวัน (Horizon {selected_trend_h}h)",
+                xaxis_title="วันที่",
+                yaxis_title="MAE (µg/m³)",
+                height=360,
+                hovermode="x unified",
+                plot_bgcolor="rgba(0,0,0,0)",
+                paper_bgcolor="rgba(0,0,0,0)",
+                legend=dict(orientation="h", y=1.12),
+            )
+            st.plotly_chart(fig_trend, use_container_width=True)
+
+            # Per-province error breakdown
+            st.markdown("#### 🗺️ ความคลาดเคลื่อนรายจังหวัด (Live Overlap)")
+            if not live_joined.empty:
+                prov_records = []
+                for prov_name, grp in live_joined.groupby("Province", sort=True):
+                    y_t = grp["PM25"].to_numpy(dtype=float)
+                    y_p = grp["predicted_pm25"].to_numpy(dtype=float)
+                    valid_pers = grp[grp["persistence_pred"].notna()]
+                    pers_mae = (
+                        float(mean_absolute_error(valid_pers["PM25"], valid_pers["persistence_pred"]))
+                        if not valid_pers.empty
+                        else np.nan
+                    )
+                    prov_records.append({
+                        "Province": prov_name,
+                        "Samples": int(len(grp)),
+                        "MAE (XGBoost)": float(mean_absolute_error(y_t, y_p)),
+                        "RMSE (XGBoost)": float(np.sqrt(mean_squared_error(y_t, y_p))),
+                        "Bias (Pred - Actual)": float((y_p - y_t).mean()),
+                        "MAE (Persistence)": pers_mae,
+                    })
+                prov_df = pd.DataFrame(prov_records).sort_values("MAE (XGBoost)", ascending=False)
+                c_pbar, c_ptbl = st.columns([1.2, 1])
+                with c_pbar:
+                    fig_prov = px.bar(
+                        prov_df.sort_values("MAE (XGBoost)"),
+                        x="MAE (XGBoost)",
+                        y="Province",
+                        orientation="h",
+                        color="MAE (XGBoost)",
+                        color_continuous_scale=["#93c5fd", "#0f62fe"],
+                        title="MAE รายจังหวัด (ทุก Horizon รวม)",
+                    )
+                    fig_prov.update_layout(
+                        height=360,
+                        plot_bgcolor="rgba(0,0,0,0)",
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        showlegend=False,
+                        coloraxis_showscale=False,
+                    )
+                    st.plotly_chart(fig_prov, use_container_width=True)
+                with c_ptbl:
+                    st.dataframe(prov_df.round(2), use_container_width=True, hide_index=True)
+            else:
+                st.caption("ยังไม่พบช่วงเวลาซ้อนทับระหว่าง `predictions_history.csv` และ `dashboard_data.csv` สำหรับจำแนกรายจังหวัด")
+
+        st.divider()
+        st.markdown("### 🧪 Offline 2025 Recursive Backtest Benchmark")
+        backtest_metrics = load_backtest_metrics()
+        if backtest_metrics is None:
+            st.info(
+                "ℹ️ ยังไม่มีไฟล์ผล Backtest ออฟไลน์ (`data/processed/backtest_metrics.json`) — "
+                "สามารถสร้างได้ด้วย `python src/modeling/evaluate.py`"
+            )
+        else:
+            rec_df = _build_backtest_recursive_df(backtest_metrics)
+            if not rec_df.empty:
+                c_bt_chart, c_bt_tbl = st.columns([1, 1.35])
+                with c_bt_chart:
+                    fig_bt = px.bar(
+                        rec_df,
+                        x="Horizon",
+                        y="Window MAE",
+                        color="Method",
+                        barmode="group",
+                        color_discrete_map={
+                            "XGBoost (Recursive)": "#0f62fe",
+                            "Persistence": "#94a3b8",
+                            "Diurnal Persistence": "#ff7043",
+                        },
+                        title="Recursive Backtest 2025 — Window MAE",
+                    )
+                    fig_bt.update_layout(
+                        height=360,
+                        plot_bgcolor="rgba(0,0,0,0)",
+                        paper_bgcolor="rgba(0,0,0,0)",
+                        legend=dict(orientation="h", y=1.15),
+                    )
+                    st.plotly_chart(fig_bt, use_container_width=True)
+                with c_bt_tbl:
+                    st.dataframe(rec_df.round(3), use_container_width=True, hide_index=True)
+
+            one_step_df = _build_backtest_onestep_df(backtest_metrics)
+            if not one_step_df.empty:
+                with st.expander("📊 1-Step Teacher-Forced Evaluation (Train / Val / Test 2025)", expanded=False):
+                    st.dataframe(one_step_df.round(4), use_container_width=True, hide_index=True)
+    except Exception as e:
+        st.error(f"เกิดข้อผิดพลาดในการโหลดข้อมูลประสิทธิภาพโมเดล: {e}")
