@@ -1,6 +1,4 @@
-# fetch_daily.py
-# ดึงข้อมูลใหม่ประจำวัน: Open Meteo + FIRMS
-# รันโดย GitHub Actions ทุกวัน 07:00 ICT (00:00 UTC)
+"""Daily Open-Meteo and NASA FIRMS VIIRS ingestion for all 8 northern Thai provinces (scheduled 23:23 UTC / 06:23 ICT)."""
 
 import os
 import sys
