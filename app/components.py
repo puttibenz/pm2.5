@@ -277,10 +277,12 @@ def build_province_features(
     province_target_enc: dict | None = None,
 ) -> pd.DataFrame:
     """
-    Reconstruct the 69-feature matrix from the merged CSV for a single province.
-    Delegates to `src.preprocessing.build_features.build_features_batch` so
-    feature engineering (`temp_x_humidity = temp * rh / 100`, `day/365`,
-    `MODEL_HAZE_MONTHS=[3,4]`, `ddof=1`) matches training and inference.
+    Reconstruct the legacy 69-feature recursive matrix for a single province.
+
+    Used only when falling back to a single recursive model; delegates to
+    `src.preprocessing.build_features.build_features_batch` so feature rules
+    (`temp_x_humidity = temp * rh / 100`, `day/365`, `MODEL_HAZE_MONTHS=[3,4]`,
+    `ddof=1`) stay aligned with training.
     """
     if df is None or df.empty:
         return pd.DataFrame() if df is None else df.copy()

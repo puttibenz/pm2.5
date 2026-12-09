@@ -1,15 +1,11 @@
 """
-NASA FIRMS Archive Downloader — ภาคเหนือประเทศไทย ปี 2023
-==========================================================
-ดึงข้อมูล Fire Hotspot จาก VIIRS SNPP ทั้งปี 2023
-ครั้งละ 10 วัน แล้วรวมเป็นไฟล์ CSV เดียว
-
-สิ่งที่ต้องติดตั้ง:
-    pip install requests pandas tqdm
+NASA FIRMS Archive Downloader — ภาคเหนือประเทศไทย (2023–2025)
+=============================================================
+ดึงข้อมูล Fire Hotspot จาก VIIRS SNPP ราย 5 วัน แล้วรวมเป็นไฟล์ CSV เดียว
 
 วิธีใช้:
-    1. ใส่ MAP_KEY ของคุณด้านล่าง (สมัครฟรีที่ firms.modaps.eosdis.nasa.gov/api/area/)
-    2. รัน: python firms_north_thailand_2023.py
+    1. ตั้งค่า MAP_KEY ในไฟล์ .env (สมัครฟรีที่ firms.modaps.eosdis.nasa.gov/api/area/)
+    2. รัน: python src/data_collection/fetch_nasa_firms.py
 """
 
 import requests
@@ -33,7 +29,7 @@ START_DATE = date(2023, 1, 1)
 END_DATE   = date(2025, 12, 31)
 CHUNK_DAYS = 5                    # FIRMS archive รับได้สูงสุด 5 วันต่อ request
 OUTPUT_CSV = "firms_north2023-2025_viirs.csv"
-DELAY_SEC  = 2                    # หน่วงระหว่าง request (礼貌 rate limit)
+DELAY_SEC  = 2                    # หน่วงระหว่าง request เพื่อลดภาระ rate limit
 # ══════════════════════════════════════════
 
 BASE_URL = "https://firms.modaps.eosdis.nasa.gov/api/area/csv"

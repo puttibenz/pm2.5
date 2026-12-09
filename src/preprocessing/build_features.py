@@ -422,13 +422,13 @@ def build_features_batch(
     province_labels: Mapping[str, int] | Any = PROVINCE_LABELS,
 ) -> pd.DataFrame:
     """
-    Build all 69 model features in batch per province, prepending history_df for lags/rolling.
+    Build all 69 recursive-mode features (`ALL_FEATURES`) in batch per province.
 
-    Matches notebooks/modeling.ipynb Cell 1 feature definitions across all provinces:
-    - is_haze_season: month in MODEL_HAZE_MONTHS ([3, 4])
-    - day_sin / day_cos: day / 365
-    - pm25_roll_std_*: pandas rolling(..., min_periods=1).std() (ddof=1)
-    - temp_x_humidity: temperature_2m * relative_humidity_2m / 100
+    Prepends `history_df` for lags/rolling matching `notebooks/modeling.ipynb` Cell 1:
+    - `is_haze_season`: month in `MODEL_HAZE_MONTHS` (`[3, 4]`)
+    - `day_sin` / `day_cos`: day / 365
+    - `pm25_roll_std_*`: pandas `rolling(..., min_periods=1).std()` (`ddof=1`)
+    - `temp_x_humidity`: `temperature_2m * relative_humidity_2m / 100`
     """
     if target_df.empty:
         return target_df.copy()

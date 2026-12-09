@@ -2,7 +2,7 @@
 
 # Broader northern haze season (Jan–Apr) used for UI/contextual references
 IS_HAZE_MONTHS = [1, 2, 3, 4]
-# Peak haze months (Mar–Apr) matching notebooks/modeling.ipynb used to train xgb_pm25.json
+# Peak haze months (Mar–Apr) used for feature engineering and XGBoost training
 MODEL_HAZE_MONTHS = [3, 4]
 
 PM25_THRESHOLDS = [25, 37.5, 50, 75]
@@ -20,7 +20,7 @@ WINDOWS = [3, 6, 12, 24, 48, 168]
 FIRE_ROLL_WINDOWS = [24, 48, 168]
 HISTORY_HORIZONS = [1, 6, 12, 24, 48, 72, 120, 168]
 
-# Timezone & artifact paths (relative to repo root)
+# Timezone & artifact paths (relative to repo root; active Phase 2 bundle reads artifacts/model_manifest.json)
 TIMEZONE = "Asia/Bangkok"
 MODEL_PATH_REL = "artifacts/xgb_pm25.json"
 GEOJSON_PATH_REL = "data/geo/northern_8_provinces.geojson"

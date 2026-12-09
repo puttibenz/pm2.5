@@ -1,5 +1,4 @@
-# Pipeline: Load Data → Feature Engineering → Load Model Bundle → Predict 7 Days → Save
-# ═══════════════════════════════════════════════════════════════
+"""7-day PM2.5 forecasting, pre-NaN 24h-peak TreeSHAP computation, and forecast history persistence."""
 
 from __future__ import annotations
 
