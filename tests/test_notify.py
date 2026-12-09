@@ -314,3 +314,87 @@ def test_run_notify_graceful_skip_and_multichannel(
         "https://api.telegram.org/botonly_token/sendMessage",
         "https://api.line.me/v2/bot/message/push",
     ]
+
+
+def test_daily_summary_mode_and_threshold_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_path = tmp_path / "dashboard_data.csv"
+    now_th = pd.Timestamp("2026-12-09 06:30:00")
+
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-12-09 12:00:00",
+                "Province": "Phrae",
+                "PM25": float("nan"),
+                "predicted": 36.7,
+                "is_predicted": True,
+            },
+            {
+                "Datetime": "2026-12-09 12:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 23.0,
+                "is_predicted": True,
+            },
+            {
+                "Datetime": "2026-12-09 12:00:00",
+                "Province": "Nan",
+                "PM25": float("nan"),
+                "predicted": 42.1,
+                "is_predicted": True,
+            },
+        ],
+    )
+
+    monkeypatch.delenv("NOTIFY_DAILY_SUMMARY", raising=False)
+    monkeypatch.delenv("NOTIFY_THRESHOLD", raising=False)
+
+    # Strict default stays silent below 50
+    assert build_alert_message(data_path=data_path, now_th=now_th) is None
+
+    # Env var NOTIFY_DAILY_SUMMARY enables calm morning summary
+    monkeypatch.setenv("NOTIFY_DAILY_SUMMARY", "true")
+    summary_msg = build_alert_message(
+        data_path=data_path,
+        dashboard_url="https://dash.example.org",
+        now_th=now_th,
+    )
+    assert summary_msg is not None
+    assert "🌤️ สรุปพยากรณ์ PM2.5 ภาคเหนือ [09 Dec 2026]" in summary_msg
+    assert "ไม่เกิน 50 µg/m³" in summary_msg
+    assert "🟠 Nan: 42.1 µg/m³ (ปานกลาง)" in summary_msg
+    assert "🟡 Phrae: 36.7 µg/m³ (ดี)" in summary_msg
+    assert "🟢 Chiang Mai: 23.0 µg/m³ (ดีมาก)" in summary_msg
+    assert summary_msg.index("Nan") < summary_msg.index("Phrae") < summary_msg.index("Chiang Mai")
+    assert "https://dash.example.org" in summary_msg
+
+    # Lowering NOTIFY_THRESHOLD switches into urgent alert for Nan (> 37.5)
+    monkeypatch.setenv("NOTIFY_THRESHOLD", "37.5")
+    alert_msg = build_alert_message(data_path=data_path, now_th=now_th)
+    assert alert_msg is not None
+    assert "🚨 แจ้งเตือน PM2.5 ภาคเหนือ [09 Dec 2026]" in alert_msg
+    assert "🟠 Nan: 42.1 µg/m³" in alert_msg
+    assert "Phrae" not in alert_msg
+
+    # run_notify dispatches calm daily summary to Telegram when configured
+    monkeypatch.setenv("NOTIFY_THRESHOLD", "invalid-float")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot_tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999")
+    monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+
+    sent: list[dict] = []
+
+    def fake_post(url: str, json: dict, timeout: int):
+        sent.append({"url": url, "json": json})
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post)
+    assert run_notify(data_path=data_path, daily_summary=True) is True
+    assert len(sent) == 1
+    assert "สรุปพยากรณ์ PM2.5 ภาคเหนือ" in sent[0]["json"]["text"]
+

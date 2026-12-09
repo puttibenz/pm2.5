@@ -6,8 +6,8 @@ name: Daily PM2.5 Data Fetch
 
 on:
   schedule:
-    # รันทุกวัน 00:00 UTC = 07:00 ICT (เวลาไทย)
-    - cron: "0 0 * * *"
+    # รันทุกวัน 23:23 UTC = 06:23 ICT (เวลาไทย) เพื่อเลี่ยงคิวหนาแน่นช่วง 00:00 UTC และให้ส่งทันช่วง 07:00 น.
+    - cron: "23 23 * * *"
 
   # กดรันมือได้จาก GitHub UI ด้วย
   workflow_dispatch:
@@ -53,7 +53,7 @@ jobs:
       - name: Sanity check predictions & SHAP
         run: python app/sanity_check.py
 
-      # 6. ส่งแจ้งเตือน (Telegram / LINE Messaging API) และรันประเมินผลประสิทธิภาพรายวัน
+      # 6. ส่งแจ้งเตือน / สรุปรายเช้า (Telegram / LINE Messaging API) และรันประเมินผลประสิทธิภาพรายวัน
       - name: Send notifications
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -61,7 +61,8 @@ jobs:
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
           LINE_TO_ID: ${{ secrets.LINE_TO_ID }}
           DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
-        run: python app/notify.py
+          NOTIFY_DAILY_SUMMARY: "true"
+        run: python app/notify.py --daily-summary
 
       - name: Evaluate realized predictions
         run: python app/evaluate_daily.py

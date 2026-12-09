@@ -108,12 +108,48 @@ def send_line_messaging(
         return False
 
 
+def _format_calm_level(val: float) -> tuple[str, str]:
+    """Return Thailand AQI emoji and label for forecast values within normal range."""
+    if val <= 25.0:
+        return "🟢", "ดีมาก"
+    if val <= 37.5:
+        return "🟡", "ดี"
+    return "🟠", "ปานกลาง"
+
+
+def _resolve_threshold(threshold: float | None) -> float:
+    """Resolve alert threshold from explicit arg, NOTIFY_THRESHOLD env, or default."""
+    if threshold is not None:
+        return float(threshold)
+    env_val = os.environ.get("NOTIFY_THRESHOLD", "").strip()
+    if env_val:
+        try:
+            return float(env_val)
+        except ValueError:
+            print(f"  WARN: Invalid NOTIFY_THRESHOLD={env_val!r}; using {NOTIFY_THRESHOLD_HIGH}.")
+    return float(NOTIFY_THRESHOLD_HIGH)
+
+
+def _resolve_daily_summary(daily_summary: bool | None) -> bool:
+    """Resolve daily summary toggle from explicit arg or NOTIFY_DAILY_SUMMARY env."""
+    if daily_summary is not None:
+        return bool(daily_summary)
+    return os.environ.get("NOTIFY_DAILY_SUMMARY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def build_alert_message(
     data_path: Path = DEFAULT_DATA_PATH,
     dashboard_url: str | None = None,
     now_th: pd.Timestamp | None = None,
+    daily_summary: bool | None = None,
+    threshold: float | None = None,
 ) -> str | None:
-    """Build PM2.5 alert message for provinces exceeding threshold in the next 24h."""
+    """Build PM2.5 alert (or daily summary) message for the next 24h."""
     if not data_path.exists():
         print(f"  Error: {data_path.name} not found ({data_path}).")
         return None
@@ -157,13 +193,43 @@ def build_alert_message(
         .reset_index()
         .sort_values("predicted", ascending=False)
     )
-
-    alerts = ranking[ranking["predicted"] > NOTIFY_THRESHOLD_HIGH]
-    if alerts.empty:
-        print("  Info: No provinces exceed the notification threshold.")
+    if ranking.empty:
+        print("  Info: No valid predicted values found for next 24h.")
         return None
 
+    effective_threshold = _resolve_threshold(threshold)
+    include_summary = _resolve_daily_summary(daily_summary)
+    alerts = ranking[ranking["predicted"] > effective_threshold]
     today_str = now_th.strftime("%d %b %Y")
+    resolved_url = (
+        os.environ.get("DASHBOARD_URL", "").strip()
+        if dashboard_url is None
+        else dashboard_url.strip()
+    )
+
+    if alerts.empty:
+        if not include_summary:
+            print("  Info: No provinces exceed the notification threshold.")
+            return None
+
+        thresh_label = f"{effective_threshold:g}"
+        lines = [
+            f"🌤️ สรุปพยากรณ์ PM2.5 ภาคเหนือ [{today_str}]",
+            "",
+            f"✅ ทุกจังหวัดอยู่ในเกณฑ์ปกติ (ไม่เกิน {thresh_label} µg/m³ ใน 24h ข้างหน้า)",
+            "",
+            "ค่าสูงสุด 24h รายจังหวัด:",
+        ]
+        for _, row in ranking.iterrows():
+            province = row["Province"]
+            val = float(row["predicted"])
+            emoji, label = _format_calm_level(val)
+            lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({label})")
+        if resolved_url:
+            lines.append("")
+            lines.append(f"ดูรายละเอียด:\n{resolved_url}")
+        return "\n".join(lines)
+
     lines = [
         f"🚨 แจ้งเตือน PM2.5 ภาคเหนือ [{today_str}]",
         "",
@@ -181,11 +247,6 @@ def build_alert_message(
         )
         lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({label})")
 
-    resolved_url = (
-        os.environ.get("DASHBOARD_URL", "").strip()
-        if dashboard_url is None
-        else dashboard_url.strip()
-    )
     if resolved_url:
         lines.append("")
         lines.append(f"ดูรายละเอียด:\n{resolved_url}")
@@ -196,6 +257,8 @@ def build_alert_message(
 def run_notify(
     data_path: Path | None = None,
     dry_run: bool = False,
+    daily_summary: bool | None = None,
+    threshold: float | None = None,
 ) -> bool:
     """Evaluate 24h forecast alerts and dispatch to all configured channels."""
     telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -225,6 +288,8 @@ def run_notify(
     msg = build_alert_message(
         data_path=target_path,
         dashboard_url=DASHBOARD_URL,
+        daily_summary=daily_summary,
+        threshold=threshold,
     )
     if msg is None:
         return True
@@ -252,9 +317,18 @@ if __name__ == "__main__":
         action="store_true",
         help="Build and print the alert message without sending HTTP requests.",
     )
+    parser.add_argument(
+        "--daily-summary",
+        action="store_true",
+        help="Always send a daily regional PM2.5 summary even when no province exceeds threshold.",
+    )
     args = parser.parse_args()
 
     print("\nChecking for provinces needing notification...")
-    ok = run_notify(dry_run=args.dry_run)
+    ok = run_notify(
+        dry_run=args.dry_run,
+        daily_summary=True if args.daily_summary else None,
+    )
     print("Done.")
     sys.exit(0 if ok else 1)
+

@@ -50,7 +50,7 @@ Dashboard ประกอบด้วย 6 แท็บหลัก:
 pm2.5/
 ├── .github/
 │   └── workflows/
-│       ├── daily_fetch.yml             # GitHub Actions — รัน Pipeline รายวัน 07:00 ICT
+│       ├── daily_fetch.yml             # GitHub Actions — รัน Pipeline รายวัน 06:23 ICT (23:23 UTC)
 │       └── ci.yml                      # GitHub Actions CI — รัน pytest บน Python 3.11
 │
 ├── app/
@@ -215,8 +215,8 @@ python app/predict.py
 # 4. ตรวจสอบความสมบูรณ์ของผลพยากรณ์, SHAP และ history (exit 1 ทันทีหากพบค่าผิดปกติ)
 python app/sanity_check.py
 
-# 5. ส่งแจ้งเตือนค่าฝุ่น 24 ชม. ข้างหน้า (เพิ่ม --dry-run เพื่อลองพิมพ์ข้อความโดยไม่ส่งจริง)
-python app/notify.py
+# 5. ส่งแจ้งเตือน / สรุปค่าฝุ่น 24 ชม. ข้างหน้า (เพิ่ม --daily-summary หรือ --dry-run ได้)
+python app/notify.py --daily-summary
 
 # 6. ประเมินผลพยากรณ์ย้อนหลังเทียบกับค่าตรวจวัดจริงล่าสุด → predictions/model_metrics.csv
 python app/evaluate_daily.py
@@ -325,10 +325,10 @@ streamlit run app/main.py
 
 ### 1. Daily Data Fetch & Forecast (`.github/workflows/daily_fetch.yml`)
 
-Pipeline รันอัตโนมัติทุกวัน **07:00 น. เวลาไทย (`00:00 UTC`)** หรือกดรันด้วยตนเองที่ **Actions → Daily PM2.5 Data Fetch → Run workflow**:
+Pipeline รันอัตโนมัติทุกวัน **06:23 น. เวลาไทย (`23:23 UTC`)** เพื่อเลี่ยงคิวหนาแน่นช่วง `00:00 UTC` (หรือกดรันด้วยตนเองที่ **Actions → Daily PM2.5 Data Fetch → Run workflow**):
 
 ```text
-fetch_daily.py + fetch_forecast.py → predict.py → sanity_check.py → notify.py → evaluate_daily.py → commit data/ & predictions/
+fetch_daily.py + fetch_forecast.py → predict.py → sanity_check.py → notify.py --daily-summary → evaluate_daily.py → commit data/ & predictions/
 ```
 
 ### 2. Continuous Integration (`.github/workflows/ci.yml`)
@@ -383,7 +383,7 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 | 🔴 เริ่มมีผลต่อสุขภาพ | 51 – 90 | ทุกคนควรลดกิจกรรมกลางแจ้ง |
 | 🟣 มีผลต่อสุขภาพ | > 90 | หยุดทุกกิจกรรมกลางแจ้ง สวมหน้ากาก N95 |
 
-> ระบบแจ้งเตือนอัตโนมัติ (`app/notify.py`) จะส่งข้อความเมื่อค่าพยากรณ์ 24 ชม. ข้างหน้าเกิน **50 µg/m³** (`🟠 เริ่มมีผลต่อสุขภาพ`) และยกระดับเป็น **`🔴 มีผลต่อสุขภาพ`** เมื่อเกิน **75 µg/m³**
+> ระบบแจ้งเตือนอัตโนมัติ (`app/notify.py`) ในโหมด `🚨 แจ้งเตือน` จะเน้นเตือนจังหวัดที่ค่าพยากรณ์ 24 ชม. ข้างหน้าเกิน **50 µg/m³** (`🟠 เริ่มมีผลต่อสุขภาพ`) และยกระดับเป็น **`🔴 มีผลต่อสุขภาพ`** เมื่อเกิน **75 µg/m³** โดยใน GitHub Actions เปิดใช้งาน `--daily-summary` (`🌤️ สรุปพยากรณ์รายวัน`) เพื่อส่งสรุปอันดับทั้ง 8 จังหวัดให้ทุกเช้าแม้วันที่ค่าฝุ่นปกติ (ปรับเกณฑ์ได้ผ่าน `NOTIFY_THRESHOLD`)
 
 ---
 
