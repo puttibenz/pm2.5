@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -22,8 +23,63 @@ DEFAULT_PRED_PATH = REPO_ROOT / "predictions" / "predictions_7d.csv"
 DEFAULT_SHAP_PATH = REPO_ROOT / "data" / "processed" / "shap_latest.csv"
 DEFAULT_HISTORY_PATH = REPO_ROOT / "predictions" / "predictions_history.csv"
 DEFAULT_DASHBOARD_PATH = REPO_ROOT / "data" / "processed" / "dashboard_data.csv"
+DEFAULT_FEATURE_LIST_PATH = REPO_ROOT / "artifacts" / "feature_list.json"
+DEFAULT_MANIFEST_PATH = REPO_ROOT / "artifacts" / "model_manifest.json"
 
-EXPECTED_SHAP_ROWS = len(PROVINCES) * 69  # 8 * 69 = 552
+
+def _resolve_feature_path_from_manifest(manifest_path: Path) -> Path | None:
+    if not manifest_path.exists():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    raw_feat = manifest.get("feature_list_path")
+    if not raw_feat:
+        return None
+    p = Path(raw_feat)
+    if p.is_absolute():
+        return p if p.exists() else None
+    candidates = [
+        manifest_path.parent / p,
+        REPO_ROOT / p,
+        manifest_path.parent / p.name,
+    ]
+    if p.parts and p.parts[0] == "artifacts":
+        candidates.append(manifest_path.parent / Path(*p.parts[1:]))
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return None
+
+
+def _resolve_expected_n_features(
+    feature_list_path: Path | None = None,
+    manifest_path: Path | None = None,
+) -> int:
+    """Resolve active feature count dynamically from artifacts/model_manifest.json or feature_list.json."""
+    target_feat_path: Path | None = None
+    if feature_list_path is not None and feature_list_path.exists():
+        target_feat_path = feature_list_path
+    else:
+        m_path = manifest_path if manifest_path is not None else DEFAULT_MANIFEST_PATH
+        target_feat_path = _resolve_feature_path_from_manifest(m_path)
+        if target_feat_path is None and DEFAULT_FEATURE_LIST_PATH.exists():
+            target_feat_path = DEFAULT_FEATURE_LIST_PATH
+
+    if target_feat_path is not None and target_feat_path.exists():
+        try:
+            feats = json.loads(target_feat_path.read_text(encoding="utf-8"))
+            if isinstance(feats, list) and len(feats) > 0:
+                return len(feats)
+        except Exception:
+            pass
+
+    return 59
+
+
+EXPECTED_N_FEATURES = _resolve_expected_n_features()
+EXPECTED_SHAP_ROWS = len(PROVINCES) * EXPECTED_N_FEATURES
 REQUIRED_PRED_COLS = ["Province", "Datetime", "Predicted_PM25"]
 REQUIRED_SHAP_COLS = [
     "Province",
@@ -166,6 +222,7 @@ def _check_shap_latest(
     shap_path: Path,
     recent_gt2: dict[str, bool],
     errors: list[str],
+    expected_n_features: int | None = None,
 ) -> str | None:
     if not shap_path.exists():
         errors.append(f"shap_latest.csv not found: {shap_path}")
@@ -182,9 +239,16 @@ def _check_shap_latest(
         errors.append(f"shap_latest.csv missing required columns: {missing_cols}")
         return None
 
-    if len(shap_df) != EXPECTED_SHAP_ROWS:
+    n_features = (
+        int(expected_n_features)
+        if expected_n_features is not None
+        else _resolve_expected_n_features()
+    )
+    expected_rows = len(PROVINCES) * n_features
+
+    if len(shap_df) != expected_rows:
         errors.append(
-            f"shap_latest.csv has {len(shap_df)} rows (expected {EXPECTED_SHAP_ROWS} = {len(PROVINCES)} * 69)"
+            f"shap_latest.csv has {len(shap_df)} rows (expected {expected_rows} = {len(PROVINCES)} * {n_features})"
         )
 
     present_provs = set(shap_df["Province"].dropna().unique())
@@ -195,8 +259,10 @@ def _check_shap_latest(
     for prov in PROVINCES:
         if prov in present_provs:
             cnt = int((shap_df["Province"] == prov).sum())
-            if cnt != 69:
-                errors.append(f"shap_latest.csv has {cnt} rows for {prov} (expected 69)")
+            if cnt != n_features:
+                errors.append(
+                    f"shap_latest.csv has {cnt} rows for {prov} (expected {n_features})"
+                )
 
     if shap_df["target_datetime"].isna().any():
         n_null = int(shap_df["target_datetime"].isna().sum())
@@ -213,39 +279,107 @@ def _check_shap_latest(
             n_bad = int((~np.isfinite(arr)).sum())
             errors.append(f"shap_latest.csv column '{num_col}' has {n_bad} non-finite values")
 
-    base_vals = pd.to_numeric(shap_df["base_value"], errors="coerce").to_numpy(dtype=float)
-    valid_bv = base_vals[np.isfinite(base_vals)]
-    if len(valid_bv) == 0 or not ((valid_bv >= 15.0) & (valid_bv <= 30.0)).all():
-        bv_desc = f"[{valid_bv.min():.4f}, {valid_bv.max():.4f}]" if len(valid_bv) else "empty"
+    pred_vals = pd.to_numeric(shap_df["predicted_pm25"], errors="coerce").to_numpy(dtype=float)
+    valid_preds = pred_vals[np.isfinite(pred_vals)]
+    if len(valid_preds) > 0 and (valid_preds < 0.0).any():
         errors.append(
-            f"shap_latest.csv base_value out of expected range [15.0, 30.0]: {bv_desc}"
+            f"shap_latest.csv has negative predicted_pm25 values (min={valid_preds.min():.4f})"
         )
 
+    base_vals = pd.to_numeric(shap_df["base_value"], errors="coerce").to_numpy(dtype=float)
+    valid_bv = base_vals[np.isfinite(base_vals)]
+    if len(valid_bv) == 0 or not ((valid_bv >= 0.0) & (valid_bv <= 500.0)).all():
+        bv_desc = f"[{valid_bv.min():.4f}, {valid_bv.max():.4f}]" if len(valid_bv) else "empty"
+        errors.append(
+            f"shap_latest.csv base_value out of expected range [0.0, 500.0]: {bv_desc}"
+        )
+
+    max_additivity_diff = 0.0
     for prov in PROVINCES:
         if prov not in present_provs:
             continue
+        ps = shap_df[shap_df["Province"] == prov]
+        if ps.empty:
+            continue
+
+        # TreeSHAP additivity per province
+        bv_s = pd.to_numeric(ps["base_value"], errors="coerce")
+        pred_s = pd.to_numeric(ps["predicted_pm25"], errors="coerce")
+        sv_s = pd.to_numeric(ps["shap_value"], errors="coerce")
+        if bv_s.notna().all() and pred_s.notna().all() and sv_s.notna().all():
+            bv = float(bv_s.iloc[0])
+            pred_pm25 = float(pred_s.iloc[0])
+            shap_sum = float(sv_s.sum())
+            recon = bv + shap_sum
+            if pred_pm25 > 0.0:
+                diff = abs(recon - pred_pm25)
+                max_additivity_diff = max(max_additivity_diff, diff)
+                if diff > 0.5:
+                    errors.append(
+                        f"shap_latest.csv failed TreeSHAP additivity for {prov}: "
+                        f"base_value({bv:.3f}) + sum(shap)({shap_sum:.3f}) = {recon:.3f} "
+                        f"vs predicted_pm25={pred_pm25:.3f} (diff={diff:.3f} > 0.5)"
+                    )
+            else:
+                if recon > 0.5:
+                    errors.append(
+                        f"shap_latest.csv failed TreeSHAP additivity for clipped {prov}: "
+                        f"base_value({bv:.3f}) + sum(shap)({shap_sum:.3f}) = {recon:.3f} > 0.5 "
+                        f"when predicted_pm25={pred_pm25:.3f}"
+                    )
+
+        # PM2.5 lag/origin/baseline non-zero gate
         if recent_gt2.get(prov, False):
-            ps = shap_df[shap_df["Province"] == prov]
+            feat_names = ps["feature_name"].astype(str)
+            origin_vals = pd.to_numeric(
+                ps.loc[feat_names.str.startswith("origin_pm25"), "feature_value"],
+                errors="coerce",
+            ).to_numpy(dtype=float)
+            diurnal_vals = pd.to_numeric(
+                ps.loc[feat_names == "diurnal_baseline_pm25", "feature_value"],
+                errors="coerce",
+            ).to_numpy(dtype=float)
             lag_vals = pd.to_numeric(
-                ps.loc[ps["feature_name"].astype(str).str.startswith("pm25_lag_"), "feature_value"],
+                ps.loc[feat_names.str.startswith("pm25_lag_"), "feature_value"],
                 errors="coerce",
             ).to_numpy(dtype=float)
             roll_vals = pd.to_numeric(
-                ps.loc[ps["feature_name"].astype(str).str.startswith("pm25_roll_"), "feature_value"],
+                ps.loc[feat_names.str.startswith("pm25_roll_"), "feature_value"],
                 errors="coerce",
             ).to_numpy(dtype=float)
 
-            if len(lag_vals) == 0 or not (np.nan_to_num(lag_vals, nan=0.0) != 0.0).any():
+            has_direct_feats = len(origin_vals) > 0 or len(diurnal_vals) > 0
+            has_legacy_feats = len(lag_vals) > 0 or len(roll_vals) > 0
+
+            if has_direct_feats:
+                if len(origin_vals) == 0 or not (np.nan_to_num(origin_vals, nan=0.0) != 0.0).any():
+                    errors.append(
+                        f"shap_latest.csv origin_pm25* feature_values are all 0.0 for {prov} despite recent actuals > 2.0"
+                    )
+                if len(diurnal_vals) == 0 or not (np.nan_to_num(diurnal_vals, nan=0.0) != 0.0).any():
+                    errors.append(
+                        f"shap_latest.csv diurnal_baseline_pm25 feature_value is 0.0 for {prov} despite recent actuals > 2.0"
+                    )
+            elif has_legacy_feats:
+                if len(lag_vals) == 0 or not (np.nan_to_num(lag_vals, nan=0.0) != 0.0).any():
+                    errors.append(
+                        f"shap_latest.csv pm25_lag_* feature_values are all 0.0 for {prov} despite recent actuals > 2.0"
+                    )
+                if len(roll_vals) == 0 or not (np.nan_to_num(roll_vals, nan=0.0) != 0.0).any():
+                    errors.append(
+                        f"shap_latest.csv pm25_roll_* feature_values are all 0.0 for {prov} despite recent actuals > 2.0"
+                    )
+            else:
                 errors.append(
-                    f"shap_latest.csv pm25_lag_* feature_values are all 0.0 for {prov} despite recent actuals > 2.0"
-                )
-            if len(roll_vals) == 0 or not (np.nan_to_num(roll_vals, nan=0.0) != 0.0).any():
-                errors.append(
-                    f"shap_latest.csv pm25_roll_* feature_values are all 0.0 for {prov} despite recent actuals > 2.0"
+                    f"shap_latest.csv missing PM2.5 lag/origin/baseline features for {prov}"
                 )
 
-    bv_sample = float(valid_bv[0]) if len(valid_bv) else float("nan")
-    return f"shap_latest: {len(shap_df)} rows, base_value={bv_sample:.3f}"
+    bv_min = float(valid_bv.min()) if len(valid_bv) else float("nan")
+    bv_max = float(valid_bv.max()) if len(valid_bv) else float("nan")
+    return (
+        f"shap_latest: {len(shap_df)} rows ({len(PROVINCES)}x{n_features}), "
+        f"base_value=[{bv_min:.3f}, {bv_max:.3f}], max_shap_diff={max_additivity_diff:.2e}"
+    )
 
 
 def _check_predictions_history(
@@ -322,6 +456,10 @@ def run_sanity_checks(
     shap_path: Path | str | None = None,
     history_path: Path | str | None = None,
     dashboard_path: Path | str | None = None,
+    *,
+    expected_n_features: int | None = None,
+    feature_list_path: Path | str | None = None,
+    manifest_path: Path | str | None = None,
 ) -> bool:
     """
     Validate predictions_7d.csv, shap_latest.csv, predictions_history.csv, and dashboard_data.csv.
@@ -334,10 +472,24 @@ def run_sanity_checks(
         Path(dashboard_path) if dashboard_path is not None else DEFAULT_DASHBOARD_PATH
     )
 
+    n_features = (
+        int(expected_n_features)
+        if expected_n_features is not None
+        else _resolve_expected_n_features(
+            Path(feature_list_path) if feature_list_path is not None else None,
+            Path(manifest_path) if manifest_path is not None else None,
+        )
+    )
+
     errors: list[str] = []
     recent_gt2 = _get_recent_actual_flags(dashboard_p, errors)
     pred_summary = _check_predictions_7d(pred_p, recent_gt2, errors)
-    shap_summary = _check_shap_latest(shap_p, recent_gt2, errors)
+    shap_summary = _check_shap_latest(
+        shap_p,
+        recent_gt2,
+        errors,
+        expected_n_features=n_features,
+    )
     hist_summary = _check_predictions_history(history_p, errors)
 
     if errors:
@@ -361,6 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shap-path", type=Path, default=None)
     parser.add_argument("--history-path", type=Path, default=None)
     parser.add_argument("--dashboard-path", type=Path, default=None)
+    parser.add_argument("--feature-list-path", type=Path, default=None)
+    parser.add_argument("--manifest-path", type=Path, default=None)
     args = parser.parse_args(argv)
 
     passed = run_sanity_checks(
@@ -368,6 +522,8 @@ def main(argv: list[str] | None = None) -> int:
         shap_path=args.shap_path,
         history_path=args.history_path,
         dashboard_path=args.dashboard_path,
+        feature_list_path=args.feature_list_path,
+        manifest_path=args.manifest_path,
     )
     return 0 if passed else 1
 

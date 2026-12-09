@@ -1,9 +1,8 @@
-"""Offline unit tests for native XGBoost model loading, feature parity, and predict.py pipeline."""
+"""Offline unit tests for Phase 2 direct_residual bundle loading, feature parity, and predict.py pipeline."""
 
 from __future__ import annotations
 
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -11,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import shap
+from xgboost import XGBRegressor
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -20,7 +20,6 @@ from app.config import (  # noqa: E402
     HISTORY_HORIZONS,
     IS_HAZE_MONTHS,
     MODEL_HAZE_MONTHS,
-    MODEL_PATH_REL,
     PROVINCE_LABELS,
     PROVINCE_MEAN_MAP,
     PROVINCES,
@@ -31,6 +30,8 @@ from app.predict import (  # noqa: E402
     compute_shap_values,
     load_artifacts,
     load_data,
+    run_direct_predict,
+    run_predict,
     run_recursive_predict,
     save_prediction_history,
     save_predictions,
@@ -38,10 +39,16 @@ from app.predict import (  # noqa: E402
 from app.sanity_check import run_sanity_checks  # noqa: E402
 from src.preprocessing.build_features import (  # noqa: E402
     ALL_FEATURES,
+    DIRECT_FEATURES,
+    HORIZON_BUCKETS,
+    build_direct_horizon_features,
+    build_direct_matrix_from_arrays,
     build_features_batch,
     build_features_single_row,
+    get_horizon_bucket,
     load_feature_list,
-    load_native_model,
+    load_model_bundle,
+    prepare_direct_feature_arrays,
 )
 
 
@@ -80,7 +87,7 @@ def _make_weather_rows(
 
 @pytest.fixture(scope="module")
 def synthetic_pipeline_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
-    """Build synthetic raw/processed inputs in tmp_path and run the predict pipeline once."""
+    """Build synthetic raw/processed inputs in tmp_path and run the Phase 2 predict pipeline once."""
     root = tmp_path_factory.mktemp("predict_pipeline")
     data_dir = root / "data"
     raw_dir = data_dir / "raw"
@@ -126,15 +133,15 @@ def synthetic_pipeline_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
             )
     pd.DataFrame(firms_rows).to_csv(proc_dir / "firms_daily_by_province.csv", index=False)
 
-    model, feature_list = load_artifacts()
+    bundle, feature_list = load_artifacts()
     df_loaded = load_data(data_dir=data_dir, now_th=now_th)
-    results, df_final = run_recursive_predict(df_loaded, model, feature_list)
+    results, df_final = run_predict(df_loaded, bundle, feature_list)
 
     return {
         "root": root,
         "now_th": now_th,
         "origin_dt": origin_dt,
-        "model": model,
+        "bundle": bundle,
         "feature_list": feature_list,
         "df_loaded": df_loaded,
         "results": results,
@@ -142,30 +149,43 @@ def synthetic_pipeline_bundle(tmp_path_factory: pytest.TempPathFactory) -> dict:
     }
 
 
-def test_load_native_model_and_feature_list() -> None:
-    model_path = REPO_ROOT / MODEL_PATH_REL
-    assert model_path.exists()
+def test_load_model_bundle_and_artifact_size_gate() -> None:
+    artifacts_dir = REPO_ROOT / "artifacts"
+    manifest_path = artifacts_dir / "model_manifest.json"
+    feature_path = artifacts_dir / "feature_list.json"
+    assert manifest_path.exists()
+    assert feature_path.exists()
 
-    raw_json = json.loads(model_path.read_text(encoding="utf-8"))
-    raw_base_score = raw_json["learner"]["learner_model_param"]["base_score"]
-    match = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", str(raw_base_score))
-    assert match is not None
-    parsed_base_score = float(match.group(0))
-    assert parsed_base_score == pytest.approx(21.587774, abs=0.01)
+    # Promotion gate: total serialized artifacts/ footprint must stay <= 15 MB
+    total_bytes = sum(p.stat().st_size for p in artifacts_dir.rglob("*") if p.is_file())
+    assert total_bytes <= 15 * 1024 * 1024
 
-    model = load_native_model()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["model_type"] == "direct_residual"
+
+    bundle = load_model_bundle()
+    art_bundle, art_features = load_artifacts()
     feature_list = load_feature_list()
-    art_model, art_features = load_artifacts()
 
-    assert len(feature_list) == 69
-    assert feature_list == ALL_FEATURES
-    assert art_features == feature_list
-    assert model.n_features_in_ == 69
-    assert art_model.n_features_in_ == 69
+    assert len(feature_list) == 59
+    assert feature_list == DIRECT_FEATURES
+    assert art_features == DIRECT_FEATURES
+    assert bundle["model_type"] == "direct_residual"
+    assert art_bundle["model_type"] == "direct_residual"
+    assert bundle["horizon_buckets"] == HORIZON_BUCKETS
 
-    explainer = shap.TreeExplainer(model)
-    ev = float(np.asarray(explainer.expected_value).reshape(-1)[0])
-    assert ev == pytest.approx(21.587774, abs=0.05)
+    expected_buckets = {name for name, _, _ in HORIZON_BUCKETS}
+    assert set(bundle["models"].keys()) == expected_buckets
+    for b_name, model in bundle["models"].items():
+        assert model.n_features_in_ == 59, f"Unexpected n_features_in_ for {b_name}"
+
+    # Backward-compatible explicit single-model override via load_artifacts(model_path=...)
+    single_model, single_feats = load_artifacts(
+        model_path=artifacts_dir / "models" / "xgb_h1_6.json",
+        feature_path=feature_path,
+    )
+    assert isinstance(single_model, XGBRegressor)
+    assert single_feats == DIRECT_FEATURES
 
 
 def test_build_features_single_row_parity_with_batch() -> None:
@@ -179,7 +199,7 @@ def test_build_features_single_row_parity_with_batch() -> None:
     df_synth["frp_sum"] = df_synth["hotspot_count"] * 9.5
     df_synth["frp_mean"] = np.where(df_synth["hotspot_count"] > 0, 9.5, 0.0)
 
-    feature_list = load_feature_list()
+    feature_list = list(ALL_FEATURES)
 
     # Compare batch (with split history/target) against single_row across multiple provinces & timestamps
     split_idx = 180
@@ -250,9 +270,68 @@ def test_build_features_single_row_parity_with_batch() -> None:
             )
 
 
-def test_recursive_predict_produces_finite_positive_values(
+def test_direct_horizon_features_parity_and_leakage_safety() -> None:
+    dates = pd.date_range("2026-02-20 00:00:00", periods=400, freq="h")
+    provs = ["Chiang Mai", "Chiang Rai"]
+    df_synth = _make_weather_rows(provs, dates, include_pm25=True)
+    df_synth["hotspot_count"] = np.arange(len(df_synth), dtype=float) % 6.0
+    df_synth["frp_sum"] = df_synth["hotspot_count"] * 10.0
+    df_synth["frp_mean"] = np.where(df_synth["hotspot_count"] > 0, 10.0, 0.0)
+
+    origin_idx = 200
+    origin_dt = dates[origin_idx]
+    t0_date = origin_dt.normalize()
+    horizons = np.arange(1, 169, dtype=int)
+
+    prep = prepare_direct_feature_arrays(df_synth, provinces=provs)
+    X_vec, _, _, db_vec = build_direct_matrix_from_arrays(
+        prep,
+        np.array([origin_idx], dtype=int),
+        horizons,
+        feature_list=DIRECT_FEATURES,
+        use_proxy_for_future_day=True,
+        dtype=float,
+    )
+
+    for p_i, prov in enumerate(sorted(provs)):
+        df_p = df_synth[df_synth["Province"] == prov].sort_values("Datetime").reset_index(drop=True)
+        df_p["date"] = df_p["Datetime"].dt.normalize()
+        recent_mask = (df_p["date"] >= t0_date - pd.Timedelta(days=3)) & (df_p["date"] <= t0_date)
+        proxy_vals = df_p.loc[recent_mask, ["hotspot_count", "frp_sum", "frp_mean"]].mean()
+
+        df_sim = df_p.copy()
+        fut_day = df_sim["date"] > t0_date
+        for col in ["hotspot_count", "frp_sum", "frp_mean"]:
+            df_sim.loc[fut_day, col] = float(proxy_vals[col])
+
+        X_single = build_direct_horizon_features(
+            df_sim,
+            origin_idx,
+            horizons=horizons,
+            feature_list=DIRECT_FEATURES,
+        )
+        sl = slice(p_i * len(horizons), (p_i + 1) * len(horizons))
+        assert np.allclose(X_vec[sl], X_single.to_numpy(dtype=float), rtol=1e-7, atol=1e-7)
+        assert np.allclose(db_vec[sl], X_single["diurnal_baseline_pm25"].to_numpy(dtype=float))
+
+        # Strict zero future-PM25 leakage: overwriting future PM25 must produce identical features
+        df_poison = df_sim.copy()
+        df_poison.loc[df_poison["Datetime"] > origin_dt, "PM25"] = 9999.0
+        X_poison = build_direct_horizon_features(
+            df_poison,
+            origin_idx,
+            horizons=horizons,
+            feature_list=DIRECT_FEATURES,
+        )
+        assert np.array_equal(X_single.to_numpy(dtype=float), X_poison.to_numpy(dtype=float))
+
+
+def test_direct_predict_produces_finite_positive_values_and_parity(
     synthetic_pipeline_bundle: dict,
 ) -> None:
+    bundle = synthetic_pipeline_bundle["bundle"]
+    feature_list = synthetic_pipeline_bundle["feature_list"]
+    df_loaded = synthetic_pipeline_bundle["df_loaded"]
     results = synthetic_pipeline_bundle["results"]
     df_final = synthetic_pipeline_bundle["df_final"]
 
@@ -268,6 +347,52 @@ def test_recursive_predict_produces_finite_positive_values(
     fore_mask = df_final["is_predicted"] == True  # noqa: E712
     assert fore_mask.sum() == 8 * 168
     assert df_final.loc[fore_mask, "PM25"].notna().all()
+    assert df_final["openmeteo_aq_pred"].notna().any()
+
+    # Verify direct call parity with run_direct_predict and per-bucket prediction formula
+    results_direct, _ = run_direct_predict(df_loaded, bundle, feature_list)
+    assert np.allclose(
+        results["Predicted_PM25"].to_numpy(dtype=float),
+        results_direct["Predicted_PM25"].to_numpy(dtype=float),
+    )
+
+    cm = df_loaded[df_loaded["Province"] == "Chiang Mai"].sort_values("Datetime").reset_index(drop=True)
+    origin_idx = int(cm[cm["PM25"].notna()].index.max())
+    horizons = np.arange(1, len(cm) - origin_idx, dtype=int)
+    X_cm = build_direct_horizon_features(cm, origin_idx, horizons=horizons, feature_list=feature_list)
+    expected_cm = np.empty(len(horizons), dtype=float)
+    for idx_h, h in enumerate(horizons):
+        b_name = get_horizon_bucket(int(h), bundle["horizon_buckets"])
+        res_hat = float(bundle["models"][b_name].predict(X_cm.iloc[[idx_h]])[0])
+        expected_cm[idx_h] = max(0.0, float(X_cm["diurnal_baseline_pm25"].iloc[idx_h] + res_hat))
+
+    cm_actual_preds = results.loc[results["Province"] == "Chiang Mai", "Predicted_PM25"].to_numpy(dtype=float)
+    assert np.allclose(cm_actual_preds, expected_cm, rtol=1e-6, atol=1e-6)
+
+
+def test_recursive_predict_backward_compatibility_with_single_model() -> None:
+    dates = pd.date_range("2026-03-01 00:00:00", periods=100, freq="h")
+    df_all = _make_weather_rows(PROVINCES, dates, include_pm25=True)
+    df_all["hotspot_count"] = 1.0
+    df_all["frp_sum"] = 5.0
+    df_all["frp_mean"] = 5.0
+
+    # Train a lightweight single recursive XGBRegressor on ALL_FEATURES
+    feat_df = build_features_batch(
+        df_all[df_all["Datetime"] < dates[80]],
+        province_mean_map=PROVINCE_MEAN_MAP,
+        province_labels=PROVINCE_LABELS,
+    ).dropna(subset=ALL_FEATURES)
+    tiny_model = XGBRegressor(n_estimators=10, max_depth=3, random_state=42)
+    tiny_model.fit(feat_df[ALL_FEATURES], feat_df["PM25"])
+
+    df_in = df_all.copy()
+    df_in.loc[df_in["Datetime"] >= dates[80], "PM25"] = np.nan
+    res_rec, df_rec = run_recursive_predict(df_in, tiny_model, list(ALL_FEATURES))
+    assert len(res_rec) == 8 * 20
+    assert np.isfinite(res_rec["Predicted_PM25"]).all()
+    assert (res_rec["Predicted_PM25"] >= 0.0).all()
+    assert (df_rec["is_predicted"] == True).sum() == 8 * 20  # noqa: E712
 
 
 def test_save_predictions_does_not_mutate_df_final(
@@ -305,26 +430,27 @@ def test_save_predictions_does_not_mutate_df_final(
     assert saved_fore["PM25"].isna().all()
     assert saved_fore["predicted"].notna().all()
     assert saved_act["PM25"].notna().all()
+    assert set(DIRECT_FEATURES).issubset(saved_dash.columns)
 
 
 def test_compute_shap_values_pre_nan_peak_and_additivity(
     synthetic_pipeline_bundle: dict, tmp_path: Path
 ) -> None:
-    model = synthetic_pipeline_bundle["model"]
+    bundle = synthetic_pipeline_bundle["bundle"]
     df_final = synthetic_pipeline_bundle["df_final"]
     feature_list = synthetic_pipeline_bundle["feature_list"]
 
     shap_out = tmp_path / "shap_latest.csv"
-    shap_df = compute_shap_values(model, df_final, feature_list, out_path=shap_out)
+    shap_df = compute_shap_values(bundle, df_final, feature_list, out_path=shap_out)
 
     assert shap_df is not None
     assert shap_out.exists()
     assert list(shap_df.columns) == SHAP_COLUMNS
-    assert len(shap_df) == 8 * 69  # 552 rows
+    assert len(shap_df) == 8 * len(DIRECT_FEATURES)  # 472 rows
 
     for prov in PROVINCES:
         ps = shap_df[shap_df["Province"] == prov]
-        assert len(ps) == 69
+        assert len(ps) == 59
         assert list(ps["feature_name"]) == feature_list
 
         # Must select exact 24h peak target_datetime
@@ -341,17 +467,17 @@ def test_compute_shap_values_pre_nan_peak_and_additivity(
 
         bv = float(ps["base_value"].iloc[0])
         pred_pm25 = float(ps["predicted_pm25"].iloc[0])
-        assert bv > 15.0
+        assert 0.0 <= bv <= 500.0
         assert bv + float(ps["shap_value"].sum()) == pytest.approx(pred_pm25, abs=1e-2)
 
-        lag_vals = ps.loc[
-            ps["feature_name"].str.startswith("pm25_lag_"), "feature_value"
-        ].to_numpy(dtype=float)
-        roll_vals = ps.loc[
-            ps["feature_name"].str.startswith("pm25_roll_"), "feature_value"
-        ].to_numpy(dtype=float)
-        assert (lag_vals != 0.0).all()
-        assert (roll_vals != 0.0).all()
+        origin_val = float(
+            ps.loc[ps["feature_name"] == "origin_pm25", "feature_value"].iloc[0]
+        )
+        diurnal_val = float(
+            ps.loc[ps["feature_name"] == "diurnal_baseline_pm25", "feature_value"].iloc[0]
+        )
+        assert origin_val > 0.0
+        assert diurnal_val > 0.0
 
 
 def test_save_prediction_history_long_format_and_idempotency(
@@ -396,7 +522,7 @@ def test_save_prediction_history_long_format_and_idempotency(
     dash_out = tmp_path / "e2e_dashboard_data.csv"
     shap_out = tmp_path / "e2e_shap_latest.csv"
     compute_shap_values(
-        synthetic_pipeline_bundle["model"],
+        synthetic_pipeline_bundle["bundle"],
         df_final,
         synthetic_pipeline_bundle["feature_list"],
         out_path=shap_out,

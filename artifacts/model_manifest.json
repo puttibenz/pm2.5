@@ -1,0 +1,41 @@
+{
+  "model_type": "direct_residual",
+  "architecture": "direct_multi_horizon_residual_xgboost",
+  "feature_list_path": "artifacts/feature_list.json",
+  "horizon_buckets": [
+    {
+      "name": "h1_6",
+      "min_h": 1,
+      "max_h": 6
+    },
+    {
+      "name": "h7_24",
+      "min_h": 7,
+      "max_h": 24
+    },
+    {
+      "name": "h25_48",
+      "min_h": 25,
+      "max_h": 48
+    },
+    {
+      "name": "h49_72",
+      "min_h": 49,
+      "max_h": 72
+    },
+    {
+      "name": "h73_168",
+      "min_h": 73,
+      "max_h": 168
+    }
+  ],
+  "models": {
+    "h1_6": "artifacts/models/xgb_h1_6.json",
+    "h7_24": "artifacts/models/xgb_h7_24.json",
+    "h25_48": "artifacts/models/xgb_h25_48.json",
+    "h49_72": "artifacts/models/xgb_h49_72.json",
+    "h73_168": "artifacts/models/xgb_h73_168.json"
+  },
+  "promoted_at_utc": "2026-12-09T01:25:48.836533+00:00",
+  "artifact_size_bytes": 7857551
+}

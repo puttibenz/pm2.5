@@ -19,7 +19,7 @@ from app import sanity_check  # noqa: E402
 from app.config import GEOJSON_PATH_REL, PROVINCE_COORDS, PROVINCES  # noqa: E402
 from app.fetch_daily import aggregate_firms_daily  # noqa: E402
 from app.sanity_check import run_sanity_checks  # noqa: E402
-from src.preprocessing.build_features import ALL_FEATURES  # noqa: E402
+from src.preprocessing.build_features import ALL_FEATURES, DIRECT_FEATURES  # noqa: E402
 
 
 def test_northern_8_provinces_geojson_integrity_and_centroids() -> None:
@@ -140,7 +140,11 @@ def test_aggregate_firms_daily_matching_outside_and_empty() -> None:
     assert (outside_daily[["hotspot_count", "frp_sum", "frp_mean"]] == 0.0).all().all()
 
 
-def _create_valid_sanity_bundle(base_dir: Path) -> dict[str, Path]:
+def _create_valid_sanity_bundle(
+    base_dir: Path,
+    *,
+    legacy_69: bool = False,
+) -> dict[str, Path]:
     base_dir.mkdir(parents=True, exist_ok=True)
     pred_path = base_dir / "predictions_7d.csv"
     shap_path = base_dir / "shap_latest.csv"
@@ -187,21 +191,30 @@ def _create_valid_sanity_bundle(base_dir: Path) -> dict[str, Path]:
     pd.DataFrame(pred_rows).to_csv(pred_path, index=False)
     pd.DataFrame(dash_rows).to_csv(dashboard_path, index=False)
 
-    # 2. shap_latest.csv (8 * 69 = 552 rows)
+    # 2. shap_latest.csv (8 * 59 = 472 rows by default; optional legacy 8 * 69 = 552)
+    features = ALL_FEATURES if legacy_69 else DIRECT_FEATURES
     shap_rows = []
     for p_idx, prov in enumerate(PROVINCES):
-        for f_idx, feat in enumerate(ALL_FEATURES):
-            f_val = 24.0 + p_idx if feat.startswith(("pm25_lag_", "pm25_roll_")) else float(f_idx)
-            s_val = 0.05 if f_idx == 0 else 0.01
+        base_val = 20.0 + p_idx * 1.2
+        shap_vals = [0.05 if f_idx == 0 else 0.01 for f_idx in range(len(features))]
+        pred_pm25 = base_val + float(sum(shap_vals))
+        for f_idx, feat in enumerate(features):
+            if legacy_69:
+                f_val = 24.0 + p_idx if feat.startswith(("pm25_lag_", "pm25_roll_")) else float(f_idx)
+            else:
+                if feat == "diurnal_baseline_pm25" or feat.startswith("origin_pm25"):
+                    f_val = 24.0 + p_idx
+                else:
+                    f_val = float(f_idx)
             shap_rows.append(
                 {
                     "Province": prov,
                     "target_datetime": origin_dt + pd.Timedelta(hours=6),
                     "feature_name": feat,
-                    "shap_value": s_val,
+                    "shap_value": shap_vals[f_idx],
                     "feature_value": f_val,
-                    "base_value": 21.58,
-                    "predicted_pm25": 22.30 + p_idx,
+                    "base_value": base_val,
+                    "predicted_pm25": pred_pm25,
                 }
             )
     pd.DataFrame(shap_rows).to_csv(shap_path, index=False)
@@ -252,6 +265,12 @@ def test_sanity_check_passes_valid_outputs(tmp_path: Path) -> None:
     assert run_sanity_checks(**paths) is True
     assert _run_cli(paths) == 0
 
+    # Legacy 69-feature bundle also passes when manifest/feature_list count is 69
+    paths_leg = _create_valid_sanity_bundle(tmp_path / "valid_legacy", legacy_69=True)
+    assert run_sanity_checks(**paths_leg, expected_n_features=69) is True
+    # But fails against active 59-feature manifest
+    assert run_sanity_checks(**paths_leg) is False
+
 
 def test_sanity_check_fails_on_all_zero_collapse(tmp_path: Path) -> None:
     paths = _create_valid_sanity_bundle(tmp_path / "zero_collapse")
@@ -281,25 +300,79 @@ def test_sanity_check_fails_on_nan_predictions(tmp_path: Path) -> None:
     assert _run_cli(paths) == 1
 
 
-def test_sanity_check_fails_on_low_base_value(tmp_path: Path) -> None:
-    paths = _create_valid_sanity_bundle(tmp_path / "low_base")
-    df = pd.read_csv(paths["shap_path"])
-    df["base_value"] = 0.4855
-    df.to_csv(paths["shap_path"], index=False)
+def test_sanity_check_fails_on_invalid_base_value(tmp_path: Path) -> None:
+    # Negative base_value fails
+    paths_neg = _create_valid_sanity_bundle(tmp_path / "neg_base")
+    df_neg = pd.read_csv(paths_neg["shap_path"])
+    df_neg["base_value"] = -1.5
+    df_neg.to_csv(paths_neg["shap_path"], index=False)
+    assert run_sanity_checks(**paths_neg) is False
+    assert _run_cli(paths_neg) == 1
 
-    assert run_sanity_checks(**paths) is False
-    assert _run_cli(paths) == 1
+    # Out-of-bounds high base_value (> 500.0) fails
+    paths_high = _create_valid_sanity_bundle(tmp_path / "high_base")
+    df_high = pd.read_csv(paths_high["shap_path"])
+    df_high["base_value"] = 550.0
+    df_high.to_csv(paths_high["shap_path"], index=False)
+    assert run_sanity_checks(**paths_high) is False
+    assert _run_cli(paths_high) == 1
 
 
-def test_sanity_check_fails_on_zero_shap_lag_features(tmp_path: Path) -> None:
-    paths = _create_valid_sanity_bundle(tmp_path / "zero_lags")
-    df = pd.read_csv(paths["shap_path"])
-    mask = (df["Province"] == "Chiang Mai") & df["feature_name"].str.startswith("pm25_lag_")
-    df.loc[mask, "feature_value"] = 0.0
-    df.to_csv(paths["shap_path"], index=False)
+def test_sanity_check_enforces_treeshap_additivity(tmp_path: Path) -> None:
+    # 1. Broken additivity for positive prediction (|base + sum(shap) - pred| > 0.5)
+    paths_bad = _create_valid_sanity_bundle(tmp_path / "bad_additivity")
+    df = pd.read_csv(paths_bad["shap_path"])
+    df.loc[df["Province"] == "Chiang Mai", "predicted_pm25"] = 99.0
+    df.to_csv(paths_bad["shap_path"], index=False)
+    assert run_sanity_checks(**paths_bad) is False
+    assert _run_cli(paths_bad) == 1
 
-    assert run_sanity_checks(**paths) is False
-    assert _run_cli(paths) == 1
+    # 2. Clipped 0.0 prediction where base + sum(shap) <= 0.5 passes
+    paths_clip_ok = _create_valid_sanity_bundle(tmp_path / "clip_ok")
+    df_ok = pd.read_csv(paths_clip_ok["shap_path"])
+    cm_mask = df_ok["Province"] == "Chiang Mai"
+    df_ok.loc[cm_mask, "base_value"] = 2.0
+    df_ok.loc[cm_mask, "shap_value"] = -3.0 / len(DIRECT_FEATURES)
+    df_ok.loc[cm_mask, "predicted_pm25"] = 0.0
+    df_ok.to_csv(paths_clip_ok["shap_path"], index=False)
+    assert run_sanity_checks(**paths_clip_ok) is True
+
+    # 3. Clipped 0.0 prediction where base + sum(shap) > 0.5 fails
+    paths_clip_bad = _create_valid_sanity_bundle(tmp_path / "clip_bad")
+    df_cb = pd.read_csv(paths_clip_bad["shap_path"])
+    cm_mask_cb = df_cb["Province"] == "Chiang Mai"
+    df_cb.loc[cm_mask_cb, "predicted_pm25"] = 0.0
+    df_cb.to_csv(paths_clip_bad["shap_path"], index=False)
+    assert run_sanity_checks(**paths_clip_bad) is False
+    assert _run_cli(paths_clip_bad) == 1
+
+
+def test_sanity_check_fails_on_zero_origin_or_lag_features(tmp_path: Path) -> None:
+    # 1. Zeroed origin_pm25* fails
+    paths_origin = _create_valid_sanity_bundle(tmp_path / "zero_origin")
+    df_o = pd.read_csv(paths_origin["shap_path"])
+    mask_o = (df_o["Province"] == "Chiang Mai") & df_o["feature_name"].str.startswith("origin_pm25")
+    df_o.loc[mask_o, "feature_value"] = 0.0
+    df_o.to_csv(paths_origin["shap_path"], index=False)
+    assert run_sanity_checks(**paths_origin) is False
+    assert _run_cli(paths_origin) == 1
+
+    # 2. Zeroed diurnal_baseline_pm25 fails
+    paths_diurnal = _create_valid_sanity_bundle(tmp_path / "zero_diurnal")
+    df_d = pd.read_csv(paths_diurnal["shap_path"])
+    mask_d = (df_d["Province"] == "Chiang Mai") & (df_d["feature_name"] == "diurnal_baseline_pm25")
+    df_d.loc[mask_d, "feature_value"] = 0.0
+    df_d.to_csv(paths_diurnal["shap_path"], index=False)
+    assert run_sanity_checks(**paths_diurnal) is False
+    assert _run_cli(paths_diurnal) == 1
+
+    # 3. Legacy zeroed pm25_lag_* fails
+    paths_leg = _create_valid_sanity_bundle(tmp_path / "zero_lags", legacy_69=True)
+    df_l = pd.read_csv(paths_leg["shap_path"])
+    mask_l = (df_l["Province"] == "Chiang Mai") & df_l["feature_name"].str.startswith("pm25_lag_")
+    df_l.loc[mask_l, "feature_value"] = 0.0
+    df_l.to_csv(paths_leg["shap_path"], index=False)
+    assert run_sanity_checks(**paths_leg, expected_n_features=69) is False
 
 
 def test_sanity_check_fails_on_missing_or_invalid_predictions_history(

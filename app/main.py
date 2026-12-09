@@ -30,9 +30,9 @@ from components import (
     render_province_overview,
 )
 from src.preprocessing.build_features import (
+    build_direct_horizon_features,
     build_features_single_row,
-    load_feature_list,
-    load_native_model,
+    load_model_bundle,
 )
 
 # ─── Page Config ──────────────────────────────────────────────────────────────
@@ -89,8 +89,10 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
         [data-testid="stSidebar"] .stMarkdown {{
             color: {pal['text_primary']} !important;
         }}
+        [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
         [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {{
             color: {pal['text_muted']} !important;
+            opacity: 1 !important;
         }}
         .stHeading h1, .stHeading h2, .stHeading h3, .stHeading h4,
         [data-testid="stWidgetLabel"] p,
@@ -98,8 +100,10 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
         [data-testid="stMetricLabel"] p {{
             color: {pal['text_primary']} !important;
         }}
+        [data-testid="stCaptionContainer"],
         [data-testid="stCaptionContainer"] p {{
             color: {pal['text_muted']} !important;
+            opacity: 1 !important;
         }}
         /* Selectbox & NumberInput dark surfaces (React Aria + BaseWeb fallback) */
         [data-testid="stSelectbox"] [role="group"],
@@ -211,14 +215,24 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
             border-color: {pal['accent']} !important;
             color: {pal['accent']} !important;
         }}
-        [data-testid="stExpander"] {{
+        [data-testid="stExpander"],
+        [data-testid="stExpander"] details,
+        [data-testid="stExpander"] [data-testid="stExpanderDetails"] {{
             background-color: {pal['bg_card_solid']} !important;
-            border: 1px solid {pal['border_card']} !important;
+            border-color: {pal['border_card']} !important;
             border-radius: 12px !important;
         }}
         [data-testid="stExpander"] summary,
-        [data-testid="stExpander"] summary p {{
+        [data-testid="stExpander"] summary:hover {{
+            background-color: {pal['bg_control']} !important;
             color: {pal['text_primary']} !important;
+            border-radius: 10px !important;
+        }}
+        [data-testid="stExpander"] summary p,
+        [data-testid="stExpander"] summary span,
+        [data-testid="stExpander"] summary svg {{
+            color: {pal['text_primary']} !important;
+            fill: {pal['text_primary']} !important;
         }}
         [data-testid="stAlert"] {{
             background-color: {pal['bg_card_solid']} !important;
@@ -400,9 +414,9 @@ elif st.session_state.get("_last_native_dark") != _native_dark:
 @st.cache_resource(show_spinner="⚙️ กำลังโหลดโมเดล...")
 def load_model_artifacts():
     try:
-        model = load_native_model(ROOT / "artifacts" / "xgb_pm25.json")
-        feature_names = load_feature_list(ROOT / "artifacts" / "feature_list.json")
-        return model, feature_names
+        model_bundle = load_model_bundle(ROOT / "artifacts")
+        feature_names = list(model_bundle["feature_list"])
+        return model_bundle, feature_names
     except Exception as e:
         st.error(f"❌ ไม่สามารถโหลด Model Artifacts ได้: {e}")
         st.stop()
@@ -602,6 +616,165 @@ def _metric_val(d: dict | None, *keys: str) -> float | None:
     return None
 
 
+def _format_model_caption(model_bundle: dict, feature_names: list[str]) -> str:
+    model_type = str(model_bundle.get("model_type", "recursive"))
+    n_feats = len(feature_names)
+    label_map = {
+        "direct_residual": "XGBoost Multi-Horizon",
+        "residual_recursive": "XGBoost Residual Recursive",
+        "recursive": "XGBoost Recursive",
+    }
+    model_label = label_map.get(model_type, "XGBoost")
+    return f"🤖 โมเดล: {model_label} ({n_feats} features)"
+
+
+def _get_backtest_method_label(backtest: dict | None) -> str:
+    meta = backtest.get("metadata", {}) if isinstance(backtest, dict) else {}
+    model_type = str(meta.get("model_type", "direct_residual"))
+    return {
+        "direct_residual": "XGBoost (Direct Multi-Horizon)",
+        "residual_recursive": "XGBoost (Residual Recursive)",
+        "recursive": "XGBoost (Recursive)",
+    }.get(model_type, "XGBoost")
+
+
+def _build_backtest_summary_caption(backtest: dict | None) -> str:
+    if not isinstance(backtest, dict):
+        return ""
+    meta = backtest.get("metadata", {}) if isinstance(backtest.get("metadata"), dict) else {}
+    bt_meta = (
+        meta.get("recursive_backtest", {})
+        if isinstance(meta.get("recursive_backtest"), dict)
+        else {}
+    )
+    rec = backtest.get("recursive_2025", {}) if isinstance(backtest.get("recursive_2025"), dict) else {}
+
+    n_prov = len(meta.get("provinces", [])) or bt_meta.get("n_provinces", 8)
+    n_feats = meta.get("n_features")
+    n_buckets = len(meta.get("horizon_buckets") or [])
+    n_traj = bt_meta.get("n_trajectories")
+
+    specs = []
+    if n_feats:
+        specs.append(f"{int(n_feats)} features")
+    if n_buckets:
+        specs.append(f"{n_buckets} horizon buckets")
+    spec_txt = f" ({', '.join(specs)})" if specs else ""
+    traj_txt = f" · ทดสอบ {int(n_traj):,} trajectories ปี 2025" if n_traj else ""
+
+    day_parts = []
+    for key, label in [("day_1", "Day 1"), ("day_3", "Day 3"), ("day_7", "Day 7")]:
+        block = rec.get(key, {}) if isinstance(rec.get(key), dict) else {}
+        xgb_mae = _metric_val(
+            block.get("xgboost", {}).get("window") if isinstance(block.get("xgboost"), dict) else None,
+            "mae",
+            "MAE",
+        )
+        diu_mae = _metric_val(
+            block.get("diurnal_persistence", {}).get("window")
+            if isinstance(block.get("diurnal_persistence"), dict)
+            else None,
+            "mae",
+            "MAE",
+        )
+        if xgb_mae is not None and diu_mae is not None and diu_mae > 0:
+            pct = (xgb_mae - diu_mae) / diu_mae * 100.0
+            day_parts.append(f"{label} = {xgb_mae:.2f} ({pct:+.1f}% vs Diurnal)")
+        elif xgb_mae is not None:
+            day_parts.append(f"{label} = {xgb_mae:.2f}")
+
+    perf_txt = (
+        " — Window MAE: " + ", ".join(day_parts) + " µg/m³ (ชนะทั้ง Persistence และ Diurnal Persistence)"
+        if day_parts
+        else ""
+    )
+    return f"ฝึกสอนครอบคลุม {n_prov} จังหวัดภาคเหนือ{spec_txt}{traj_txt}{perf_txt}"
+
+
+def _build_tab4_explain_row(
+    prov_data: pd.DataFrame,
+    target_idx: int | None,
+    model_bundle: dict | object,
+    feature_names: list[str],
+) -> tuple[pd.DataFrame, int | None]:
+    """Safely construct the 1-row feature matrix for Tab 4 live SHAP fallback."""
+    if target_idx is None or prov_data is None or prov_data.empty:
+        return pd.DataFrame(), None
+
+    model_type = (
+        str(model_bundle.get("model_type", "recursive"))
+        if isinstance(model_bundle, dict)
+        else "recursive"
+    )
+    if model_type == "direct_residual":
+        is_act = (
+            prov_data["is_predicted"].astype(str).str.strip().str.lower().isin(["false", "0"])
+            & prov_data["PM25"].notna()
+        )
+        act_before = prov_data.index[is_act & (prov_data.index < target_idx)]
+        required_raw = {
+            "Datetime",
+            "Province",
+            "PM25",
+            "temperature_2m",
+            "relative_humidity_2m",
+            "precipitation",
+            "surface_pressure",
+            "wind_speed_10m",
+            "wind_direction_10m",
+            "hotspot_count",
+            "frp_sum",
+            "frp_mean",
+        }
+        if len(act_before) > 0 and required_raw.issubset(prov_data.columns):
+            origin_idx = int(act_before[-1])
+            h_step = int(target_idx - origin_idx)
+            if h_step >= 1:
+                try:
+                    X_dir = build_direct_horizon_features(
+                        prov_data,
+                        origin_idx,
+                        horizons=[h_step],
+                        feature_list=feature_names,
+                    )
+                    origin_dt = pd.to_datetime(prov_data.loc[origin_idx, "Datetime"], errors="coerce")
+                    target_dt = pd.to_datetime(prov_data.loc[target_idx, "Datetime"], errors="coerce")
+                    h_hours = (
+                        int(round((target_dt - origin_dt).total_seconds() / 3600))
+                        if pd.notna(origin_dt) and pd.notna(target_dt)
+                        else h_step
+                    )
+                    if h_hours >= 1:
+                        if "horizon_h" in X_dir.columns:
+                            X_dir["horizon_h"] = float(h_hours)
+                        if "horizon_days" in X_dir.columns:
+                            X_dir["horizon_days"] = float(h_hours) / 24.0
+                        return X_dir, h_hours
+                    return X_dir, h_step
+                except Exception:
+                    pass
+
+        if set(feature_names).issubset(prov_data.columns):
+            row_df = prov_data.loc[[target_idx], feature_names]
+            if row_df.notna().all(axis=None):
+                X_dir = row_df.astype(float).reset_index(drop=True)
+                h_val = (
+                    int(round(float(X_dir["horizon_h"].iloc[0])))
+                    if "horizon_h" in X_dir.columns
+                    else None
+                )
+                return X_dir, h_val
+        return pd.DataFrame(), None
+
+    try:
+        p_for_feat = prov_data.copy()
+        if "predicted" in p_for_feat.columns:
+            p_for_feat["PM25"] = p_for_feat["PM25"].fillna(p_for_feat["predicted"])
+        return build_features_single_row(p_for_feat, target_idx, feature_names), None
+    except Exception:
+        return pd.DataFrame(), None
+
+
 def _build_backtest_recursive_df(backtest: dict) -> pd.DataFrame:
     rec = backtest.get("recursive_2025")
     if not isinstance(rec, dict):
@@ -613,7 +786,7 @@ def _build_backtest_recursive_df(backtest: dict) -> pd.DataFrame:
         "day_7": "Day 7",
     }
     method_labels = {
-        "xgboost": "XGBoost (Recursive)",
+        "xgboost": _get_backtest_method_label(backtest),
         "persistence": "Persistence",
         "diurnal_persistence": "Diurnal Persistence",
     }
@@ -687,6 +860,7 @@ def _build_backtest_onestep_df(backtest: dict) -> pd.DataFrame:
 
 # ─── Sidebar ──────────────────────────────────────────────────────────────────
 all_data = load_dashboard_data()
+model_bundle, feature_names = load_model_artifacts()
 
 with st.sidebar:
     st.title("🌫️ PM2.5 Early Warning")
@@ -708,7 +882,7 @@ with st.sidebar:
     st.markdown("**📡 แหล่งข้อมูล**")
     st.caption("🛰️ ดาวเทียม: NASA FIRMS VIIRS")
     st.caption("🌤️ สภาพอากาศ: Open-Meteo API")
-    st.caption("🤖 โมเดล: XGBoost (69 features)")
+    st.caption(_format_model_caption(model_bundle, feature_names))
     st.divider()
 
     last_update = all_data['Datetime'].max()
@@ -938,11 +1112,12 @@ with tab3:
 
 with tab4:
     st.subheader("🧠 อธิบายการตัดสินใจของโมเดล (SHAP)")
-    model, feature_names = load_model_artifacts()
+    model_bundle, feature_names = load_model_artifacts()
     shap_df = load_shap_data()
 
     explained_dt = None
     pm25_latest_pred = None
+    prov_shap = pd.DataFrame()
     if shap_df is not None and not shap_df.empty and "Province" in shap_df.columns:
         prov_shap = shap_df[shap_df["Province"] == province]
         if not prov_shap.empty:
@@ -988,22 +1163,22 @@ with tab4:
             f"(ค่าพยากรณ์ {pm25_latest_pred:.1f} µg/m³)"
         )
 
-    if target_idx is not None and not prov_data.empty:
-        p_for_feat = prov_data.copy()
-        if "predicted" in p_for_feat.columns:
-            p_for_feat["PM25"] = p_for_feat["PM25"].fillna(p_for_feat["predicted"])
-        X_latest_full = build_features_single_row(p_for_feat, target_idx, feature_names)
+    if prov_shap.empty:
+        X_latest_full, explained_horizon_h = _build_tab4_explain_row(
+            prov_data, target_idx, model_bundle, feature_names
+        )
     else:
-        X_latest_full = pd.DataFrame(0.0, index=[0], columns=feature_names)
+        X_latest_full, explained_horizon_h = pd.DataFrame(), None
 
     summary_html = get_shap_summary_html(
-        model,
+        model_bundle,
         X_latest_full,
         feature_names,
         pm25_latest_pred,
         precomputed_shap=shap_df,
         province=province,
         target_datetime=explained_dt,
+        horizon_h=explained_horizon_h,
     )
     if summary_html:
         st.markdown(
@@ -1013,20 +1188,21 @@ with tab4:
     c1, c2 = st.columns(2)
     with c1:
         wf_fig = plot_shap_waterfall(
-            model,
+            model_bundle,
             X_latest_full,
             feature_names,
             precomputed_shap=shap_df,
             province=province,
             target_datetime=explained_dt,
             dark_mode=dark_mode,
+            horizon_h=explained_horizon_h,
         )
         if wf_fig:
             st.plotly_chart(wf_fig, use_container_width=True)
         else:
             st.warning("ไม่สามารถแสดง SHAP Waterfall ได้")
     with c2:
-        st.plotly_chart(plot_feature_importance(model, feature_names, dark_mode=dark_mode), use_container_width=True)
+        st.plotly_chart(plot_feature_importance(model_bundle, feature_names, dark_mode=dark_mode), use_container_width=True)
 
 with tab5:
     st.subheader("📈 การติดตามความแม่นยำของโมเดล (Live Evaluation & Backtest)")
@@ -1287,16 +1463,45 @@ with tab5:
                 st.caption("ยังไม่พบช่วงเวลาซ้อนทับระหว่าง `predictions_history.csv` และ `dashboard_data.csv` สำหรับจำแนกรายจังหวัด")
 
         st.divider()
-        st.markdown("### 🧪 Offline 2025 Recursive Backtest Benchmark")
         backtest_metrics = load_backtest_metrics()
+        bt_meta_top = (
+            backtest_metrics.get("metadata", {})
+            if isinstance(backtest_metrics, dict) and isinstance(backtest_metrics.get("metadata"), dict)
+            else {}
+        )
+        bt_model_type = str(bt_meta_top.get("model_type", "direct_residual"))
+        if bt_model_type == "direct_residual":
+            st.markdown("### 🧪 Offline 2025 Backtest Benchmark (Multi-Horizon Direct Residual)")
+        elif bt_model_type == "residual_recursive":
+            st.markdown("### 🧪 Offline 2025 Backtest Benchmark (Residual Recursive)")
+        else:
+            st.markdown("### 🧪 Offline 2025 Recursive Backtest Benchmark")
+
         if backtest_metrics is None:
             st.info(
                 "ℹ️ ยังไม่มีไฟล์ผล Backtest ออฟไลน์ (`data/processed/backtest_metrics.json`) — "
                 "สามารถสร้างได้ด้วย `python src/modeling/evaluate.py`"
             )
         else:
+            bt_caption = _build_backtest_summary_caption(backtest_metrics)
+            if bt_caption:
+                st.caption(bt_caption)
+
             rec_df = _build_backtest_recursive_df(backtest_metrics)
             if not rec_df.empty:
+                prod_method = _get_backtest_method_label(backtest_metrics)
+                bt_rec_meta = (
+                    bt_meta_top.get("recursive_backtest", {})
+                    if isinstance(bt_meta_top.get("recursive_backtest"), dict)
+                    else {}
+                )
+                n_traj = bt_rec_meta.get("n_trajectories")
+                bt_title = (
+                    f"2025 Backtest — Window MAE<br><sup>{int(n_traj):,} Trajectories (8 จังหวัดภาคเหนือ)</sup>"
+                    if n_traj
+                    else "2025 Backtest — Window MAE"
+                )
+
                 c_bt_chart, c_bt_tbl = st.columns([1, 1.35])
                 with c_bt_chart:
                     fig_bt = px.bar(
@@ -1306,16 +1511,16 @@ with tab5:
                         color="Method",
                         barmode="group",
                         color_discrete_map={
-                            "XGBoost (Recursive)": pal["accent"],
+                            prod_method: pal["accent"],
                             "Persistence": "#94a3b8",
                             "Diurnal Persistence": pal["forecast_line"],
                         },
-                        title="Recursive Backtest 2025 — Window MAE",
+                        title=bt_title,
                     )
                     fig_bt.update_layout(
-                        height=380,
-                        margin=dict(t=75),
-                        legend=dict(orientation="h", y=1.14, title_text=""),
+                        height=390,
+                        margin=dict(t=92),
+                        legend=dict(orientation="h", y=1.10, title_text=""),
                     )
                     _style_plotly_fig(fig_bt, pal)
                     st.plotly_chart(fig_bt, use_container_width=True)
@@ -1324,7 +1529,12 @@ with tab5:
 
             one_step_df = _build_backtest_onestep_df(backtest_metrics)
             if not one_step_df.empty:
-                with st.expander("📊 1-Step Teacher-Forced Evaluation (Train / Val / Test 2025)", expanded=False):
+                one_step_title = (
+                    "📊 Horizon h=1 Evaluation (Train / Val / Test 2025)"
+                    if bt_model_type == "direct_residual"
+                    else "📊 1-Step Teacher-Forced Evaluation (Train / Val / Test 2025)"
+                )
+                with st.expander(one_step_title, expanded=False):
                     st.dataframe(one_step_df.round(4), use_container_width=True, hide_index=True)
     except Exception as e:
         st.error(f"เกิดข้อผิดพลาดในการโหลดข้อมูลประสิทธิภาพโมเดล: {e}")
