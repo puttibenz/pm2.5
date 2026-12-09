@@ -31,7 +31,11 @@ except ImportError:
         PROVINCE_MEAN_MAP,
     )
 
-from src.preprocessing.build_features import build_features_batch
+from src.preprocessing.build_features import (
+    HORIZON_BUCKETS,
+    build_features_batch,
+    get_horizon_bucket,
+)
 
 
 def clean_html(html_str: str) -> str:
@@ -50,27 +54,119 @@ LEVELS = [
 ]
 
 FEATURE_DISPLAY_NAMES = {
-    "pm25_lag_24h":         "PM2.5 เมื่อ 24h ก่อน",
-    "pm25_lag_72h":         "PM2.5 เมื่อ 72h ก่อน",
-    "pm25_roll_mean_24h":   "PM2.5 เฉลี่ย 24h",
-    "pm25_roll_mean_168h":  "PM2.5 เฉลี่ย 7 วัน",
-    "pm25_roll_max_24h":    "PM2.5 สูงสุด 24h",
-    "hotspot_log":          "จุดความร้อน (log)",
-    "frp_sum_log":          "ความรุนแรงไฟรวม (FRP log)",
-    "frp_mean_log":         "ความรุนแรงไฟเฉลี่ย",
-    "hotspot_x_haze":       "จุดร้อน × ฤดูหมอก",
-    "frp_x_haze":           "FRP × ฤดูหมอก",
-    "wind_dir_sin":         "ทิศทางลม (sin)",
-    "wind_dir_cos":         "ทิศทางลม (cos)",
-    "wind_x_hotspot":       "ลม × จุดร้อน",
-    "is_haze_season":       "ฤดูหมอกควัน",
-    "temperature_2m":       "อุณหภูมิ (°C)",
-    "relative_humidity_2m": "ความชื้น (%)",
-    "temp_x_humidity":      "อุณหภูมิ × ความชื้น",
-    "surface_pressure":     "ความกดอากาศ",
-    "wind_speed_10m":       "ความเร็วลม",
-    "precipitation_log":    "ฝน (log)",
-    "pm25_delta_24h":       "การเปลี่ยนแปลง PM2.5 24h",
+    # ── Direct Multi-Horizon (59 DIRECT_FEATURES) ────────────────────────────
+    # Observed origin PM2.5 state & baselines
+    "diurnal_baseline_pm25":        "ฐานรายวัน (Diurnal 24h)",
+    "origin_pm25":                  "PM2.5 ณ เวลาเริ่มต้น (t₀)",
+    "origin_pm25_minus_diurnal":    "PM2.5 เริ่มต้น − ฐาน Diurnal",
+    "origin_pm25_roll_mean_6h":     "PM2.5 เฉลี่ย 6h ณ t₀",
+    "origin_pm25_roll_mean_24h":    "PM2.5 เฉลี่ย 24h ณ t₀",
+    "origin_pm25_roll_std_24h":     "ความผันผวน PM2.5 24h ณ t₀",
+    "origin_pm25_roll_max_24h":     "PM2.5 สูงสุด 24h ณ t₀",
+    "origin_pm25_roll_min_24h":     "PM2.5 ต่ำสุด 24h ณ t₀",
+    "origin_pm25_roll_mean_72h":    "PM2.5 เฉลี่ย 72h ณ t₀",
+    "origin_pm25_roll_mean_168h":   "PM2.5 เฉลี่ย 7 วัน ณ t₀",
+    "origin_pm25_roll_std_168h":    "ความผันผวน PM2.5 7 วัน ณ t₀",
+    "origin_pm25_delta_1h":         "เปลี่ยนแปลง PM2.5 1h ณ t₀",
+    "origin_pm25_delta_6h":         "เปลี่ยนแปลง PM2.5 6h ณ t₀",
+    "origin_pm25_delta_24h":        "เปลี่ยนแปลง PM2.5 24h ณ t₀",
+    "origin_pm25_minus_roll168h":   "PM2.5 เริ่มต้น − เฉลี่ย 7 วัน",
+    "diurnal_minus_roll24h":        "ฐาน Diurnal − เฉลี่ย 24h",
+    "diurnal_minus_roll168h":       "ฐาน Diurnal − เฉลี่ย 7 วัน",
+    "diurnal_minus_province_mean":  "ฐาน Diurnal − ค่าเฉลี่ยจังหวัด",
+    # Horizon
+    "horizon_h":                    "ระยะพยากรณ์ (ชั่วโมง)",
+    "horizon_days":                 "ระยะพยากรณ์ (วัน)",
+    # Target-time meteorology & 24h rolling weather
+    "temperature_2m":               "อุณหภูมิ (°C)",
+    "relative_humidity_2m":         "ความชื้น (%)",
+    "precipitation_log":            "ฝน (log)",
+    "surface_pressure":             "ความกดอากาศ",
+    "wind_speed_10m":               "ความเร็วลม",
+    "wind_dir_sin":                 "ทิศทางลม (sin)",
+    "wind_dir_cos":                 "ทิศทางลม (cos)",
+    "temp_x_humidity":              "อุณหภูมิ × ความชื้น",
+    "precip_roll_sum_24h_log":      "ฝนสะสม 24h (log)",
+    "wind_roll_mean_24h":           "ความเร็วลมเฉลี่ย 24h",
+    "temp_roll_mean_24h":           "อุณหภูมิเฉลี่ย 24h",
+    "humidity_roll_mean_24h":       "ความชื้นเฉลี่ย 24h",
+    # Meteorology deltas from origin & diurnal base
+    "temp_delta_from_origin":       "อุณหภูมิเปลี่ยนจาก t₀",
+    "humidity_delta_from_origin":   "ความชื้นเปลี่ยนจาก t₀",
+    "pressure_delta_from_origin":   "ความกดอากาศเปลี่ยนจาก t₀",
+    "wind_speed_delta_from_origin": "ความเร็วลมเปลี่ยนจาก t₀",
+    "temp_delta_from_diurnal":      "อุณหภูมิเปลี่ยนจากรอบ 24h",
+    "humidity_delta_from_diurnal":  "ความชื้นเปลี่ยนจากรอบ 24h",
+    "pressure_delta_from_diurnal":  "ความกดอากาศเปลี่ยนจากรอบ 24h",
+    "wind_speed_delta_from_diurnal": "ความเร็วลมเปลี่ยนจากรอบ 24h",
+    # Calendar & province
+    "hour_sin":                     "ชั่วโมงของวัน (sin)",
+    "hour_cos":                     "ชั่วโมงของวัน (cos)",
+    "month_sin":                    "เดือน (sin)",
+    "month_cos":                    "เดือน (cos)",
+    "day_sin":                      "วันที่ (sin)",
+    "day_cos":                      "วันที่ (cos)",
+    "dayofyear_sin":                "วันของปี (sin)",
+    "dayofyear_cos":                "วันของปี (cos)",
+    "is_haze_season":               "ฤดูหมอกควัน",
+    "province_label":               "รหัสจังหวัด",
+    "province_target_enc":          "ค่าฝุ่นเฉลี่ยประจำจังหวัด",
+    # Fire / Hotspot
+    "hotspot_log":                  "จุดความร้อน (log)",
+    "frp_sum_log":                  "ความรุนแรงไฟรวม (FRP log)",
+    "frp_mean_log":                 "ความรุนแรงไฟเฉลี่ย",
+    "hotspot_x_haze":               "จุดร้อน × ฤดูหมอก",
+    "frp_x_haze":                   "FRP × ฤดูหมอก",
+    "wind_x_hotspot":               "ลม × จุดร้อน",
+    "origin_hotspot_roll_sum_72h":  "จุดความร้อนสะสม 72h ณ t₀",
+    "origin_frp_roll_sum_72h":      "FRP สะสม 72h ณ t₀",
+    # ── Legacy Phase 1 Features (kept for backward compatibility) ────────────
+    "year":                         "ปี",
+    "pm25_lag_1h":                  "PM2.5 เมื่อ 1h ก่อน",
+    "pm25_lag_2h":                  "PM2.5 เมื่อ 2h ก่อน",
+    "pm25_lag_3h":                  "PM2.5 เมื่อ 3h ก่อน",
+    "pm25_lag_6h":                  "PM2.5 เมื่อ 6h ก่อน",
+    "pm25_lag_12h":                 "PM2.5 เมื่อ 12h ก่อน",
+    "pm25_lag_24h":                 "PM2.5 เมื่อ 24h ก่อน",
+    "pm25_lag_48h":                 "PM2.5 เมื่อ 48h ก่อน",
+    "pm25_lag_72h":                 "PM2.5 เมื่อ 72h ก่อน",
+    "hotspot_lag_24h":              "จุดความร้อน 24h ก่อน",
+    "hotspot_lag_48h":              "จุดความร้อน 48h ก่อน",
+    "hotspot_lag_72h":              "จุดความร้อน 72h ก่อน",
+    "frp_sum_lag_24h":              "FRP รวม 24h ก่อน",
+    "frp_sum_lag_48h":              "FRP รวม 48h ก่อน",
+    "frp_sum_lag_72h":              "FRP รวม 72h ก่อน",
+    "hotspot_log_lag_24h":          "จุดความร้อน 24h ก่อน (log)",
+    "hotspot_log_lag_48h":          "จุดความร้อน 48h ก่อน (log)",
+    "hotspot_log_lag_72h":          "จุดความร้อน 72h ก่อน (log)",
+    "pm25_roll_mean_3h":            "PM2.5 เฉลี่ย 3h",
+    "pm25_roll_mean_6h":            "PM2.5 เฉลี่ย 6h",
+    "pm25_roll_mean_12h":           "PM2.5 เฉลี่ย 12h",
+    "pm25_roll_mean_24h":           "PM2.5 เฉลี่ย 24h",
+    "pm25_roll_mean_48h":           "PM2.5 เฉลี่ย 48h",
+    "pm25_roll_mean_168h":          "PM2.5 เฉลี่ย 7 วัน",
+    "pm25_roll_std_3h":             "ความผันผวน PM2.5 3h",
+    "pm25_roll_std_6h":             "ความผันผวน PM2.5 6h",
+    "pm25_roll_std_12h":            "ความผันผวน PM2.5 12h",
+    "pm25_roll_std_24h":            "ความผันผวน PM2.5 24h",
+    "pm25_roll_std_48h":            "ความผันผวน PM2.5 48h",
+    "pm25_roll_std_168h":           "ความผันผวน PM2.5 7 วัน",
+    "pm25_roll_max_3h":             "PM2.5 สูงสุด 3h",
+    "pm25_roll_max_6h":             "PM2.5 สูงสุด 6h",
+    "pm25_roll_max_12h":            "PM2.5 สูงสุด 12h",
+    "pm25_roll_max_24h":            "PM2.5 สูงสุด 24h",
+    "pm25_roll_max_48h":            "PM2.5 สูงสุด 48h",
+    "pm25_roll_max_168h":           "PM2.5 สูงสุด 7 วัน",
+    "hotspot_roll_sum_24h":         "จุดความร้อนสะสม 24h",
+    "hotspot_roll_sum_48h":         "จุดความร้อนสะสม 48h",
+    "hotspot_roll_sum_168h":        "จุดความร้อนสะสม 7 วัน",
+    "frp_roll_sum_24h":             "FRP สะสม 24h",
+    "frp_roll_sum_48h":             "FRP สะสม 48h",
+    "frp_roll_sum_168h":            "FRP สะสม 7 วัน",
+    "pm25_delta_1h":                "การเปลี่ยนแปลง PM2.5 1h",
+    "pm25_delta_24h":               "การเปลี่ยนแปลง PM2.5 24h",
+    "humidity_delta_1h":            "การเปลี่ยนแปลงความชื้น 1h",
+    "humidity_delta_24h":           "การเปลี่ยนแปลงความชื้น 24h",
 }
 
 # ─── Utility ──────────────────────────────────────────────────────────────────
@@ -628,19 +724,86 @@ def plot_hotspot_priority_map(
 
 # ─── Section 4: SHAP Explainability ──────────────────────────────────────────
 
-def _compute_shap(model, X_row: pd.DataFrame):
-    """Compute SHAP values for a single row. Returns (shap_values, base_val) or (None, None)."""
+def _resolve_shap_target(
+    model,
+    X_single: pd.DataFrame,
+    horizon_h: int | None = None,
+) -> tuple[object | None, float, list[str] | None]:
+    """Resolve a single XGBRegressor and residual baseline offset from a model or bundle dict."""
+    if model is None:
+        return None, 0.0, None
+    if not isinstance(model, dict):
+        return model, 0.0, None
+
+    model_type = str(model.get("model_type", "recursive"))
+    models_map = model.get("models") or {}
+    if not isinstance(models_map, dict) or not models_map:
+        return None, 0.0, None
+
+    target_model = None
+    if model_type == "direct_residual" or len(models_map) > 1:
+        h_val = horizon_h
+        if h_val is None and "horizon_h" in X_single.columns:
+            raw_h = pd.to_numeric(X_single["horizon_h"].iloc[-1], errors="coerce")
+            if pd.notna(raw_h) and np.isfinite(raw_h):
+                h_val = int(round(float(raw_h)))
+        if h_val is not None and int(h_val) >= 1:
+            buckets = model.get("horizon_buckets") or HORIZON_BUCKETS
+            try:
+                bucket_name = get_horizon_bucket(int(h_val), buckets)
+                target_model = models_map.get(bucket_name)
+            except (ValueError, KeyError):
+                target_model = None
+    if target_model is None:
+        target_model = next((m for m in models_map.values() if m is not None), None)
+    if target_model is None:
+        return None, 0.0, None
+
+    base_offset = 0.0
+    if model_type == "direct_residual" and "diurnal_baseline_pm25" in X_single.columns:
+        raw_db = pd.to_numeric(X_single["diurnal_baseline_pm25"].iloc[-1], errors="coerce")
+        if pd.notna(raw_db) and np.isfinite(raw_db):
+            base_offset = float(raw_db)
+    elif model_type == "residual_recursive" and "pm25_lag_24h" in X_single.columns:
+        raw_lag = pd.to_numeric(X_single["pm25_lag_24h"].iloc[-1], errors="coerce")
+        if pd.notna(raw_lag) and np.isfinite(raw_lag):
+            base_offset = float(raw_lag)
+
+    feat_order = model.get("feature_list")
+    return target_model, base_offset, (list(feat_order) if feat_order else None)
+
+
+def _compute_shap(model, X_row: pd.DataFrame, horizon_h: int | None = None):
+    """Compute SHAP values for a single row from a model or Phase 2 bundle. Returns (shap_values, base_val) or (None, None)."""
     try:
         import shap
     except ImportError:
         return None, None
-    if X_row is None or X_row.empty:
+    if model is None or X_row is None or X_row.empty:
         return None, None
-    X_single = X_row.iloc[[-1]] if len(X_row) > 1 else X_row
-    explainer = shap.TreeExplainer(model)
-    shap_values = explainer.shap_values(X_single)
-    base_val = float(np.asarray(explainer.expected_value).reshape(-1)[0])
-    sv = np.asarray(shap_values).reshape(-1)
+
+    X_single = X_row.iloc[[-1]].copy() if len(X_row) > 1 else X_row.copy()
+    target_model, base_offset, feat_order = _resolve_shap_target(
+        model, X_single, horizon_h=horizon_h
+    )
+    if target_model is None:
+        return None, None
+
+    if feat_order and set(feat_order).issubset(X_single.columns):
+        X_single = X_single[feat_order]
+
+    expected_n = getattr(target_model, "n_features_in_", None)
+    if expected_n is not None and X_single.shape[1] != int(expected_n):
+        return None, None
+
+    try:
+        explainer = shap.TreeExplainer(target_model)
+        shap_values = explainer.shap_values(X_single)
+        expected_val = float(np.asarray(explainer.expected_value).reshape(-1)[0])
+        sv = np.asarray(shap_values, dtype=float).reshape(-1)
+        base_val = float(base_offset + expected_val)
+    except Exception:
+        return None, None
     return sv, base_val
 
 
@@ -688,6 +851,7 @@ def plot_shap_waterfall(
     province: str = None,
     target_datetime: str | pd.Timestamp | None = None,
     dark_mode: bool = False,
+    horizon_h: int | None = None,
 ) -> go.Figure | None:
     """
     SHAP waterfall bar chart for the explained forecast row.
@@ -726,20 +890,36 @@ def plot_shap_waterfall(
         feat_df = feat_df.assign(abs_shap=lambda d: d["shap"].abs()).nlargest(15, "abs_shap")
         sv = feat_df["shap"].values
 
-    # 2. Fallback to live computation
+    # 2. Fallback to live computation (supports single XGBRegressor or bundle dict)
     if sv is None:
-        if X_latest is None or X_latest.empty:
+        if model is None or X_latest is None or X_latest.empty:
             return None
-        sv, base_val = _compute_shap(model, X_latest.iloc[[-1]])
+        X_single = X_latest.iloc[[-1]]
+        sv, base_val = _compute_shap(model, X_single, horizon_h=horizon_h)
         if sv is None:
             return None
 
-        final_pred = base_val + float(sv.sum())
+        bundle_feats = model.get("feature_list") if isinstance(model, dict) else None
+        if bundle_feats and len(bundle_feats) == len(sv):
+            use_cols = list(bundle_feats)
+        elif feature_names and len(feature_names) == len(sv):
+            use_cols = list(feature_names)
+        elif len(X_single.columns) == len(sv):
+            use_cols = list(X_single.columns)
+        else:
+            return None
+
+        vals_row = (
+            X_single[use_cols].iloc[0].to_numpy(dtype=float)
+            if set(use_cols).issubset(X_single.columns)
+            else X_single.iloc[0].to_numpy(dtype=float)[: len(sv)]
+        )
+        final_pred = max(0.0, base_val + float(sv.sum()))
         feat_df = (
             pd.DataFrame({
-                "feature": feature_names,
+                "feature": use_cols,
                 "shap": sv,
-                "value": X_latest.iloc[-1].values,
+                "value": vals_row,
             })
             .assign(abs_shap=lambda d: d["shap"].abs())
             .nlargest(15, "abs_shap")
@@ -821,26 +1001,87 @@ def plot_shap_waterfall(
     return fig
 
 
+def _extract_model_gain(model_obj, feature_names: list[str]) -> np.ndarray | None:
+    """Extract normalized Gain importance vector aligned to ``feature_names`` for one XGBRegressor."""
+    n_feats = len(feature_names)
+    if model_obj is None or n_feats == 0:
+        return None
+
+    try:
+        booster = model_obj.get_booster()
+        scores = booster.get_score(importance_type="gain")
+        if scores:
+            vec = np.zeros(n_feats, dtype=float)
+            for idx, feat_name in enumerate(feature_names):
+                if feat_name in scores:
+                    vec[idx] = float(scores[feat_name])
+                elif f"f{idx}" in scores:
+                    vec[idx] = float(scores[f"f{idx}"])
+            total = float(vec.sum())
+            if total > 0.0:
+                return vec / total
+    except Exception:
+        pass
+
+    if hasattr(model_obj, "feature_importances_"):
+        fi = np.asarray(model_obj.feature_importances_, dtype=float).reshape(-1)
+        if len(fi) == n_feats:
+            fi = np.nan_to_num(fi, nan=0.0)
+            total = float(fi.sum())
+            return (fi / total) if total > 0.0 else fi
+    return None
+
+
 def plot_feature_importance(
-    model,
+    model_or_bundle,
     feature_names: list,
     dark_mode: bool = False,
 ) -> go.Figure:
-    """Global feature importance bar chart (XGBoost Gain)."""
+    """Global feature importance bar chart (XGBoost normalized Gain across single or multi-bucket models)."""
     pal = get_theme_palette(dark_mode)
+
+    feats = list(feature_names) if feature_names else []
+    if not feats and isinstance(model_or_bundle, dict):
+        feats = list(model_or_bundle.get("feature_list") or [])
+
+    is_multi = False
+    if isinstance(model_or_bundle, dict):
+        models_map = model_or_bundle.get("models") or {}
+        active_models = [m for m in models_map.values() if m is not None]
+        is_multi = len(active_models) > 1
+        bucket_vecs = [
+            vec
+            for vec in (_extract_model_gain(m, feats) for m in active_models)
+            if vec is not None
+        ]
+        if bucket_vecs:
+            imp_vals = np.mean(bucket_vecs, axis=0)
+            total = float(imp_vals.sum())
+            if total > 0.0:
+                imp_vals = imp_vals / total
+        else:
+            imp_vals = np.zeros(len(feats), dtype=float)
+    else:
+        vec = _extract_model_gain(model_or_bundle, feats)
+        imp_vals = vec if vec is not None else np.zeros(len(feats), dtype=float)
+
     imp = (
-        pd.DataFrame({"feature": feature_names,
-                      "importance": model.feature_importances_})
+        pd.DataFrame({"feature": feats, "importance": imp_vals})
         .assign(display=lambda d: d["feature"].map(
             lambda x: FEATURE_DISPLAY_NAMES.get(x, x)))
         .sort_values("importance", ascending=True)
         .tail(20)
     )
+    chart_title = (
+        "📊 Global Feature Importance — Top 20<br><sup>XGBoost Multi-Horizon (Mean Gain)</sup>"
+        if is_multi
+        else "📊 Global Feature Importance — Top 20<br><sup>XGBoost (Gain)</sup>"
+    )
     fig = px.bar(
         imp, x="importance", y="display", orientation="h",
         color="importance", color_continuous_scale=pal["gain_scale"],
         labels={"importance": "Importance (Gain)", "display": "Feature"},
-        title="📊 Global Feature Importance — Top 20 (XGBoost Gain)",
+        title=chart_title,
     )
     fig.update_layout(
         plot_bgcolor="rgba(0,0,0,0)", paper_bgcolor="rgba(0,0,0,0)",
@@ -875,6 +1116,7 @@ def get_shap_summary_html(
     precomputed_shap: pd.DataFrame = None,
     province: str = None,
     target_datetime: str | pd.Timestamp | None = None,
+    horizon_h: int | None = None,
 ) -> str:
     """
     Return an HTML sentence explaining the top driving factors.
@@ -897,14 +1139,24 @@ def get_shap_summary_html(
 
     # 2. Fallback live
     if feat_df is None:
-        if X_latest is None or X_latest.empty:
+        if model is None or X_latest is None or X_latest.empty:
             return ""
-        sv, base_val = _compute_shap(model, X_latest.iloc[[-1]])
+        X_single = X_latest.iloc[[-1]]
+        sv, base_val = _compute_shap(model, X_single, horizon_h=horizon_h)
         if sv is None:
             return ""
-        feat_df = pd.DataFrame({"feature": feature_names, "shap": sv})
+        bundle_feats = model.get("feature_list") if isinstance(model, dict) else None
+        if bundle_feats and len(bundle_feats) == len(sv):
+            use_cols = list(bundle_feats)
+        elif feature_names and len(feature_names) == len(sv):
+            use_cols = list(feature_names)
+        elif len(X_single.columns) == len(sv):
+            use_cols = list(X_single.columns)
+        else:
+            return ""
+        feat_df = pd.DataFrame({"feature": use_cols, "shap": sv})
         if display_pred is None:
-            display_pred = base_val + float(sv.sum())
+            display_pred = max(0.0, base_val + float(sv.sum()))
 
     if display_pred is None:
         display_pred = 0.0

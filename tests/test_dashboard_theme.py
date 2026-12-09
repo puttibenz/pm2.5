@@ -17,6 +17,12 @@ if str(REPO_ROOT / "app") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "app"))
 
 import app.components as components
+from src.preprocessing.build_features import (
+    ALL_FEATURES,
+    DIRECT_FEATURES,
+    build_direct_horizon_features,
+    load_model_bundle,
+)
 
 
 def test_streamlit_config_supports_both_light_and_dark_themes() -> None:
@@ -88,11 +94,109 @@ def test_component_theme_palettes_and_charts_in_dark_mode() -> None:
     assert fig_shap.layout.xaxis.range[1] > 5.0
 
 
+def test_phase2_bundle_feature_importance_labels_and_shap_fallbacks() -> None:
+    # All 59 DIRECT_FEATURES and 69 legacy ALL_FEATURES must have non-empty Thai display labels
+    for feat in list(DIRECT_FEATURES) + list(ALL_FEATURES):
+        label = components.FEATURE_DISPLAY_NAMES.get(feat, "")
+        assert isinstance(label, str) and len(label.strip()) > 0, f"Missing display name for {feat}"
+
+    bundle = load_model_bundle(REPO_ROOT / "artifacts")
+    assert bundle["model_type"] == "direct_residual"
+    feature_names = bundle["feature_list"]
+    assert len(feature_names) == 59
+
+    dark = components.get_theme_palette(dark_mode=True)
+    light = components.get_theme_palette(dark_mode=False)
+
+    fig_fi_dark = components.plot_feature_importance(bundle, feature_names, dark_mode=True)
+    fig_fi_light = components.plot_feature_importance(bundle, feature_names, dark_mode=False)
+    assert len(fig_fi_dark.data[0].y) == 20
+    assert len(fig_fi_light.data[0].y) == 20
+    assert fig_fi_dark.layout.font.color == dark["text_primary"]
+    assert fig_fi_light.layout.font.color == light["text_primary"]
+    assert "Multi-Horizon" in fig_fi_dark.layout.title.text
+    assert np.all(np.asarray(fig_fi_dark.data[0].x, dtype=float) > 0.0)
+    assert all(lbl not in DIRECT_FEATURES for lbl in fig_fi_dark.data[0].y)
+
+    # Single XGBRegressor remains supported cleanly
+    single_model = bundle["models"]["h1_6"]
+    fig_fi_single = components.plot_feature_importance(single_model, feature_names, dark_mode=True)
+    assert len(fig_fi_single.data[0].y) == 20
+
+    # Live SHAP fallback handles both empty frames (graceful None/"") and valid 1x59 bundle rows
+    assert (
+        components.plot_shap_waterfall(
+            bundle, pd.DataFrame(), feature_names, precomputed_shap=None, dark_mode=True
+        )
+        is None
+    )
+    assert (
+        components.get_shap_summary_html(
+            bundle, pd.DataFrame(), feature_names, 20.0, precomputed_shap=None
+        )
+        == ""
+    )
+
+    dts = pd.date_range("2026-03-10 00:00:00", periods=48, freq="h")
+    synth_df = pd.DataFrame({
+        "Datetime": dts,
+        "Province": "Chiang Mai",
+        "PM25": np.concatenate([26.0 + 4.0 * np.sin(np.arange(30) / 4.0), np.full(18, np.nan)]),
+        "temperature_2m": 28.0 + 3.0 * np.cos(np.arange(48) / 4.0),
+        "relative_humidity_2m": 55.0 - 8.0 * np.cos(np.arange(48) / 4.0),
+        "precipitation": np.zeros(48),
+        "surface_pressure": np.full(48, 1010.0),
+        "wind_speed_10m": np.full(48, 4.2),
+        "wind_direction_10m": np.full(48, 210.0),
+        "hotspot_count": np.full(48, 2.0),
+        "frp_sum": np.full(48, 25.0),
+        "frp_mean": np.full(48, 12.5),
+    })
+    X_direct = build_direct_horizon_features(
+        synth_df, origin_idx=29, horizons=[12], feature_list=feature_names
+    )
+    fig_live = components.plot_shap_waterfall(
+        bundle,
+        X_direct,
+        feature_names,
+        precomputed_shap=None,
+        province="Chiang Mai",
+        target_datetime=dts[41],
+        dark_mode=True,
+        horizon_h=12,
+    )
+    assert fig_live is not None
+    assert fig_live.layout.font.color == dark["text_primary"]
+    summary_live = components.get_shap_summary_html(
+        bundle,
+        X_direct,
+        feature_names,
+        None,
+        precomputed_shap=None,
+        province="Chiang Mai",
+        target_datetime=dts[41],
+        horizon_h=12,
+    )
+    assert "µg/m³" in summary_live
+
+
 def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
     at.run()
     assert not at.exception
     assert not at.error
+
+    captions_text = "\n".join(c.value for c in at.caption)
+    assert "XGBoost Multi-Horizon (59 features)" in captions_text
+    assert "69 features" not in captions_text
+
+    # Verify Tab 5 renders only the promoted Phase 2 model vs baselines (no old Phase 1 clutter)
+    bt_tables = [d.value for d in at.dataframe if "Method" in d.value.columns]
+    assert len(bt_tables) == 1
+    bt_methods = set(bt_tables[0]["Method"].tolist())
+    assert bt_methods == {"XGBoost (Direct Multi-Horizon)", "Persistence", "Diurnal Persistence"}
+    assert "XGBoost (Recursive)" not in bt_methods
+    assert any("Horizon h=1 Evaluation" in e.label for e in at.expander)
 
     # Toggle Dark Mode on in sidebar and verify clean re-render
     dark_toggles = [t for t in at.toggle if "Dark Mode" in t.label]
