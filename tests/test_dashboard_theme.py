@@ -212,6 +212,39 @@ def test_air4thai_levels_and_daily_action_cards() -> None:
         assert "Watch" not in lbl_simple and "Confirmed" not in lbl_simple
 
 
+def test_institutional_action_cards_match_normal_vs_alert_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class DummyCol:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(components.st, "columns", lambda n: [DummyCol() for _ in range(n)])
+    light = components.get_theme_palette(dark_mode=False)
+
+    rendered_normal: list[str] = []
+    monkeypatch.setattr(components.st, "markdown", lambda body, **kwargs: rendered_normal.append(str(body)))
+    components._render_institutional_action_cards(18.0, light)
+    normal_html = "\n".join(rendered_normal)
+    assert "✅ ปกติและปลอดภัย" in normal_html
+    assert f"background: {light['bg_card_solid']}" in normal_html
+    assert "ตามปกติ" in normal_html
+    assert "เตรียมรับผู้ป่วยโรคระบบทางเดินหายใจเพิ่ม" not in normal_html
+    assert "ยกเลิก / เลื่อนกิจกรรมกีฬากลางแจ้ง" not in normal_html
+
+    rendered_alert: list[str] = []
+    monkeypatch.setattr(components.st, "markdown", lambda body, **kwargs: rendered_alert.append(str(body)))
+    components._render_institutional_action_cards(82.0, light)
+    alert_html = "\n".join(rendered_alert)
+    assert "⚠️ แจ้งเตือนระดับสูง" in alert_html
+    assert "เตรียมรับผู้ป่วยโรคระบบทางเดินหายใจเพิ่ม" in alert_html
+    assert "ยกเลิก / เลื่อนกิจกรรมกีฬากลางแจ้ง" in alert_html
+    assert "สวมหน้ากาก N95 หากออกนอกบ้าน" in alert_html
+
+
 def test_thai_province_names_and_wind_compass() -> None:
     assert set(PROVINCE_NAMES_TH.keys()) == set(PROVINCES)
     for prov in PROVINCES:
@@ -302,6 +335,8 @@ def test_simple_mode_fan_chart_and_plain_shap_factors(monkeypatch: pytest.Monkey
     fig_map = components.plot_hotspot_priority_map(firms_df, "Chiang Mai", dark_mode=False, simple_mode=True)
     assert "จ.เชียงใหม่" in fig_map.layout.title.text
     assert any("จุดเผาที่ต้องเฝ้าระวังใกล้พื้นที่" in (t.name or "") for t in fig_map.data)
+    assert all("text" not in str(getattr(t, "mode", "") or "") for t in fig_map.data)
+    assert any("จ.เชียงใหม่" in (t.name or "") for t in fig_map.data)
 
     # All 59 DIRECT_FEATURES and 69 ALL_FEATURES classify cleanly into plain cause groups
     for feat in list(DIRECT_FEATURES) + list(ALL_FEATURES):
@@ -400,6 +435,15 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert at.session_state["province_selector"] == "Nan"
     assert "จ.น่าน" in "\n".join(m.value for m in at.markdown)
 
+    # Click province overview button in Simple Mode without triggering StreamlitAPIException
+    at.button("btn_Lampang").click().run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["selected_province"] == "Lampang"
+    assert at.session_state["province_selector"] == "Lampang"
+    assert at.session_state["province_selector_main"] == "Lampang"
+    assert "จ.ลำปาง" in "\n".join(m.value for m in at.markdown)
+
     # Toggle Dark Mode on in sidebar while in Simple Mode
     dark_toggles = [t for t in at.toggle if "Dark Mode" in t.label]
     assert len(dark_toggles) == 1
@@ -453,6 +497,14 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert not at.error
     assert at.session_state["dark_mode"] is True
     assert at.session_state["expert_mode"] is True
+
+    # Click province overview button in Expert Mode without triggering StreamlitAPIException
+    at.button("btn_Phrae").click().run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["selected_province"] == "Phrae"
+    assert at.session_state["province_selector"] == "Phrae"
+    assert "จ.แพร่ (Phrae)" in "\n".join(m.value for m in at.markdown)
 
     # Toggle Expert Mode back OFF and verify Simple Mode (including Tab 3 wind key) recovers cleanly
     expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]

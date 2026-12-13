@@ -116,6 +116,24 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
             color: {pal['text_muted']} !important;
             opacity: 1 !important;
         }}
+        [data-testid="stTooltipIcon"] svg,
+        [data-testid="stTooltipHoverTarget"] svg,
+        [data-testid="stWidgetLabel"] button svg {{
+            color: {pal['text_muted']} !important;
+            fill: {pal['text_muted']} !important;
+            opacity: 1 !important;
+        }}
+        [data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child {{
+            background-color: {'#334155' if dark_mode else '#cbd5e1'} !important;
+            border: 1px solid {pal['border_card']} !important;
+        }}
+        [data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child > div {{
+            background-color: #ffffff !important;
+        }}
+        [data-testid="stCheckbox"] [data-baseweb="checkbox"]:has(input:checked) > div:first-child {{
+            background-color: {pal['accent']} !important;
+            border-color: {pal['accent']} !important;
+        }}
         .stHeading h1, .stHeading h2, .stHeading h3, .stHeading h4,
         [data-testid="stWidgetLabel"] p,
         [data-testid="stWidgetLabel"] label,
@@ -336,19 +354,19 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
 
         /* Elegant tabs override */
         .stTabs [data-baseweb="tab-list"] {{
-            gap: 12px !important;
+            gap: 6px !important;
             border-bottom: 2px solid {pal['border_subtle']} !important;
             background-color: transparent !important;
             padding-top: 8px;
         }}
         .stTabs [data-baseweb="tab"] {{
             font-family: 'Prompt', 'Plus Jakarta Sans', sans-serif !important;
-            font-size: 15px !important;
+            font-size: 14px !important;
             font-weight: 600 !important;
             color: {pal['text_muted']} !important;
             background-color: transparent !important;
             border-radius: 10px 10px 0px 0px !important;
-            padding: 12px 20px !important;
+            padding: 10px 14px !important;
             border: none !important;
             transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1) !important;
             margin-bottom: -2px !important;
@@ -401,7 +419,7 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
 
         /* Premium Cards base style */
         .premium-card {{
-            background: {pal['bg_card_solid']};
+            background: {pal['bg_card_solid']} !important;
             border: 1px solid {pal['border_card']};
             border-radius: 16px;
             padding: 22px 24px;
@@ -415,6 +433,16 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
             transform: translateY(-5px);
             box-shadow: {pal['shadow_hover']};
             border-color: {pal['accent']};
+        }}
+
+        @media (max-width: 1150px) {{
+            .premium-card {{
+                padding: 16px 14px !important;
+                min-height: 132px !important;
+            }}
+            .kpi-num {{
+                font-size: 22px !important;
+            }}
         }}
 
         @media (max-width: 768px) {{
@@ -1304,7 +1332,7 @@ def _render_simple_dashboard(
             unsafe_allow_html=True,
         )
     with col_switch:
-        quick_prov = st.selectbox(
+        st.selectbox(
             "📍 เปลี่ยนจังหวัด",
             PROVINCE_OPTIONS,
             format_func=get_province_display_name,
@@ -1312,10 +1340,6 @@ def _render_simple_dashboard(
             on_change=_sync_province_from,
             args=("province_selector_main",),
         )
-        if quick_prov != st.session_state["selected_province"]:
-            st.session_state["selected_province"] = quick_prov
-            st.session_state["province_selector"] = quick_prov
-            st.rerun()
 
     tab_today, tab_compare, tab_fire = st.tabs([
         "🌤️  วันนี้ & ล่วงหน้า 7 วัน",
@@ -1413,7 +1437,7 @@ def _render_simple_dashboard(
 
         st.plotly_chart(
             plot_7day_forecast(prov_data, province, now=now, dark_mode=dark_mode, simple_mode=True),
-            use_container_width=True,
+            width="stretch",
         )
         if has_prob_fore:
             st.caption(
@@ -1457,7 +1481,7 @@ def _render_simple_dashboard(
                         daily_tbl[
                             ["วันที่", "คาดว่าสูงสุด (µg/m³)", "อาจพุ่งได้ถึง (µg/m³)", "สถานการณ์", "ระดับคุณภาพอากาศ"]
                         ].round(1),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
                 else:
@@ -1474,7 +1498,7 @@ def _render_simple_dashboard(
                     })
                     st.dataframe(
                         daily_tbl[["วันที่", "คาดว่าสูงสุด (µg/m³)", "ค่าเฉลี่ย (µg/m³)", "ระดับคุณภาพอากาศ"]].round(1),
-                        use_container_width=True,
+                        width="stretch",
                         hide_index=True,
                     )
 
@@ -1510,7 +1534,7 @@ def _render_simple_dashboard(
         with f1:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-left: 5px solid #f97316; min-height: 120px;">
+                <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid #f97316; min-height: 120px;">
                   <div style="font-size: 13px; font-weight: 700; color: {pal['text_muted']};">🔥 จุดเผาใกล้ จ.{prov_th} (รัศมี 100 กม.)</div>
                   <div style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; margin-top: 8px; font-family: 'Plus Jakarta Sans', sans-serif;">
                     {hotspot_summary['nearby_count']:,} <span style="font-size: 14px; font-weight: 600; color: {pal['text_muted']};">จุด</span>
@@ -1525,7 +1549,7 @@ def _render_simple_dashboard(
         with f2:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-left: 5px solid #ef4444; min-height: 120px;">
+                <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid #ef4444; min-height: 120px;">
                   <div style="font-size: 13px; font-weight: 700; color: {pal['text_muted']};">📍 จุดความร้อนที่ใกล้ที่สุด</div>
                   <div style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; margin-top: 8px; font-family: 'Plus Jakarta Sans', sans-serif;">
                     {nearest_txt}
@@ -1540,7 +1564,7 @@ def _render_simple_dashboard(
         with f3:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-left: 5px solid {pal['accent']}; min-height: 120px;">
+                <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {pal['accent']}; min-height: 120px;">
                   <div style="font-size: 13px; font-weight: 700; color: {pal['text_muted']};">{wind_arrow} ทิศทางลมปัจจุบัน</div>
                   <div style="font-size: 24px; font-weight: 800; color: {pal['text_primary']}; margin-top: 8px; font-family: 'Prompt', sans-serif;">
                     ลมจาก{wind_label}
@@ -1562,7 +1586,7 @@ def _render_simple_dashboard(
                 dark_mode=dark_mode,
                 simple_mode=True,
             ),
-            use_container_width=True,
+            width="stretch",
         )
 
         with st.expander("⚙️ ปรับแต่งการแสดงผลแผนที่ (จำนวนวัน / ทิศลม)", expanded=False):
@@ -1625,6 +1649,9 @@ _inject_theme_css(pal, dark_mode=dark_mode, invert_dataframe=(dark_mode != _nati
 
 # ─── Main Content ─────────────────────────────────────────────────────────────
 prov_data = all_data[all_data["Province"] == province].sort_values("Datetime").reset_index(drop=True)
+if prov_data.empty:
+    st.warning(f"⚠️ ยังไม่มีข้อมูลสำหรับจังหวัด {get_province_display_name(province)}")
+    st.stop()
 firms = load_firms_data()
 now = pd.Timestamp.now(tz='Asia/Bangkok').tz_localize(None).floor('h')
 
@@ -1726,7 +1753,7 @@ else:
                 </div>
                 <div>
                     <h1 style="margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -0.5px; font-family: 'Prompt', sans-serif; color: #ffffff; line-height: 1.2;">
-                        ระบบเตือนภัยล่วงหน้า PM2.5 — จังหวัด{province}
+                        ระบบเตือนภัยล่วงหน้า PM2.5 — จ.{get_province_display_name(province)} ({province})
                     </h1>
                     <p style="margin: 8px 0 0 0; font-size: 14px; opacity: 0.92; font-weight: 500; font-family: 'Prompt', sans-serif; color: #f8fafc;">
                         ข้อมูล ณ เวลา: <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; background: rgba(255,255,255,0.16); padding: 2px 8px; border-radius: 6px; margin-right: 4px;">{latest['Datetime'].strftime('%d %b %Y %H:%M')}</span> ICT | ระบบประมวลผลสภาพอากาศอัจฉริยะ 8 จังหวัดภาคเหนือ
@@ -1753,13 +1780,13 @@ else:
     with k1:
         st.markdown(
             clean_html(f"""
-            <div class="premium-card" style="border-left: 5px solid {info_now['color']};">
+            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {info_now['color']};">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; line-height: 1.3;">PM2.5 ปัจจุบัน</span>
                 <span style="flex-shrink: 0; font-size: 20px; background: {info_now['color']}18; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_now['emoji']}</span>
               </div>
-              <div style="margin-top: 12px;">
-                <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_now:.1f}</span>
+              <div style="margin-top: 12px; white-space: nowrap;">
+                <span class="kpi-num" style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_now:.1f}</span>
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
               </div>
               <div style="font-size: 12px; font-weight: 700; color: {diff_color}; margin-top: 10px; display: flex; align-items: center; gap: 4px; font-family: 'Prompt', sans-serif;">
@@ -1780,13 +1807,13 @@ else:
         )
         st.markdown(
             clean_html(f"""
-            <div class="premium-card" style="border-left: 5px solid {info_fore['color']};">
+            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {info_fore['color']};">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; line-height: 1.3;">สูงสุดพยากรณ์ 7 วัน</span>
                 <span style="flex-shrink: 0; font-size: 20px; background: {info_fore['color']}18; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_fore['emoji']}</span>
               </div>
-              <div style="margin-top: 12px;">
-                <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_pred_max:.1f}</span>
+              <div style="margin-top: 12px; white-space: nowrap;">
+                <span class="kpi-num" style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_pred_max:.1f}</span>
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
               </div>
               <div style="font-size: 11px; font-weight: 700; color: {info_fore['color']}; background: {info_fore['color']}18; padding: 2px 8px; border-radius: 6px; display: inline-block; margin-top: 8px; font-family: 'Prompt', sans-serif;">
@@ -1801,13 +1828,13 @@ else:
     with k3:
         st.markdown(
             clean_html(f"""
-            <div class="premium-card" style="border-left: 5px solid #ff7043;">
+            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid #ff7043;">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; line-height: 1.3;">จุดความร้อน (24h ล่าสุด)</span>
                 <span style="flex-shrink: 0; font-size: 20px; background: #ff704318; padding: 4px 8px; border-radius: 8px; line-height: 1;">🔥</span>
               </div>
-              <div style="margin-top: 12px;">
-                <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{len(recent_firms):,}</span>
+              <div style="margin-top: 12px; white-space: nowrap;">
+                <span class="kpi-num" style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{len(recent_firms):,}</span>
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">จุด</span>
               </div>
               <div style="font-size: 12px; font-weight: 600; color: {pal['text_body']}; margin-top: 10px; font-family: 'Prompt', sans-serif;">
@@ -1821,13 +1848,13 @@ else:
     with k4:
         st.markdown(
             clean_html(f"""
-            <div class="premium-card" style="border-left: 5px solid {pal['accent']};">
+            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {pal['accent']};">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; line-height: 1.3;">อุณหภูมิ / ความชื้น</span>
                 <span style="flex-shrink: 0; font-size: 20px; background: {pal['accent_soft']}; padding: 4px 8px; border-radius: 8px; line-height: 1;">🌡️</span>
               </div>
-              <div style="margin-top: 12px;">
-                <span style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{temp_now:.1f}</span>
+              <div style="margin-top: 12px; white-space: nowrap;">
+                <span class="kpi-num" style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{temp_now:.1f}</span>
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">°C</span>
               </div>
               <div style="font-size: 12px; font-weight: 600; color: {pal['text_body']}; margin-top: 10px; font-family: 'Prompt', sans-serif;">
@@ -1848,7 +1875,7 @@ else:
         render_province_overview(all_data, now, dark_mode=dark_mode)
 
     with tab1:
-        st.plotly_chart(plot_7day_forecast(prov_data, province, now=now, dark_mode=dark_mode), use_container_width=True)
+        st.plotly_chart(plot_7day_forecast(prov_data, province, now=now, dark_mode=dark_mode), width="stretch")
         st.subheader("📋 สรุปพยากรณ์รายวัน (7 วันข้างหน้า)")
         if not fore_period.empty:
             daily_rows = fore_period.copy()
@@ -1897,14 +1924,14 @@ else:
                             "ระดับ",
                         ]
                     ].round(1),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
             else:
                 daily_tbl = daily_rows.groupby("date_obj")["predicted"].agg(["mean", "max", "min"]).reset_index()
                 daily_tbl["วันที่"] = pd.to_datetime(daily_tbl["date_obj"]).dt.strftime("%d %b %Y")
                 daily_tbl["ระดับ"] = daily_tbl["max"].apply(lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}")
-                st.dataframe(daily_tbl[["วันที่", "mean", "max", "min", "ระดับ"]].round(1), use_container_width=True, hide_index=True)
+                st.dataframe(daily_tbl[["วันที่", "mean", "max", "min", "ระดับ"]].round(1), width="stretch", hide_index=True)
 
     with tab2:
         render_alert_section(pm25_pred_max, province, pm25_trend, dark_mode=dark_mode)
@@ -1914,10 +1941,10 @@ else:
             daily_cal = fore_period.copy()
             daily_cal["date"] = daily_cal["Datetime"].dt.date
             daily_max = daily_cal.groupby("date")["predicted"].max().reset_index()
-            st.markdown('<div class="cal-grid">', unsafe_allow_html=True)
+            cal_cards = []
             for _, row in daily_max.iterrows():
                 info = pm25_level_info(row["predicted"])
-                st.markdown(clean_html(f"""
+                cal_cards.append(clean_html(f"""
                     <div class="cal-item" style="background: {pal['bg_card']};
                                  border: 1px solid {pal['border_card']};
                                  border-top: 4px solid {info['color']};
@@ -1935,8 +1962,9 @@ else:
                         {info["label"]}
                       </div>
                     </div>
-                    """), unsafe_allow_html=True)
-            st.markdown('</div>', unsafe_allow_html=True)
+                    """))
+            if cal_cards:
+                st.markdown(f"<div class='cal-grid'>{''.join(cal_cards)}</div>", unsafe_allow_html=True)
 
     with tab3:
         col_map, col_ctrl = st.columns([3, 1])
@@ -1951,7 +1979,7 @@ else:
                 if not firms.empty and firms["acq_date"].notna().any()
                 else firms
             )
-            st.plotly_chart(plot_hotspot_priority_map(recent_firms_tab, province, wind_override, top_n, dark_mode=dark_mode), use_container_width=True)
+            st.plotly_chart(plot_hotspot_priority_map(recent_firms_tab, province, wind_override, top_n, dark_mode=dark_mode), width="stretch")
 
     with tab4:
         st.subheader("🧠 อธิบายการตัดสินใจของโมเดล (SHAP)")
@@ -1995,11 +2023,11 @@ else:
                 horizon_h=explained_horizon_h,
             )
             if wf_fig:
-                st.plotly_chart(wf_fig, use_container_width=True)
+                st.plotly_chart(wf_fig, width="stretch")
             else:
                 st.warning("ไม่สามารถแสดง SHAP Waterfall ได้")
         with c2:
-            st.plotly_chart(plot_feature_importance(model_bundle, feature_names, dark_mode=dark_mode), use_container_width=True)
+            st.plotly_chart(plot_feature_importance(model_bundle, feature_names, dark_mode=dark_mode), width="stretch")
 
     with tab5:
         st.subheader("📈 การติดตามความแม่นยำของโมเดล (Live Evaluation & Backtest)")
@@ -2152,7 +2180,7 @@ else:
                         legend=dict(orientation="h", y=1.12),
                     )
                     _style_plotly_fig(fig_mae_h, pal)
-                    st.plotly_chart(fig_mae_h, use_container_width=True)
+                    st.plotly_chart(fig_mae_h, width="stretch")
 
                 with col_rmse:
                     fig_rmse_h = go.Figure()
@@ -2185,7 +2213,7 @@ else:
                         legend=dict(orientation="h", y=1.12),
                     )
                     _style_plotly_fig(fig_rmse_h, pal)
-                    st.plotly_chart(fig_rmse_h, use_container_width=True)
+                    st.plotly_chart(fig_rmse_h, width="stretch")
 
                 # Daily MAE trend chart
                 avail_horizons = sorted(eval_df["horizon_h"].unique().tolist())
@@ -2225,7 +2253,7 @@ else:
                     legend=dict(orientation="h", y=1.12),
                 )
                 _style_plotly_fig(fig_trend, pal)
-                st.plotly_chart(fig_trend, use_container_width=True)
+                st.plotly_chart(fig_trend, width="stretch")
 
                 # Per-province error breakdown
                 st.markdown("#### 🗺️ ความคลาดเคลื่อนรายจังหวัด (Live Overlap)")
@@ -2266,9 +2294,9 @@ else:
                             coloraxis_showscale=False,
                         )
                         _style_plotly_fig(fig_prov, pal)
-                        st.plotly_chart(fig_prov, use_container_width=True)
+                        st.plotly_chart(fig_prov, width="stretch")
                     with c_ptbl:
-                        st.dataframe(prov_df.round(2), use_container_width=True, hide_index=True)
+                        st.dataframe(prov_df.round(2), width="stretch", hide_index=True)
                 else:
                     st.caption("ยังไม่พบช่วงเวลาซ้อนทับระหว่าง `predictions_history.csv` และ `dashboard_data.csv` สำหรับจำแนกรายจังหวัด")
 
@@ -2372,9 +2400,9 @@ else:
                             legend=dict(orientation="h", y=1.10, title_text=""),
                         )
                         _style_plotly_fig(fig_bt, pal)
-                        st.plotly_chart(fig_bt, use_container_width=True)
+                        st.plotly_chart(fig_bt, width="stretch")
                     with c_bt_tbl:
-                        st.dataframe(rec_df.round(3), use_container_width=True, hide_index=True)
+                        st.dataframe(rec_df.round(3), width="stretch", hide_index=True)
 
                 one_step_df = _build_backtest_onestep_df(backtest_metrics)
                 if not one_step_df.empty:
@@ -2384,7 +2412,7 @@ else:
                         else "📊 1-Step Teacher-Forced Evaluation (Train / Val / Test 2025)"
                     )
                     with st.expander(one_step_title, expanded=False):
-                        st.dataframe(one_step_df.round(4), use_container_width=True, hide_index=True)
+                        st.dataframe(one_step_df.round(4), width="stretch", hide_index=True)
 
             # Block 2: Offline 2025 Probabilistic Backtest (M0-M4)
             prob_bt = load_probabilistic_backtest_metrics()
@@ -2413,7 +2441,7 @@ else:
                         )
                         fig_wink.update_layout(height=360, showlegend=False, xaxis_title="")
                         _style_plotly_fig(fig_wink, pal)
-                        st.plotly_chart(fig_wink, use_container_width=True)
+                        st.plotly_chart(fig_wink, width="stretch")
                     with c_pb_p:
                         fig_picp = px.bar(
                             prob_overall_df,
@@ -2425,9 +2453,9 @@ else:
                         fig_picp.add_hline(y=90.0, line_dash="dash", line_color="#10b981", line_width=2)
                         fig_picp.update_layout(height=360, showlegend=False, xaxis_title="", yaxis_range=[0, 100])
                         _style_plotly_fig(fig_picp, pal)
-                        st.plotly_chart(fig_picp, use_container_width=True)
+                        st.plotly_chart(fig_picp, width="stretch")
 
-                    st.dataframe(prob_overall_df.round(3), use_container_width=True, hide_index=True)
+                    st.dataframe(prob_overall_df.round(3), width="stretch", hide_index=True)
 
                 regime_season_df = _build_prob_backtest_regime_season_df(prob_bt)
                 if not regime_season_df.empty:
@@ -2435,7 +2463,7 @@ else:
                         "📊 ผลแยกตามเกณฑ์ฝุ่นไทย (<37.5 / 37.5–75 / >75 µg/m³) และฤดูกาล (Burning vs Non-Burning)",
                         expanded=False,
                     ):
-                        st.dataframe(regime_season_df.round(3), use_container_width=True, hide_index=True)
+                        st.dataframe(regime_season_df.round(3), width="stretch", hide_index=True)
 
                 cost_alert_df = _build_prob_cost_alerting_df(prob_bt)
                 if not cost_alert_df.empty:
@@ -2443,7 +2471,7 @@ else:
                         "🚨 ประสิทธิภาพการแจ้งเตือน 24h Peak Alerting (Cost-Sensitive Evaluation)",
                         expanded=False,
                     ):
-                        st.dataframe(cost_alert_df.round(3), use_container_width=True, hide_index=True)
+                        st.dataframe(cost_alert_df.round(3), width="stretch", hide_index=True)
 
             # Block 3: Live 40-State ACI Snapshot
             aci_state = load_aci_state()
@@ -2462,6 +2490,6 @@ else:
                             f"อัปเดตล่าสุด (UTC): {updated_utc} | α เป้าหมาย: {alpha_target} "
                             f"| อัปเดตสะสม: {total_updates:,} ครั้ง ({len(aci_df)} states)"
                         )
-                        st.dataframe(aci_df.round(4), use_container_width=True, hide_index=True)
+                        st.dataframe(aci_df.round(4), width="stretch", hide_index=True)
         except Exception as e:
             st.error(f"เกิดข้อผิดพลาดในการโหลดข้อมูลประสิทธิภาพโมเดล: {e}")

@@ -840,48 +840,65 @@ def _render_institutional_action_cards(pm25_max: float, pal: dict) -> None:
         {
             "title": "🏥 โรงพยาบาล & คลินิก",
             "alert": pm25_max > 50,
-            "actions": [
+            "alert_actions": [
                 "เตรียมรับผู้ป่วยโรคระบบทางเดินหายใจเพิ่ม",
                 "เพิ่มสต็อกยาพ่น / หน้ากาก N95",
                 "แจ้งแผนกฉุกเฉินเตรียมพร้อม",
+            ],
+            "normal_actions": [
+                "ให้บริการผู้ป่วยและคลินิกระบบทางเดินหายใจตามปกติ",
+                "คงคลังหน้ากาก N95 และยาพ่นให้อยู่ในเกณฑ์พร้อมใช้",
+                "ติดตามพยากรณ์ฝุ่นล่วงหน้า 24–72 ชม. เป็นประจำ",
             ],
         },
         {
             "title": "🏫 โรงเรียน & มหาวิทยาลัย",
             "alert": pm25_max > 37.5,
-            "actions": [
+            "alert_actions": [
                 "ยกเลิก / เลื่อนกิจกรรมกีฬากลางแจ้ง",
                 "แจ้งผู้ปกครองและนักเรียน",
                 "ตรวจสอบระบบกรองอากาศ HEPA",
+            ],
+            "normal_actions": [
+                "จัดกิจกรรมการเรียนและกีฬากลางแจ้งได้ตามปกติ",
+                "เปิดระบายอากาศในห้องเรียนอย่างสม่ำเสมอ",
+                "สังเกตอาการนักเรียนกลุ่มโรคภูมิแพ้หรือหอบหืดเป็นระยะ",
             ],
         },
         {
             "title": "👴 กลุ่มเสี่ยง (เด็ก / สูงอายุ / ผู้ป่วย)",
             "alert": pm25_max > 37.5,
-            "actions": [
+            "alert_actions": [
                 "อยู่ในอาคาร ปิดหน้าต่างและประตู",
                 "สวมหน้ากาก N95 หากออกนอกบ้าน",
                 "หลีกเลี่ยงออกกำลังกายกลางแจ้ง",
+            ],
+            "normal_actions": [
+                "ทำกิจกรรมประจำวันนอกบ้านได้ตามปกติ",
+                "พกยาประจำตัวและสังเกตอาการเมื่ออากาศเปลี่ยนแปลง",
+                "เช็คค่าฝุ่นล่วงหน้าก่อนเดินทางหรือออกกำลังกาย",
             ],
         },
     ]
 
     cols = st.columns(3)
     for col, g in zip(cols, groups):
-        border = "#ef4444" if g["alert"] else "#10b981"
-        status = "⚠️ แจ้งเตือนระดับสูง" if g["alert"] else "✅ ปกติและปลอดภัย"
+        is_alert = bool(g["alert"])
+        border = "#ef4444" if is_alert else "#10b981"
+        status = "⚠️ แจ้งเตือนระดับสูง" if is_alert else "✅ ปกติและปลอดภัย"
+        actions = g["alert_actions"] if is_alert else g["normal_actions"]
         li = "".join(
             f"<li style='margin: 8px 0; color: {pal['text_body']}; font-size: 13px; line-height: 1.5; list-style-type: none; display: flex; align-items: flex-start; gap: 8px; font-weight: 500;'>"
             f"<span style='color: {border}; font-size: 10px; margin-top: 1px;'>◆</span><span>{a}</span></li>"
-            for a in g["actions"]
+            for a in actions
         )
         with col:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-top: 4px solid {border}; min-height: 200px; display: flex; flex-direction: column; justify-content: flex-start;">
+                <div class="premium-card" style="background: {pal['bg_card_solid']}; border-top: 4px solid {border}; min-height: 200px; display: flex; flex-direction: column; justify-content: flex-start;">
                   <div style="margin-bottom: 12px;">
                     <span style="background: {border}18; color: {border}; font-size: 10px; font-weight: 800;
-                                 padding: 4px 12px; border-radius: 9999px; display: inline-block; letter-spacing: 0.5px;">{status}</span>
+                                 padding: 4px 12px; border-radius: 9999px; display: inline-block; letter-spacing: 0.5px; white-space: nowrap;">{status}</span>
                   </div>
                   <b style="font-size: 15px; color: {pal['text_primary']}; font-family: 'Prompt', sans-serif; font-weight: 700; margin-bottom: 6px; display: block;">{g["title"]}</b>
                   <ul style="padding: 0; margin: 6px 0 0; font-family: 'Prompt', sans-serif;">
@@ -938,7 +955,8 @@ def render_simple_air_summary(
         ):
             peak_html += (
                 f" <span style=\"background: {info_worst['color']}18; color: {info_worst['color']}; "
-                f"font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 9999px; margin-left: 6px;\">"
+                f"font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 9999px; margin-left: 6px; "
+                f"display: inline-block; white-space: nowrap;\">"
                 f"อาจพุ่งได้ถึง {float(ci90_upper_max_24h):.0f}</span>"
             )
     else:
@@ -1014,10 +1032,10 @@ def render_simple_air_summary(
                             min-height: 150px;
                             box-shadow: {pal['shadow_card']};
                             font-family: 'Prompt', sans-serif;">
-                  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
+                  <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 8px;">
                     <span style="font-size: 22px; line-height: 1;">{card['icon']}</span>
                     <span style="background: {c_col}18; color: {c_col}; font-size: 11px; font-weight: 800;
-                                 padding: 3px 10px; border-radius: 9999px;">{card['badge']}</span>
+                                 padding: 3px 10px; border-radius: 9999px; white-space: nowrap;">{card['badge']}</span>
                   </div>
                   <div style="font-size: 14px; font-weight: 700; color: {pal['text_primary']}; margin-bottom: 6px;">{card['title']}</div>
                   <div style="font-size: 12.5px; color: {pal['text_body']}; line-height: 1.5; font-weight: 500;">{card['summary']}</div>
@@ -1109,14 +1127,21 @@ def plot_hotspot_priority_map(
 
     if firms_df is None or firms_df.empty:
         fig = go.Figure()
+        # Use mode="markers" (circle layer) so MapLibre does not fetch missing maki/CARTO glyph assets
         fig.add_trace(go.Scattermap(
             lat=[cx], lon=[cy],
-            mode="markers+text",
+            mode="markers",
+            marker=dict(size=22, color="#ffffff", opacity=0.9),
+            hoverinfo="skip",
+            showlegend=False,
+        ))
+        fig.add_trace(go.Scattermap(
+            lat=[cx], lon=[cy],
+            mode="markers",
             marker=dict(size=14, color=pal["accent"]),
-            text=[f"📍 {prov_label}"],
-            textposition="bottom right",
-            textfont=dict(color=pal["text_primary"], size=13, family="Prompt, sans-serif"),
-            name=prov_label,
+            hovertext=[f"📍 {prov_label}"],
+            hovertemplate="<b>%{hovertext}</b><extra></extra>",
+            name=f"📍 {prov_label}",
         ))
         empty_title = (
             f"🗺️ แผนที่ไฟป่า & จุดความร้อน — {prov_label} (ไม่พบจุดความร้อนในช่วงเวลานี้)"
@@ -1207,15 +1232,21 @@ def plot_hotspot_priority_map(
         hoverinfo="skip",
     ))
 
-    # Province centroid marker
+    # Province centroid marker (circle layer avoids MapLibre symbol icon/glyph 404s)
     fig.add_trace(go.Scattermap(
         lat=[cx], lon=[cy],
-        mode="markers+text",
+        mode="markers",
+        marker=dict(size=22, color="#ffffff", opacity=0.9),
+        hoverinfo="skip",
+        showlegend=False,
+    ))
+    fig.add_trace(go.Scattermap(
+        lat=[cx], lon=[cy],
+        mode="markers",
         marker=dict(size=14, color=pal["accent"]),
-        text=[f"📍 {prov_label}"],
-        textposition="bottom right",
-        textfont=dict(color=pal["text_primary"], size=13, family="Prompt, sans-serif"),
-        name=prov_label,
+        hovertext=[f"📍 {prov_label}"],
+        hovertemplate="<b>%{hovertext}</b><extra></extra>",
+        name=f"📍 {prov_label}",
     ))
 
     fig.update_layout(
@@ -1832,6 +1863,13 @@ def get_plain_shap_factors_html(
     )
 
 
+def _select_province_callback(province: str) -> None:
+    """Update province selection state cleanly inside Streamlit widget callback."""
+    st.session_state["selected_province"] = province
+    st.session_state["province_selector"] = province
+    st.session_state["province_selector_main"] = province
+
+
 def render_province_overview(
     all_data: pd.DataFrame,
     now: pd.Timestamp,
@@ -1844,11 +1882,17 @@ def render_province_overview(
     pal = get_theme_palette(dark_mode)
 
     # 1. Prepare data
-    pred_rows = (
-        all_data[all_data["is_predicted"] == True]
-        if "is_predicted" in all_data.columns
-        else all_data
-    )
+    if "is_predicted" in all_data.columns:
+        if pd.api.types.is_bool_dtype(all_data["is_predicted"]):
+            is_pred_all = all_data["is_predicted"].fillna(False)
+        else:
+            is_pred_all = all_data["is_predicted"].astype(str).str.strip().str.lower().eq("true")
+        pred_rows = all_data[is_pred_all]
+        actual_rows = all_data[(~is_pred_all) & all_data["PM25"].notna()]
+    else:
+        pred_rows = all_data
+        actual_rows = all_data[all_data["PM25"].notna()]
+
     forecast_24h = pred_rows[
         (pred_rows["Datetime"] > now)
         & (pred_rows["Datetime"] <= now + pd.Timedelta(hours=24))
@@ -1860,9 +1904,6 @@ def render_province_overview(
             .head(24)
         )
 
-    actual_rows = all_data[all_data["PM25"].notna()]
-    if "is_predicted" in actual_rows.columns:
-        actual_rows = actual_rows[actual_rows["is_predicted"] == False]
     current_vals = (
         actual_rows.sort_values("Datetime")
         .groupby("Province")["PM25"]
@@ -1990,15 +2031,13 @@ def render_province_overview(
                 unsafe_allow_html=True,
             )
 
-            # Select province button styled cleanly under the card
+            # Select province button styled cleanly under the card (on_click runs before widget instantiation)
             btn_label = f"ดูข้อมูล {prov_display}" if simple_mode else f"เลือก {prov}"
-            if st.button(
+            st.button(
                 btn_label,
                 key=f"btn_{prov}",
-                use_container_width=True,
-                help=f"ดูรายละเอียดจังหวัด{prov_display}" if simple_mode else f"ดูรายละเอียดจังหวัด {prov}"
-            ):
-                st.session_state["selected_province"] = prov
-                st.session_state["province_selector"] = prov
-                st.session_state["province_selector_main"] = prov
-                st.rerun()
+                width="stretch",
+                help=f"ดูรายละเอียดจังหวัด{prov_display}" if simple_mode else f"ดูรายละเอียดจังหวัด {prov}",
+                on_click=_select_province_callback,
+                args=(prov,),
+            )
