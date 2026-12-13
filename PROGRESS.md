@@ -1,0 +1,85 @@
+# PROGRESS.md — Probabilistic PM2.5 Upgrade Tracker
+
+> Active Branch: `main` | Baseline Commit: `f041f3c` | Last Updated: `2026-12-13`
+
+---
+
+## 1. Locked Decisions Log
+
+| # | Decision | Selected Choice | Confirmed On |
+|---|---|---|---|
+| D1 | Chronological Split (`M0`–`M4`) | **Option B:** `Train: 2023`, `Cal: 2024`, `Online Test: 2025` (full-year seasonal calibration for fair Static CQR baseline) | 2026-12-13 |
+| D2 | Point vs. Quantile Architecture | **Option B:** Separate Point `.ubj` (5 buckets) + Multi-Quantile `.ubj` (5 buckets, $\tau \in \{0.05, 0.25, 0.50, 0.75, 0.95\}$) under `artifacts/ <= 15 MiB`; Fan Chart centered on `p50` with `ci50` & `ci90` | 2026-12-13 |
+| D3 | ACI State & Workflow Order | **40 states** (`8 provinces × 5 horizon buckets`) at `predictions/aci_state.json`; run `evaluate_daily.py` **before** `predict.py` in `.github/workflows/daily_fetch.yml` | 2026-12-13 |
+| D4 | Risk-Based Alerting (`notify.py`) | Trigger on conformal `ci90_upper` + `p50` at `37.5` & `75.0` µg/m³ (`Watch`: `p50 < T` & `ci90_upper >= T`; `Confirmed Alert`: `p50 >= T`); display-only interpolated $P(\text{PM2.5} > T)$ | 2026-12-13 |
+| D5 | `Train 2023` Tree Selection | 4-fold Blocked Temporal CV (7-day purge gap) inside `2023` to pick `best_n_estimators[b]` across all seasons, then refit on 100% of `Train 2023` | 2026-12-13 |
+| D6 | Province Target Encoding Boundary | Production `train_quantile.py` defaults to `PROVINCE_MEAN_MAP` (`app/config.py`) so `app/predict.py` builds 1 shared `X` matrix; Phase 3 passes strict `2023`-only `province_mean_map_2023` | 2026-12-13 |
+| D7 | `Cal 2024` Tuning `(lambda_b, gamma_b)` | 4-fold Quarterly OOF Blocked Temporal CV (7-day purge gap) × Joint 2D Grid (30 combos/bucket) via shared causal simulator; objective `Winkler_90 + 50.0 * |PICP_90 - 0.90|` | 2026-12-13 |
+| D8 | Size Budget & Promotion Safety | `max_depth=4`, CV cap `220`, target `<= 14.0 MiB` (`<= 15.0 MiB` hard gate) with auto-shrink `200->180->160->140` (+ `depth=3` fallback); temp staging + bundle smoke test; `--init-aci-state` refuses overwrite when `n_updates > 0` without `--force-reset-aci` | 2026-12-13 |
+
+---
+
+## 2. Phase Checklist
+
+### Phase 0 — Codebase Audit & Project Documentation
+- [x] Inspect `src/`, `app/`, `artifacts/`, `data/processed/`, `predictions/`, `tests/`, `.github/workflows/`, `requirements.txt`
+- [x] Verify `xgboost==3.2.0` multi-quantile `reg:quantileerror` + `.ubj` compression ratio (`~0.73x`)
+- [x] Audit seasonal PM2.5 regime counts across `2023–2025` and baseline Phase 2 metrics
+- [x] Lock design specs D1–D4 with user
+- [x] Create `GEMINI.md`, `MATH_SPEC.md`, `PLAN.md`, `PROGRESS.md`, `docs/audit_summary.md`
+
+### Phase 1 — Conformal & Delayed-Feedback ACI Core
+- [x] Add `scipy==1.17.1` pin to `requirements.txt` (local `geopandas`/`shapely` still pending for full local `test_geo_and_sanity.py`)
+- [x] Implement `src/modeling/conformal.py` (rearrangement, Asymmetric CQR, Hotspot-Weighted Volatility, 40-state Delayed-Feedback ACI, display-only $P(\text{PM2.5} > T)$)
+- [x] Implement `tests/test_conformal_aci.py` (monotonicity, zero future leakage, idempotency, tail safety — `6 passed in 2.51s`)
+
+### Phase 2 — Multi-Quantile XGBoost & `.ubj` Bundle
+- [x] Extend `load_model_bundle()` in `src/preprocessing/build_features.py` (preserve v2 keys + add `quantiles`, `quantile_models`, `calibration`)
+- [x] Implement `src/modeling/train_quantile.py` (2023 4-fold blocked CV + refit, Joint 2D OOF Cal 2024 tuning, idempotent `.json`→`.ubj` parity, auto-shrink staging, safe `--init-aci-state`)
+- [x] Add `tests/test_train_quantile.py` & update `tests/test_model_and_predict.py` (`xgb_h1_6.ubj`, quantile/calibration assertions, v2 fallback test)
+- [x] Run `train_quantile.py --promote --init-aci-state` and verify `artifacts/` `<= 15.0 MiB` (`11,875,434 B / 11.33 MiB`, `10` `.ubj` + `0` legacy `.json` + `40` ACI states)
+- [x] Run Phase 2 pytest suites (`29 passed`, `0` Phase 1–2 or dashboard/predict failures; 1 unrelated date-hardcoded baseline failure in `tests/test_notify.py::test_daily_summary_mode_and_threshold_override`, scheduled for Phase 5)
+
+### Phase 3 — Offline Ablation Benchmark (`M0`–`M4`)
+- [ ] Implement `src/modeling/benchmark_probabilistic.py`
+- [ ] Run strict chronological `M0`–`M4` evaluation on `Online Test 2025` (overall, per-bucket, Thailand PM2.5 regimes `<37.5` / `37.5–75.0` / `>75.0`, seasonal burning vs non-burning)
+- [ ] Run paired Wilcoxon signed-rank tests (Holm–Bonferroni) and cost-sensitive alerting analysis
+- [ ] Save reproducible results to `data/processed/probabilistic_backtest_metrics.json`
+
+### Phase 4 — Production Pipeline Integration
+- [ ] Upgrade `app/evaluate_daily.py` (actuals resolution `openmeteo_all_provinces.csv` `< now_th` with `dashboard_data.csv` fallback, rolling `picp_90`/`mpiw_90`/`winkler_90`, idempotent `predictions/aci_state.json` update)
+- [ ] Upgrade `app/predict.py` (backward-compatible probabilistic columns in `predictions_7d.csv`, `dashboard_data.csv`, `predictions_history.csv`; preserve `Predicted_PM25` & `TreeSHAP`)
+- [ ] Upgrade `app/sanity_check.py` (probabilistic finiteness, non-negativity, monotonicity checks)
+- [ ] Reorder `.github/workflows/daily_fetch.yml` (`evaluate_daily.py` before `predict.py`)
+
+### Phase 5 — Dashboard Fan Charts & Risk-Based Alerts
+- [ ] Upgrade `app/components.py` (`plot_7day_forecast()` 50%/90% Fan Chart centered on `pm25_p50`, Light/Dark theme parity)
+- [ ] Upgrade `app/main.py` (Tab 1 daily upper-bound summary, Tab 5 Live coverage/Winkler + `M0`–`M4` backtest comparison)
+- [ ] Upgrade `app/notify.py` (`Watch` vs `Confirmed Alert` at `37.5` / `75.0` using `p50` + conformal `ci90_upper`, display-only $P(\text{PM2.5} > T)$)
+
+### Phase 6 — End-to-End Verification & Docs Sync
+- [ ] Update & expand tests across `tests/` and run full `pytest -v`
+- [ ] Run `app/sanity_check.py` and `app/notify.py --dry-run --daily-summary`
+- [ ] Update `README.md` and record final metrics below
+
+---
+
+## 3. Verification Gates Tracker
+
+| Gate | Target | Current Baseline | Status |
+|---|---|---|---|
+| `artifacts/` Total Size | `<= 15.00 MiB` (`15,728,640 B`) | `11.33 MiB` (`11,875,434 B`, 13 files v3 `.ubj` bundle) | Phase 2 Passed |
+| Point Forecast Parity (`Predicted_PM25`) | `max_abs_diff < 1e-5` vs Phase 2 `.json` | Verified `< 1e-5` across all 5 `.json` → `.ubj` conversions | Phase 2 Passed |
+| TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` | Phase 2 Verified (Phase 4 pending) |
+| Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Verified in `tests/test_conformal_aci.py` & `tests/test_train_quantile.py` | Phase 2 Passed |
+| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | 4-fold blocked CV (Train 2023 & Cal 2024 w/ 7d purge) verified in `tests/test_train_quantile.py` | Phase 2 Passed (`Test 2025` Phase 3) |
+| Full `pytest -v` Suite | 100% Pass | `29 passed, 1 failed` (`test_daily_summary_mode_and_threshold_override` hardcoded `2026-12-09`; `test_geo_and_sanity.py` needs `geopandas`) | Partial (Phase 5/6) |
+
+---
+
+## 4. Known Blockers & Environment Notes
+
+1. **Local Test Dependencies:** Global Python `3.11.9` currently lacks `geopandas` and `shapely`, causing collection failure on `tests/test_geo_and_sanity.py` (`requirements.txt` includes them for GitHub Actions CI).
+2. **`scipy` Pin:** `scipy==1.17.1` is now explicitly pinned in `requirements.txt` (Phase 1).
+3. **Actuals Dependency on Workflow Reorder:** `app/fetch_daily.py` writes fresh observed PM2.5 to `data/raw/openmeteo_all_provinces.csv` (not `dashboard_data.csv`). Moving `evaluate_daily.py` before `predict.py` requires `evaluate_daily.py` to read actuals (`Datetime < now_th`) from `openmeteo_all_provinces.csv` with fallback to `dashboard_data.csv` (designed in `PLAN.md` Phase 4).
+4. **Pre-existing Date-Sensitive `test_notify.py` Case:** `tests/test_notify.py::test_daily_summary_mode_and_threshold_override` hardcodes `"2026-12-09 12:00:00"` and calls `run_notify()` without `now_th`, causing failure whenever wall-clock time is past `2026-12-09 12:00` (will be resolved during the Phase 5 `app/notify.py` & `tests/test_notify.py` upgrade).

@@ -156,12 +156,13 @@ def test_load_model_bundle_and_artifact_size_gate() -> None:
     assert manifest_path.exists()
     assert feature_path.exists()
 
-    # Promotion gate: total serialized artifacts/ footprint must stay <= 15 MB
+    # Promotion gate: total serialized artifacts/ footprint must stay <= 15 MiB
     total_bytes = sum(p.stat().st_size for p in artifacts_dir.rglob("*") if p.is_file())
     assert total_bytes <= 15 * 1024 * 1024
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["model_type"] == "direct_residual"
+    assert manifest["artifact_size_bytes"] == total_bytes
 
     bundle = load_model_bundle()
     art_bundle, art_features = load_artifacts()
@@ -179,13 +180,62 @@ def test_load_model_bundle_and_artifact_size_gate() -> None:
     for b_name, model in bundle["models"].items():
         assert model.n_features_in_ == 59, f"Unexpected n_features_in_ for {b_name}"
 
+    # Phase 2 probabilistic bundle: multi-quantile .ubj models + conformal calibration
+    assert bundle["quantiles"] == [0.05, 0.25, 0.5, 0.75, 0.95]
+    assert set(bundle["quantile_models"].keys()) == expected_buckets
+    X_probe = np.zeros((2, 59), dtype=np.float32)
+    for b_name, q_model in bundle["quantile_models"].items():
+        assert q_model.n_features_in_ == 59, f"Unexpected quantile n_features_in_ for {b_name}"
+        q_out = np.asarray(q_model.predict(X_probe))
+        assert q_out.shape == (2, 5), f"Unexpected quantile prediction shape for {b_name}"
+
+    cal = bundle["calibration"]
+    assert isinstance(cal, dict)
+    assert set(["buckets", "volatility", "aci"]).issubset(cal.keys())
+    assert set(cal["buckets"].keys()) == expected_buckets
+    for b_name in expected_buckets:
+        b_cal = cal["buckets"][b_name]
+        assert len(b_cal["scores_90_hi_grid"]) == 1001
+        assert len(b_cal["scores_90_lo_grid"]) == 1001
+        assert b_cal["n_cal"] > 0
+
     # Backward-compatible explicit single-model override via load_artifacts(model_path=...)
     single_model, single_feats = load_artifacts(
-        model_path=artifacts_dir / "models" / "xgb_h1_6.json",
+        model_path=artifacts_dir / "models" / "xgb_h1_6.ubj",
         feature_path=feature_path,
     )
     assert isinstance(single_model, XGBRegressor)
     assert single_feats == DIRECT_FEATURES
+
+
+def test_load_model_bundle_v2_manifest_backward_compatible(tmp_path: Path) -> None:
+    rng = np.random.default_rng(11)
+    X = rng.standard_normal((24, 59)).astype(np.float32)
+    y = rng.normal(0.0, 1.0, size=24).astype(np.float32)
+    models_dir = tmp_path / "models"
+    models_dir.mkdir(parents=True)
+
+    tiny = XGBRegressor(n_estimators=4, max_depth=2, objective="reg:absoluteerror")
+    tiny.fit(X, y)
+    tiny.save_model(str(models_dir / "xgb_h1_6.ubj"))
+    (tmp_path / "feature_list.json").write_text(json.dumps(DIRECT_FEATURES), encoding="utf-8")
+    (tmp_path / "model_manifest.json").write_text(
+        json.dumps(
+            {
+                "model_type": "direct_residual",
+                "feature_list_path": "feature_list.json",
+                "horizon_buckets": [{"name": "h1_6", "min_h": 1, "max_h": 6}],
+                "models": {"h1_6": "models/xgb_h1_6.ubj"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    bundle = load_model_bundle(tmp_path)
+    assert bundle["model_type"] == "direct_residual"
+    assert bundle["quantiles"] == []
+    assert bundle["quantile_models"] == {}
+    assert bundle["calibration"] is None
 
 
 def test_build_features_single_row_parity_with_batch() -> None:

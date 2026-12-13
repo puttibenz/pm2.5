@@ -200,7 +200,7 @@ def _resolve_bundle_path(raw_path: str | Path, base_dir: Path) -> Path:
 
 
 def load_native_model(model_path: Path | str | None = None) -> XGBRegressor:
-    """Load the trained XGBoost regressor from native JSON format."""
+    """Load a trained XGBoost regressor from native JSON or UBJ format."""
     if model_path is not None:
         path = _resolve_repo_path(model_path)
     else:
@@ -251,7 +251,8 @@ def load_model_bundle(artifacts_dir: Path | str | None = None) -> dict[str, Any]
     """
     Load model bundle from ``artifacts/model_manifest.json`` (or fallback to single ``xgb_pm25.json``).
 
-    Returns ``{model_type, models, horizon_buckets, feature_list, manifest}``.
+    Returns ``{model_type, models, horizon_buckets, feature_list, manifest, quantiles,
+    quantile_models, calibration}``.
     """
     base_dir = (
         _resolve_repo_path(artifacts_dir)
@@ -266,18 +267,36 @@ def load_model_bundle(artifacts_dir: Path | str | None = None) -> dict[str, Any]
         feat_path = _resolve_bundle_path(feat_rel, base_dir)
         feature_list = load_feature_list(feat_path)
         horizon_buckets = _normalize_horizon_buckets(manifest.get("horizon_buckets"))
+
         models: dict[str, XGBRegressor] = {}
         for key, raw_model_path in manifest.get("models", {}).items():
             resolved_model_path = _resolve_bundle_path(raw_model_path, base_dir)
             models[str(key)] = load_native_model(resolved_model_path)
         if not models:
             raise ValueError(f"Manifest {manifest_path} defines no models.")
+
+        quantiles: list[float] = [float(q) for q in manifest.get("quantiles", [])]
+        quantile_models: dict[str, XGBRegressor] = {}
+        for key, raw_q_path in manifest.get("quantile_models", {}).items():
+            resolved_q_path = _resolve_bundle_path(raw_q_path, base_dir)
+            quantile_models[str(key)] = load_native_model(resolved_q_path)
+
+        calibration: dict[str, Any] | None = None
+        raw_cal_path = manifest.get("calibration_path")
+        if raw_cal_path:
+            resolved_cal_path = _resolve_bundle_path(raw_cal_path, base_dir)
+            if resolved_cal_path.exists():
+                calibration = json.loads(resolved_cal_path.read_text(encoding="utf-8"))
+
         return {
             "model_type": model_type,
             "models": models,
             "horizon_buckets": horizon_buckets,
             "feature_list": feature_list,
             "manifest": manifest,
+            "quantiles": quantiles,
+            "quantile_models": quantile_models,
+            "calibration": calibration,
         }
 
     # Backward-compatible fallback to single xgb_pm25.json
@@ -304,6 +323,9 @@ def load_model_bundle(artifacts_dir: Path | str | None = None) -> dict[str, Any]
         "horizon_buckets": list(HORIZON_BUCKETS),
         "feature_list": feature_list,
         "manifest": manifest_fallback,
+        "quantiles": [],
+        "quantile_models": {},
+        "calibration": None,
     }
 
 

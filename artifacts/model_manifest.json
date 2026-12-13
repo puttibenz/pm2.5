@@ -1,6 +1,7 @@
 {
+  "schema_version": 3,
   "model_type": "direct_residual",
-  "architecture": "direct_multi_horizon_residual_xgboost",
+  "architecture": "direct_multi_horizon_residual_xgboost_cqr_aci",
   "feature_list_path": "artifacts/feature_list.json",
   "horizon_buckets": [
     {
@@ -30,12 +31,27 @@
     }
   ],
   "models": {
-    "h1_6": "artifacts/models/xgb_h1_6.json",
-    "h7_24": "artifacts/models/xgb_h7_24.json",
-    "h25_48": "artifacts/models/xgb_h25_48.json",
-    "h49_72": "artifacts/models/xgb_h49_72.json",
-    "h73_168": "artifacts/models/xgb_h73_168.json"
+    "h1_6": "artifacts/models/xgb_h1_6.ubj",
+    "h7_24": "artifacts/models/xgb_h7_24.ubj",
+    "h25_48": "artifacts/models/xgb_h25_48.ubj",
+    "h49_72": "artifacts/models/xgb_h49_72.ubj",
+    "h73_168": "artifacts/models/xgb_h73_168.ubj"
   },
-  "promoted_at_utc": "2026-12-09T01:25:48.836533+00:00",
-  "artifact_size_bytes": 7857551
+  "quantiles": [
+    0.05,
+    0.25,
+    0.5,
+    0.75,
+    0.95
+  ],
+  "quantile_models": {
+    "h1_6": "artifacts/models/xgb_q_h1_6.ubj",
+    "h7_24": "artifacts/models/xgb_q_h7_24.ubj",
+    "h25_48": "artifacts/models/xgb_q_h25_48.ubj",
+    "h49_72": "artifacts/models/xgb_q_h49_72.ubj",
+    "h73_168": "artifacts/models/xgb_q_h73_168.ubj"
+  },
+  "calibration_path": "artifacts/conformal_calibration.json",
+  "promoted_at_utc": "2026-12-13T04:14:04.944978+00:00",
+  "artifact_size_bytes": 11875434
 }
