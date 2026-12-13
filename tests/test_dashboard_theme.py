@@ -8,6 +8,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 from streamlit.testing.v1 import AppTest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -18,6 +19,8 @@ if str(REPO_ROOT / "app") not in sys.path:
 
 import app.components as components
 import app.main as app_main
+from app.config import PROVINCES
+from src.modeling.conformal import PROBABILISTIC_PRED_COLS
 from src.preprocessing.build_features import (
     ALL_FEATURES,
     DIRECT_FEATURES,
@@ -423,3 +426,139 @@ def test_render_province_overview_probabilistic_and_tab5_helpers(
     assert aci_state is not None
     aci_df = app_main._build_aci_state_df(aci_state)
     assert len(aci_df) == 40  # 8 provinces x 5 horizon buckets
+
+
+def test_streamlit_apptest_v3_probabilistic_views(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = pd.Timestamp.now(tz="Asia/Bangkok").tz_localize(None).floor("h")
+    act_dts = pd.date_range(now - pd.Timedelta(hours=23), periods=24, freq="h")
+    fore_dts = pd.date_range(now + pd.Timedelta(hours=1), periods=72, freq="h")
+
+    rows: list[dict] = []
+    for p_idx, prov in enumerate(PROVINCES):
+        for h_i, dt in enumerate(act_dts):
+            rec = {
+                "Datetime": dt,
+                "Province": prov,
+                "PM25": 24.0 + p_idx + 0.2 * h_i,
+                "predicted": 24.0 + p_idx + 0.2 * h_i,
+                "is_predicted": False,
+                "temperature_2m": 28.0,
+                "relative_humidity_2m": 55.0,
+                "precipitation": 0.0,
+                "surface_pressure": 1011.0,
+                "wind_speed_10m": 4.0,
+                "wind_direction_10m": 210.0,
+                "hotspot_count": 2.0,
+                "frp_sum": 15.0,
+                "frp_mean": 7.5,
+            }
+            for col in PROBABILISTIC_PRED_COLS:
+                rec[col] = np.nan
+            rows.append(rec)
+
+        for f_i, dt in enumerate(fore_dts):
+            if prov == "Chiang Mai":
+                p50 = 64.0 if f_i < 24 else 42.0
+                u90 = 86.0 if f_i < 24 else 56.0
+                p37, p75 = 0.92, 0.22
+            elif prov == "Nan":
+                p50 = 33.0 if f_i < 24 else 25.0
+                u90 = 44.0 if f_i < 24 else 33.0
+                p37, p75 = 0.26, 0.05
+            else:
+                p50 = 20.0 + p_idx
+                u90 = p50 + 8.0
+                p37, p75 = 0.05, 0.05
+
+            rows.append(
+                {
+                    "Datetime": dt,
+                    "Province": prov,
+                    "PM25": np.nan,
+                    "predicted": p50 - 1.0,
+                    "is_predicted": True,
+                    "temperature_2m": 30.0,
+                    "relative_humidity_2m": 48.0,
+                    "precipitation": 0.0,
+                    "surface_pressure": 1010.0,
+                    "wind_speed_10m": 3.5,
+                    "wind_direction_10m": 220.0,
+                    "hotspot_count": 3.0,
+                    "frp_sum": 20.0,
+                    "frp_mean": 6.7,
+                    "pm25_p50": p50,
+                    "ci50_lower": max(0.0, p50 - 4.0),
+                    "ci50_upper": p50 + 5.0,
+                    "ci90_lower": max(0.0, p50 - 9.0),
+                    "ci90_upper": u90,
+                    "prob_gt_37_5": p37,
+                    "prob_gt_75_0": p75,
+                }
+            )
+
+    dash_path = tmp_path / "v3_dashboard_data.csv"
+    pd.DataFrame(rows).to_csv(dash_path, index=False)
+
+    metrics_path = tmp_path / "v3_model_metrics.csv"
+    pd.DataFrame(
+        [
+            {
+                "date": now.strftime("%Y-%m-%d"),
+                "horizon_h": 24,
+                "n_samples": 16,
+                "mae_xgb": 3.20,
+                "rmse_xgb": 4.40,
+                "bias_xgb": -0.15,
+                "mae_persistence": 5.10,
+                "rmse_persistence": 6.80,
+                "mae_openmeteo": 4.30,
+                "rmse_openmeteo": 5.60,
+                "picp_90": 0.915,
+                "picp_50": 0.525,
+                "mpiw_90": 21.50,
+                "winkler_90": 31.20,
+            }
+        ]
+    ).to_csv(metrics_path, index=False)
+
+    monkeypatch.setenv("PM25_DASHBOARD_DATA_PATH", str(dash_path))
+    monkeypatch.setenv("PM25_MODEL_METRICS_PATH", str(metrics_path))
+
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
+    at.run()
+    assert not at.exception
+    assert not at.error
+
+    captions_text = "\n".join(c.value for c in at.caption)
+    assert "XGBoost Multi-Horizon (59 features) + CQR-ACI" in captions_text
+
+    markdown_html = "\n".join(m.value for m in at.markdown)
+    assert "ขอบบน 90%:" in markdown_html
+    assert "P50 สูงสุด:" in markdown_html
+    assert "Watch Red" in markdown_html
+    assert "Watch Orange" in markdown_html
+
+    tab1_tables = [
+        d.value for d in at.dataframe
+        if {"ค่ากลาง (P50 สูงสุด)", "ขอบบน 90% (CI90 Upper)", "ความเสี่ยง (CQR-ACI)"}.issubset(d.value.columns)
+    ]
+    assert len(tab1_tables) == 1
+    assert len(tab1_tables[0]) >= 3
+
+    metrics_by_label = {m.label: m.value for m in at.metric}
+    assert metrics_by_label["PICP 90% (24h)"] == "91.5%"
+    assert metrics_by_label["PICP 50% (24h)"] == "52.5%"
+    assert metrics_by_label["MPIW 90% (24h)"] == "21.50 µg/m³"
+    assert metrics_by_label["Winkler Score 90% (24h)"] == "31.20"
+
+    bt_tables = [d.value for d in at.dataframe if "Method" in d.value.columns]
+    assert len(bt_tables) == 1
+
+    # Toggle Dark Mode on v3 dashboard data
+    dark_toggles = [t for t in at.toggle if "Dark Mode" in t.label]
+    dark_toggles[0].set_value(True).run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["dark_mode"] is True

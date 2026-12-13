@@ -1,22 +1,23 @@
-# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v2.0.0`)
+# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.0`)
 
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)
 
 > 🌐 **Live Dashboard**: [https://5t4stradfd2gjqkwszcvyr.streamlit.app/](https://5t4stradfd2gjqkwszcvyr.streamlit.app/) (รองรับทั้ง **Light / Dark Mode** — สลับได้จาก Sidebar หรือธีมของระบบ)
 
-ระบบเตือนภัยล่วงหน้าค่าฝุ่น PM2.5 สำหรับ **8 จังหวัดภาคเหนือ** พยากรณ์ล่วงหน้ารายชั่วโมง **7 วัน (168 ชั่วโมง)** ด้วยโมเดล **XGBoost Multi-Horizon Direct Residual (`v2.0.0`)** (Native JSON 5 horizon buckets, 59 leak-free features) ผสานข้อมูลจุดความร้อนจาก **NASA FIRMS VIIRS** และสภาพอากาศจาก **Open-Meteo API** พร้อมการตรวจสอบคุณภาพผลพยากรณ์อัตโนมัติ (Sanity Check), คำอธิบายผลด้วย **SHAP**, การประเมินผลเทียบ Baseline แบบ **Live**, และแจ้งเตือนผ่าน **Telegram / LINE Messaging API** ทุกวันผ่าน GitHub Actions
+ระบบเตือนภัยล่วงหน้าค่าฝุ่น PM2.5 เชิงความน่าจะเป็น (**Distribution-Free Probabilistic Forecasting & Risk-Based Alerting**) สำหรับ **8 จังหวัดภาคเหนือ** พยากรณ์ล่วงหน้ารายชั่วโมง **7 วัน (168 ชั่วโมง)** ด้วยสถาปัตยกรรม **Dual Point + Multi-Quantile Direct Residual XGBoost (`v3.0.0`)** ร่วมกับ **Multi-Horizon Asymmetric Conformalized Quantile Regression (CQR)**, **Delayed-Feedback Adaptive Conformal Inference (ACI)** และ **Hotspot-Weighted Local Volatility Scaling** ผสานข้อมูลจุดความร้อนจาก **NASA FIRMS VIIRS** และสภาพอากาศจาก **Open-Meteo API**
 
 ---
 
-## ✨ ฟีเจอร์หลัก
+## ✨ ฟีเจอร์หลัก (`v3.0.0`)
 
-- **พยากรณ์ PM2.5 ล่วงหน้า 7 วัน (168 ชั่วโมง)** — ทำนายแบบ **Direct Multi-Horizon Residual** ผ่านโมเดล 5 horizon buckets (`h1_6`, `h7_24`, `h25_48`, `h49_72`, `h73_168`) เหนือฐาน Diurnal Persistence ด้วย `artifacts/model_manifest.json` + `artifacts/models/xgb_*.json` (ขนาดรวม `7.49 MiB`, ไม่ใช้ scaler แยก และไม่มี recursive drift)
-- **แผนที่จุดเสี่ยง (Hotspot Priority Map)** — คำนวณคะแนนความสำคัญจากค่า FRP, ระยะทาง และทิศทางลม พร้อมไฟล์ขอบเขตจังหวัด `data/geo/northern_8_provinces.geojson` ขนาดเบา (`180 KB`)
-- **ระบบแจ้งเตือนอัตโนมัติ & ปฏิทินความเสี่ยง 7 วัน** — แบ่งระดับตามมาตรฐาน PM2.5 ของไทย และส่งสรุปจังหวัดเสี่ยง 24 ชม. ข้างหน้าผ่าน **Telegram Bot API** และ **LINE Messaging API** (Push / Broadcast)
-- **SHAP Explainability (24h Peak & Multi-Horizon Gain)** — อธิบายปัจจัยหลักที่ผลักดันค่าฝุ่น ณ ชั่วโมงที่พยากรณ์สูงสุดใน 24 ชั่วโมงข้างหน้าของแต่ละจังหวัดด้วย TreeSHAP (`diurnal_baseline + expected_value + sum(shap)`) พร้อมกราฟ Top-20 Global Feature Importance เฉลี่ยข้ามทุก horizon buckets
-- **Live Operational & Phase 2 Backtest Benchmark** — ติดตามค่า MAE, RMSE และ Bias รายวันข้าม Horizon (`1, 6, 12, 24, 48, 72, 120, 168h`) เทียบกับ **Persistence Baseline** และ **Open-Meteo Air Quality Forecast** พร้อมผล 2025 Backtest ของโมเดล Direct Multi-Horizon บน Dashboard
-- **Light & Dark Mode Dashboard** — ปรับสีการ์ด กราฟ Plotly และแผนที่ (`carto-positron` / `carto-darkmatter`) อัตโนมัติตามธีมระบบหรือปุ่มสลับ `🌙 Dark Mode` บน Sidebar
-- **Pipeline อัตโนมัติ & CI Testing** — ดึงข้อมูล + พยากรณ์ + Sanity Check (`app/sanity_check.py`) + แจ้งเตือน + ประเมินผลรายวันทุกวัน **07:00 ICT** พร้อมชุดทดสอบอัตโนมัติ `pytest`
+- **พยากรณ์ 7 วันแบบ Fan Chart (50% / 90% CQR-ACI)** — คงค่าพยากรณ์จุด `Predicted_PM25` จากโมเดล Point (`reg:absoluteerror`) เดิม 100% พร้อมเสริม **5 Multi-Quantile XGBoost** ($\tau \in \{0.05, 0.25, 0.50, 0.75, 0.95\}$) ที่ปรับเทียบความไม่แน่นอนด้วย Asymmetric CQR และรับประกันความสัมพันธ์แบบ Monotonic ไม่ตัดกัน:
+  $$0 \le \text{ci90\_lower} \le \text{ci50\_lower} \le \text{pm25\_p50} \le \text{ci50\_upper} \le \text{ci90\_upper}$$
+- **Delayed-Feedback ACI & Hotspot Volatility (40 Independent States)** — ติดตามและปรับ $\alpha_{\text{lo}}, \alpha_{\text{hi}}$ แยก 40 สถานะ (`8 จังหวัด × 5 Horizon Buckets`) ใน `predictions/aci_state.json` โดยอัปเดต **เฉพาะค่าจริงที่ครบกำหนดแล้ว (`target_datetime <= t₀`)** ป้องกัน Future Leakage 100% พร้อมปรับสเกลความผันผวนตามความคลาดเคลื่อน EWMA และจุดความร้อนสะสม 72 ชม. (`NASA FIRMS`)
+- **ระบบแจ้งเตือนความเสี่ยงสองระดับ (`Watch` vs `Confirmed`)** — แจ้งเตือนล่วงหน้า 24 ชม. ผ่าน **Telegram Bot API** และ **LINE Messaging API** ที่เกณฑ์ `37.5` (Orange) และ `75.0` (Red) µg/m³ โดยใช้ `pm25_p50` (`Confirmed`) กับ `ci90_upper` (`Watch`) และแนบค่า $P(\text{PM2.5} > T)$ แบบ display-only เป็นข้อมูลประกอบ
+- **SHAP Explainability (24h Peak & Multi-Horizon Gain)** — อธิบายปัจจัยหลัก ณ ชั่วโมงที่พยากรณ์สูงสุดใน 24 ชม. ข้างหน้าด้วย TreeSHAP (`diurnal_baseline + expected_value + sum(shap)`) จาก Point Model โดยตรง รักษาค่า `TreeSHAP` additivity (`<= 0.5`) ไม่เปลี่ยนแปลง
+- **แผนที่จุดเสี่ยง (Hotspot Priority Map)** — คำนวณคะแนนความสำคัญจากค่า FRP, ระยะทาง และทิศทางลม พร้อมไฟล์ขอบเขตจังหวัด `data/geo/northern_8_provinces.geojson` ขนาดเบา (`~180 KB`)
+- **Live Calibration & Dual Backtest Dashboard** — ติดตามทั้ง MAE/RMSE, `PICP 90%`, `PICP 50%`, `MPIW 90%`, `Winkler Score 90%`, ผล `M0`–`M4` Probabilistic Backtest และสถานะ 40-State ACI แบบ Live ในแท็บ **📈 Model Performance**
+- **Light & Dark Mode Dashboard & Causal CI Pipeline** — รัน Pipeline อัตโนมัติทุกวัน **06:23 ICT** ตามลำดับ Causal (`evaluate_daily.py` ก่อน `predict.py`) พร้อม Gate ตรวจสอบ (`sanity_check.py` + `pytest`)
 
 ---
 
@@ -30,14 +31,14 @@
 
 เปิดใช้งานได้ที่ **[https://5t4stradfd2gjqkwszcvyr.streamlit.app/](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)** — Streamlit Dashboard (`app/main.py`) อ่านข้อมูลที่ Pipeline อัปเดตและ commit ไว้ใน `data/processed/`, `predictions/` และ `artifacts/` โดยตรง **จึงไม่จำเป็นต้องพึ่งไฟล์ข้อมูลดิบใน `data/raw/`** หากต้องการ Deploy ใหม่บน [Streamlit Community Cloud](https://share.streamlit.io/):
 
-1. ตรวจสอบว่าไฟล์ที่ใช้งานในหน้าเว็บถูก push ขึ้น branch `main` แล้ว (`artifacts/model_manifest.json`, `artifacts/models/xgb_*.json`, `artifacts/feature_list.json`, `data/processed/dashboard_data.csv`, `data/processed/shap_latest.csv`, `data/processed/backtest_metrics.json`, `predictions/predictions_history.csv`)
+1. ตรวจสอบว่าไฟล์ที่ใช้งานในหน้าเว็บถูก push ขึ้น branch `main` แล้ว (`artifacts/model_manifest.json`, `artifacts/conformal_calibration.json`, `artifacts/feature_list.json`, `artifacts/models/*.ubj`, `data/processed/dashboard_data.csv`, `data/processed/shap_latest.csv`, `data/processed/backtest_metrics.json`, `data/processed/probabilistic_backtest_metrics.json`, `predictions/predictions_history.csv`, `predictions/aci_state.json`)
 2. ไปที่ [share.streamlit.io](https://share.streamlit.io/) → คลิก **Create app** (หรือ **Deploy an app**)
 3. เลือก Repository `puttibenz/pm2.5` และตั้งค่า:
    - **Branch**: `main`
    - **Main file path**: `app/main.py`
 4. เปิดเมนู **Advanced settings** แล้วเลือก **Python version**: `3.11` (รองรับ Python `3.11+` ตาม `requirements.txt`)
 5. *(ไม่บังคับ)* ส่วน **Secrets** ไม่จำเป็นต้องใส่สำหรับการแสดงผล Dashboard
-6. กด **Deploy!** เมื่อได้ URL แล้ว ให้นำไปใส่ใน GitHub Secret `DASHBOARD_URL` เพื่อให้ข้อความแจ้งเตือน Telegram แนบลิงก์มายัง Dashboard โดยตรง
+6. กด **Deploy!** เมื่อได้ URL แล้ว ให้นำไปใส่ใน GitHub Secret `DASHBOARD_URL` เพื่อให้ข้อความแจ้งเตือน Telegram/LINE แนบลิงก์มายัง Dashboard โดยตรง
 
 Dashboard ประกอบด้วย 6 แท็บหลัก:
 `📊 ภาพรวม 8 จังหวัด` · `🔮 พยากรณ์ 7 วัน` · `🚨 ระบบแจ้งเตือน` · `🗺️ แผนที่จุดเสี่ยง` · `🧠 อธิบายโมเดล (SHAP)` · `📈 Model Performance`
@@ -50,76 +51,79 @@ Dashboard ประกอบด้วย 6 แท็บหลัก:
 pm2.5/
 ├── .github/
 │   └── workflows/
-│       ├── daily_fetch.yml             # GitHub Actions — รัน Pipeline รายวัน 06:23 ICT (23:23 UTC)
-│       └── ci.yml                      # GitHub Actions CI — รัน pytest บน Python 3.11
+│       ├── daily_fetch.yml                  # GitHub Actions — Pipeline รายวัน 06:23 ICT (evaluate_daily -> predict)
+│       └── ci.yml                           # GitHub Actions CI — รัน pytest -v + sanity_check.py บน Python 3.11
 │
 ├── app/
-│   ├── main.py                         # Streamlit Dashboard (หน้าหลัก 6 แท็บ)
-│   ├── components.py                   # UI components, Plotly charts, SHAP waterfall & multi-bucket Gain
-│   ├── config.py                       # ค่าคงที่กลาง (จังหวัด, horizons, timezone, thresholds)
-│   ├── fetch_daily.py                  # ดึง Open-Meteo + NASA FIRMS และ spatial join ด้วย GeoJSON
-│   ├── predict.py                      # Direct Multi-Horizon 7-day prediction, SHAP 24h peak, history upsert
-│   ├── sanity_check.py                 # ตรวจสอบความถูกต้องของผลพยากรณ์, TreeSHAP additivity และ history (exit 0/1)
-│   ├── evaluate_daily.py               # ประเมินผลรายวันเทียบ Persistence & Open-Meteo AQ
-│   └── notify.py                       # ส่งแจ้งเตือน 24h ล่วงหน้าผ่าน Telegram / LINE Messaging API
+│   ├── main.py                              # Streamlit Dashboard (6 แท็บ + Fan Chart + Tab 5 Calibration & ACI views)
+│   ├── components.py                        # UI components, 50%/90% Fan Charts, Risk Cards, SHAP waterfall & Gain
+│   ├── config.py                            # ค่าคงที่กลาง (จังหวัด, horizons, timezone, thresholds)
+│   ├── fetch_daily.py                       # ดึง Open-Meteo + NASA FIRMS และ spatial join ด้วย GeoJSON
+│   ├── evaluate_daily.py                    # ประเมินผลรายวัน (PICP/MPIW/Winkler + MAE/RMSE) & อัปเดต Causal ACI 40 states
+│   ├── predict.py                           # ทำนาย Point + CQR-ACI Probabilistic Bands, SHAP 24h Peak, history upsert
+│   ├── sanity_check.py                      # 3-Point Gate: 7d bands, history intervals/alpha/sigma, 40-state ACI & SHAP
+│   └── notify.py                            # แจ้งเตือน Watch/Confirmed 24h ล่วงหน้าผ่าน Telegram / LINE Messaging API
 │
 ├── src/
 │   ├── data_collection/
-│   │   ├── fetch_open_meteo.py         # ดึงข้อมูล PM2.5 ย้อนหลัง
-│   │   ├── fetch_forecast.py           # ดึงข้อมูลพยากรณ์อากาศ 7 วัน
-│   │   ├── fetch_nasa_firms.py         # ดึงข้อมูล Hotspot ย้อนหลังจาก NASA FIRMS
-│   │   └── merge_raw_data.py           # รวมข้อมูลจากหลายแหล่ง
+│   │   ├── fetch_open_meteo.py              # ดึงข้อมูล PM2.5 ย้อนหลัง
+│   │   ├── fetch_forecast.py                # ดึงข้อมูลพยากรณ์อากาศ 7 วัน
+│   │   ├── fetch_nasa_firms.py              # ดึงข้อมูล Hotspot ย้อนหลังจาก NASA FIRMS
+│   │   └── merge_raw_data.py                # รวมข้อมูลจากหลายแหล่ง
 │   ├── preprocessing/
-│   │   └── build_features.py           # Shared feature engineering (59 DIRECT_FEATURES, legacy 69 features, load_model_bundle)
+│   │   └── build_features.py                # Shared 59 DIRECT_FEATURES, Diurnal baseline, load_model_bundle() (Point + Quantile)
 │   └── modeling/
-│       ├── train_xgboost.py            # เทรน/benchmark Candidate A/B/C (--mode benchmark --promote)
-│       └── evaluate.py                 # ประเมินผล h=1 / 1-step & rolling-origin 2025 backtest (2,864 trajectories)
+│       ├── conformal.py                     # แกนคณิตศาสตร์ CQR, Rearrangement, Hotspot Volatility & DelayedFeedbackACI
+│       ├── train_xgboost.py                 # เทรน/benchmark Point models (--mode benchmark --promote)
+│       ├── train_quantile.py                # เทรน Multi-Quantile .ubj, OOF Cal 2024 & size-gate promotion (<= 15 MiB)
+│       ├── evaluate.py                      # ประเมินผล Point h=1 & Rolling-Origin 2025 Backtest (2,864 trajectories)
+│       └── benchmark_probabilistic.py       # Offline Ablation Benchmark (M0–M4) บน Test 2025 + Wilcoxon & Alert Cost
 │
-├── artifacts/
-│   ├── model_manifest.json             # Manifest ของ bundle v2.0.0 (direct_residual, 7.49 MiB)
-│   ├── feature_list.json               # รายชื่อ 59 DIRECT_FEATURES ตามลำดับที่ใช้เทรน
+├── artifacts/                               # v3.0.0 Bundle (13 ไฟล์, 11,875,434 bytes / 11.33 MiB <= 15 MiB Gate)
+│   ├── model_manifest.json                  # Manifest schema_version=3 (คง model_type="direct_residual")
+│   ├── feature_list.json                    # รายชื่อ 59 DIRECT_FEATURES ตามลำดับที่ใช้เทรน
+│   ├── conformal_calibration.json           # ตาราง Nonconformity Score Grid (1,001 knots/side) + พารามิเตอร์ Volatility/ACI
 │   └── models/
-│       ├── xgb_h1_6.json               # Horizon bucket 1–6h
-│       ├── xgb_h7_24.json              # Horizon bucket 7–24h
-│       ├── xgb_h25_48.json             # Horizon bucket 25–48h
-│       ├── xgb_h49_72.json             # Horizon bucket 49–72h
-│       └── xgb_h73_168.json            # Horizon bucket 73–168h
+│       ├── xgb_{h1_6..h73_168}.ubj          # 5 Point Forecast Models (reg:absoluteerror, แปลง lossless จาก .json)
+│       └── xgb_q_{h1_6..h73_168}.ubj        # 5 Multi-Quantile Models (reg:quantileerror, tau={0.05,0.25,0.50,0.75,0.95})
 │
 ├── data/
 │   ├── geo/
-│   │   └── northern_8_provinces.geojson # ขอบเขต 8 จังหวัดภาคเหนือ (~180 KB แทน GADM shapefiles 102 MB)
-│   ├── raw/                            # ข้อมูลดิบจาก API (gitignored)
-│   └── processed/                      # ข้อมูลประมวลผล (dashboard_data, shap_latest, backtest_metrics.json ฯลฯ)
+│   │   └── northern_8_provinces.geojson     # ขอบเขต 8 จังหวัดภาคเหนือ (~180 KB)
+│   ├── raw/                                 # ข้อมูลดิบจาก API (gitignored)
+│   └── processed/
+│       ├── backtest_metrics.json            # ผล Point Backtest ปี 2025 (Phase 2)
+│       ├── probabilistic_backtest_metrics.json # ผล Ablation M0–M4, Regimes, Wilcoxon & Cost-Sensitive Alerting (Phase 3)
+│       ├── dashboard_data.csv               # ข้อมูลจริงย้อนหลัง + พยากรณ์ 7 วันล่าสุดสำหรับ Dashboard
+│       ├── shap_latest.csv                  # SHAP values 24h peak ล่าสุด (8 จังหวัด × 59 features)
+│       └── openmeteo_firms_merged.csv       # ชุดข้อมูลรวมรายชั่วโมง 2023–2025 (210,432 แถว)
 │
 ├── predictions/
-│   ├── predictions_7d.csv              # ผลพยากรณ์ล่วงหน้าสูงสุด 7 วันล่าสุด (รายชั่วโมง, 8 จังหวัด)
-│   ├── predictions_history.csv         # ประวัติพยากรณ์แบบ long-format แยก horizon พร้อม baseline
-│   └── model_metrics.csv               # ผลประเมิน MAE/RMSE รายวัน (สร้างเมื่อมีค่าจริงมาเทียบ)
+│   ├── predictions_7d.csv                   # ผลพยากรณ์ 7 วัน (Point + p50/ci50/ci90 + prob_gt_37_5/75_0)
+│   ├── predictions_history.csv              # ประวัติพยากรณ์แบบ long-format + quantile bands, alpha & sigma ที่ใช้
+│   ├── model_metrics.csv                    # ผลประเมินรายวัน (MAE/RMSE/Bias + PICP 90/50, MPIW 90, Winkler 90)
+│   └── aci_state.json                       # สถานะ Delayed-Feedback ACI 40 states (8 จังหวัด × 5 horizon buckets)
 │
 ├── tests/
-│   ├── test_dashboard_theme.py         # ทดสอบ Light/Dark theme, Plotly charts, multi-bucket Gain และ AppTest
-│   ├── test_model_and_predict.py       # ทดสอบ model bundle, direct/residual predict, TreeSHAP additivity
-│   ├── test_evaluate_daily.py          # ทดสอบ multi-horizon metrics และการ upsert model_metrics.csv
-│   ├── test_notify.py                  # ทดสอบช่วงเวลา Asia/Bangkok 24h, Telegram & LINE API (mocked)
-│   └── test_geo_and_sanity.py          # ทดสอบ GeoJSON 8 จังหวัด, FIRMS spatial join และ sanity_check
+│   ├── test_conformal_aci.py                # ทดสอบ Quantile Rearrangement, CQR Bands, Zero Leakage & 40-State ACI
+│   ├── test_train_quantile.py               # ทดสอบ Blocked Temporal CV (7d purge), .json->.ubj parity & size gate
+│   ├── test_benchmark_probabilistic.py      # ทดสอบ Leak-Free 2023 Encoder, M0/M1, Wilcoxon Holm & Alerting Cost
+│   ├── test_evaluate_daily.py               # ทดสอบ Raw actuals union, PICP/Winkler metrics & causal ACI update
+│   ├── test_model_and_predict.py            # ทดสอบ v3 Bundle, Size Gate, TreeSHAP Additivity & E2E Pipeline
+│   ├── test_sanity_check_probabilistic.py   # ทดสอบ 3-Point Sanity Gate (Bands/History/ACI) & Workflow Causal Order
+│   ├── test_notify.py                       # ทดสอบ 5 Risk Tiers, Display-only P(PM2.5>T), Telegram & LINE API
+│   ├── test_dashboard_theme.py              # ทดสอบ Fan Chart Light/Dark, Tab 0/1/5 & Streamlit AppTest (v2 & v3)
+│   └── test_geo_and_sanity.py               # ทดสอบ GeoJSON 8 จังหวัด, FIRMS Spatial Join & Sanity CLI
 │
-├── notebooks/
-│   ├── cleaning.ipynb                  # Data cleaning
-│   ├── eda.ipynb                       # Exploratory Data Analysis
-│   ├── merge.ipynb                     # การรวมข้อมูล
-│   └── modeling.ipynb                  # การทดลองสร้างและ evaluate โมเดล (แก้ไข indentation bug ใน Cell 1 แล้ว)
-│
-├── picture/                            # รูปภาพ EDA และ SHAP plots
-├── requirements.txt                    # Dependencies สำหรับรันแอปและ pipeline
-├── requirements-dev.txt                # Dependencies เพิ่มเติมสำหรับทดสอบ/พัฒนา (pytest, jupyter ฯลฯ)
-├── .gitignore
+├── docs/
+│   └── audit_summary.md                     # สรุป Audit เชิงเทคนิคก่อนอัปเกรด v3.0.0
+├── MATH_SPEC.md                             # ข้อกำหนดทางคณิตศาสตร์ฉบับเต็ม (Asymmetric CQR + Delayed ACI + Volatility)
+├── PLAN.md                                  # พิมพ์เขียวการพัฒนาแยก Phase 0–6
+├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D25) และสถานะ Verification Gates
+├── requirements.txt                         # Dependencies สำหรับรันแอปและ pipeline
+├── requirements-dev.txt                     # Dependencies เพิ่มเติมสำหรับทดสอบ/พัฒนา
 └── README.md
 ```
-
-> **หมายเหตุการทำความสะอาดโค้ดเบส**:
-> - อัปเกรดโมเดลจาก Native JSON เดี่ยว (`xgb_pm25.json` ใน Phase 1) เป็น **Phase 2 Direct Multi-Horizon Residual Bundle (`v2.0.0`)** ผ่าน `artifacts/model_manifest.json` + 5 bucket models ใน `artifacts/models/` (ขนาดรวม `7.49 MiB`, ไม่ใช้ scaler แยก)
-> - แทนที่โฟลเดอร์ GADM Shapefile (`notebooks/gadm_thailand/` ขนาด ~102 MB) ด้วย `data/geo/northern_8_provinces.geojson` (~180 KB)
-> - ลบไฟล์ซ้ำซ้อน/พิมพ์ผิดเดิม ได้แก่ `predictions/predictions_latest.csv` และ `src/data_collection/fetch_open_mateo_weater.py`
 
 ---
 
@@ -176,41 +180,33 @@ DASHBOARD_URL=
 
 ## 🚀 วิธีรัน (CLI Commands)
 
-### รันชุดทดสอบ (Tests)
+### รันชุดทดสอบทั้งหมด (Tests & Artifact Gate)
 
 ```bash
-pytest -v
+# รันชุดทดสอบทั้งหมดแบบ Offline 100%
+python -m pytest -v
+
+# ตรวจสอบขนาด Bundle ภายใต้ artifacts/ (ต้อง <= 15 MiB)
+python -c "from pathlib import Path; b=sum(p.stat().st_size for p in Path('artifacts').rglob('*') if p.is_file()); print(f'{b:,} bytes ({b/1048576:.2f} MiB)'); assert b <= 15*1024*1024"
 ```
 
-> ทดสอบแบบ Offline 100% ด้วย `tmp_path` fixtures และ artifacts ใน repo โดยไม่ต้องพึ่ง `data/raw/`
-
-### รันครั้งแรก (ดึงข้อมูลย้อนหลังสำหรับสร้างชุดข้อมูลฝึกสอน)
+### เทรน ประเมินผล และทำ Benchmark (`v2.0.0` Point & `v3.0.0` Probabilistic)
 
 ```bash
-# 1. ดึงข้อมูล PM2.5 ย้อนหลัง
-python src/data_collection/fetch_open_meteo.py
-
-# 2. ดึงข้อมูล Hotspot ย้อนหลัง
-python src/data_collection/fetch_nasa_firms.py
-
-# 3. รวมข้อมูล
-python src/data_collection/merge_raw_data.py
-```
-
-### เทรนและประเมินผลโมเดล (Train, Benchmark & Offline Backtest)
-
-```bash
-# รัน Benchmark เปรียบเทียบ Candidate A/B/C และ promote ผู้ชนะอัตโนมัติ (เมื่อผ่าน Promotion Gate)
+# เทรนและ Benchmark Point Models (Phase 2)
 python src/modeling/train_xgboost.py --mode benchmark --promote
 
-# หรือเทรนเฉพาะโหมด direct_residual โดยตรง
-python src/modeling/train_xgboost.py --mode direct_residual
-
-# รันประเมินผล bundle ปัจจุบัน (Horizon h=1 และ Rolling-Origin 2025 Backtest) → data/processed/backtest_metrics.json
+# ประเมินผล Point Rolling-Origin 2025 Backtest → data/processed/backtest_metrics.json
 python src/modeling/evaluate.py
+
+# เทรน 5 Multi-Quantile .ubj + Out-of-Fold Cal 2024 + แปลง Point .ubj + ตั้งค่า 40 ACI states
+python src/modeling/train_quantile.py --promote --init-aci-state
+
+# รัน Offline Probabilistic Ablation Benchmark (M0–M4) บน Test 2025 → data/processed/probabilistic_backtest_metrics.json
+python src/modeling/benchmark_probabilistic.py
 ```
 
-### รัน Daily Pipeline (ตามลำดับเดียวกับ GitHub Actions)
+### รัน Daily Pipeline (ลำดับ Causal เดียวกับ GitHub Actions)
 
 ```bash
 # 1. ดึงข้อมูลวันนี้ (Open-Meteo + NASA FIRMS + GeoJSON spatial join)
@@ -219,17 +215,17 @@ python app/fetch_daily.py
 # 2. ดึงพยากรณ์อากาศล่วงหน้า 7 วัน
 python src/data_collection/fetch_forecast.py
 
-# 3. สร้างพยากรณ์ PM2.5 แบบ Direct Multi-Horizon + คำนวณ TreeSHAP 24h Peak + บันทึก predictions_history.csv
+# 3. ประเมินผลพยากรณ์ที่ครบกำหนด & อัปเดต 40-state ACI (target_datetime <= now_th) ก่อนออกพยากรณ์ใหม่
+python app/evaluate_daily.py
+
+# 4. สร้างพยากรณ์ Point + CQR-ACI Bands + TreeSHAP 24h Peak + บันทึก predictions_history.csv
 python app/predict.py
 
-# 4. ตรวจสอบความสมบูรณ์ของผลพยากรณ์, TreeSHAP additivity และ history (exit 1 ทันทีหากพบค่าผิดปกติ)
+# 5. ตรวจสอบความสมบูรณ์ 3 จุด: 7d bands, history, TreeSHAP additivity & aci_state.json (exit 1 หากผิดพลาด)
 python app/sanity_check.py
 
-# 5. ส่งแจ้งเตือน / สรุปค่าฝุ่น 24 ชม. ข้างหน้า (เพิ่ม --daily-summary หรือ --dry-run ได้)
+# 6. ส่งแจ้งเตือน / สรุปความเสี่ยง 24 ชม. ข้างหน้า (เพิ่ม --dry-run หรือ --data-path <csv> ได้)
 python app/notify.py --daily-summary
-
-# 6. ประเมินผลพยากรณ์ย้อนหลังเทียบกับค่าตรวจวัดจริงล่าสุด → predictions/model_metrics.csv
-python app/evaluate_daily.py
 ```
 
 ### เปิด Dashboard
@@ -242,124 +238,122 @@ streamlit run app/main.py
 
 ---
 
-## 🤖 โมเดลและ Features (`v2.0.0` — Phase 2 Direct Multi-Horizon Residual)
+## 🤖 โมเดลและสถาปัตยกรรม (`v3.0.0` — Dual Point + Multi-Quantile CQR-ACI)
 
 | รายละเอียด | ค่า |
 |---|---|
-| Release Tag | `v2.0.0` (Phase 2 Model Upgrade) |
-| Model Type / Architecture | `direct_residual` — `direct_multi_horizon_residual_xgboost` |
-| Algorithm | `XGBRegressor` (XGBoost, `reg:absoluteerror`, `max_depth=5`, 5 Horizon-Bucket Models) |
-| Target Formulation | ทำนาย residual `PM2.5(t₀ + h) − Diurnal_Baseline(t₀, h)` แล้วรวมกลับ (clip `≥ 0`) |
-| Format & Size | Native JSON bundle (`artifacts/model_manifest.json` + 5 files ใน `artifacts/models/` — รวม `7,857,551` bytes / **`7.49 MiB`**, ไม่ใช้ `StandardScaler`) |
+| Release Tag | `v3.0.0` (Probabilistic Forecasting & Risk-Based Alerting) |
+| Model Type / Architecture | `direct_residual` — `direct_multi_horizon_residual_xgboost_cqr_aci` |
+| Point Models (5 Buckets) | `xgb_{bucket}.ubj` (`reg:absoluteerror`, แปลง lossless จาก `.json`, ค่าความต่าง `< 1e-5`) — คง `Predicted_PM25` & `TreeSHAP` เดิม 100% |
+| Multi-Quantile Models (5 Buckets) | `xgb_q_{bucket}.ubj` (`reg:quantileerror`, $\tau \in \{0.05, 0.25, 0.50, 0.75, 0.95\}$, `max_depth=4`) เทรนเฉพาะ `Train 2023` ด้วย 4-Fold Blocked Temporal CV (7-day purge gap) |
+| Conformal & Online Adaptation | Asymmetric CQR บน `Cal 2024` (4-Fold OOF Blocked CV หา $(\lambda_b, \gamma_b)$) + Causal Hotspot Volatility $\hat{\sigma}_{p,t_0,b}$ + 40-State Delayed-Feedback ACI (`predictions/aci_state.json`) |
+| Format & Size Gate | Universal Binary JSON (`.ubj`) + JSON Calibration (`artifacts/` รวม 13 ไฟล์ = **`11,875,434` bytes / `11.33 MiB`**, ผ่านเกณฑ์ `<= 15.00 MiB`) |
 | จำนวน Features | `59` leak-free `DIRECT_FEATURES` (`artifacts/feature_list.json` / `src/preprocessing/build_features.py`) |
-| Horizon Buckets | `h1_6` (`1–6h`), `h7_24` (`7–24h`), `h25_48` (`25–48h`), `h49_72` (`49–72h`), `h73_168` (`73–168h`) |
-| Horizon & Timezone | 7 วัน (`168` ชั่วโมง) · `Asia/Bangkok` (`ICT`) |
+| Horizon Buckets & Timezone | `h1_6` (`1–6h`), `h7_24` (`7–24h`), `h25_48` (`25–48h`), `h49_72` (`49–72h`), `h73_168` (`73–168h`) · `Asia/Bangkok` (`ICT`) |
 
-### Feature Groups (59 Leak-Free Direct Features)
+> 📐 รายละเอียดสมการทางคณิตศาสตร์และข้อพิสูจน์ Zero-Leakage อ่านเพิ่มเติมได้ที่ [MATH_SPEC.md](MATH_SPEC.md) และ [docs/audit_summary.md](docs/audit_summary.md)
 
-- **Observed Origin State & Baselines (`18`)** — `diurnal_baseline_pm25`, `origin_pm25`, `origin_pm25_minus_diurnal`, rolling stats ของค่าฝุ่น observed (`6h, 24h, 72h, 168h`), origin deltas (`1h, 6h, 24h`), และความแตกต่างเทียบ `roll24h` / `roll168h` / `province_target_enc` (ใช้เฉพาะข้อมูล observed `<= t₀` ป้องกัน target leakage 100%)
+<details>
+<summary><b>กลุ่ม Features ทั้ง 59 ตัว (59 Leak-Free Direct Features)</b></summary>
+
+- **Observed Origin State & Baselines (`18`)** — `diurnal_baseline_pm25`, `origin_pm25`, `origin_pm25_minus_diurnal`, rolling stats ของค่าฝุ่น observed (`6h, 24h, 72h, 168h`), origin deltas (`1h, 6h, 24h`), และความแตกต่างเทียบ `roll24h` / `roll168h` / `province_target_enc` (ใช้เฉพาะข้อมูล observed `<= t₀`)
 - **Horizon (`2`)** — `horizon_h`, `horizon_days`
-- **Target-Time Meteorology & 24h Weather Rolling (`12`)** — อุตุนิยมวิทยา ณ `t₀ + h` (`temperature_2m`, `relative_humidity_2m`, `precipitation_log`, `surface_pressure`, `wind_speed_10m`, `wind_dir_sin`, `wind_dir_cos`, `temp_x_humidity`) และค่า rolling 24h (`precip_roll_sum_24h_log`, `wind_roll_mean_24h`, `temp_roll_mean_24h`, `humidity_roll_mean_24h`)
+- **Target-Time Meteorology & 24h Weather Rolling (`12`)** — อุตุนิยมวิทยา ณ `t₀ + h` (`temperature_2m`, `relative_humidity_2m`, `precipitation_log`, `surface_pressure`, `wind_speed_10m`, `wind_dir_sin`, `wind_dir_cos`, `temp_x_humidity`) และค่า rolling 24h
 - **Meteorology Deltas (`8`)** — การเปลี่ยนแปลงสภาพอากาศเทียบเวลาเริ่มต้น `t₀` (`*_delta_from_origin`) และเทียบเวลาฐาน Diurnal (`*_delta_from_diurnal`)
 - **Calendar & Spatial Encoding (`11`)** — `hour`/`month`/`day`/`dayofyear` (`sin`+`cos`), `is_haze_season` (`MODEL_HAZE_MONTHS = [3, 4]`), `province_label`, `province_target_enc`
 - **Fire / Hotspot (`8`)** — `hotspot_log`, `frp_sum_log`, `frp_mean_log`, interactions (`hotspot_x_haze`, `frp_x_haze`, `wind_x_hotspot`), และยอดสะสม 72h ณ เวลาเริ่มต้น (`origin_hotspot_roll_sum_72h`, `origin_frp_roll_sum_72h`)
-
----
-
-## 📊 การประเมินผลโมเดล (Phase 2 Benchmark & 2025 Backtest)
-
-ผลประเมินทั้งหมดด้านล่างสร้างขึ้นจากสคริปต์ `python src/modeling/evaluate.py` (และ `train_xgboost.py --mode benchmark --promote`) บนชุดข้อมูล `data/processed/openmeteo_firms_merged.csv` (Train ≤ `2024-06-30`, Validation `2024-07-01`–`2024-12-31`, Test `2025`) และบันทึกไว้ใน `data/processed/backtest_metrics.json`
-
-### 1. Phase 2 Architecture Benchmark — Rolling-Origin 2025 Backtest (`2,864` Trajectories)
-
-ทดสอบ Rolling-Origin ณ เวลา `00:00` ของทุกวันในปี 2025 (`2025-01-01` ถึง `2025-12-24` = `358` จุดเริ่มต้น × `8` จังหวัด = **`2,864` trajectories**, พยากรณ์ `168` ชั่วโมง) โดยฝึกสอนทุก Candidate เฉพาะบน Train/Val (zero test leakage) ใช้ค่าเฉลี่ย hotspot ย้อนหลัง 3 วัน (`[t0_date - 3d, t0_date]`) เป็น proxy สำหรับวันในอนาคตตรงตาม `app/predict.py` และใช้อุตุนิยมวิทยาจริงตลอดช่วงพยากรณ์
-
-| โมเดล (Model) | Day 1 (`1–24h`) MAE / RMSE / R² | Day 3 (`49–72h`) MAE / RMSE / R² | Day 7 (`145–168h`) MAE / RMSE / R² | Mean MAE | Artifact Size | Promotion Gate |
-|---|---:|---:|---:|---:|---:|:---:|
-| `Persistence Baseline` | 6.622 / 9.561 / 0.5434 | 9.044 / 12.686 / 0.1953 | 10.050 / 14.128 / 0.0006 | 8.572 | - | - |
-| `Diurnal Persistence` | 5.896 / 8.708 / 0.6212 | 7.501 / 10.984 / 0.3968 | 8.507 / 12.560 / 0.2102 | 7.301 | - | - |
-| Candidate A (`recursive`) | 4.573 / 7.031 / 0.7531 | 6.941 / 10.577 / 0.4406 | 7.867 / 11.977 / 0.2818 | 6.460 | 3.71 MiB | PASS |
-| Candidate B (`residual_recursive`) | 4.754 / 7.478 / 0.7207 | 6.683 / 10.183 / 0.4815 | 7.249 / 11.271 / 0.3640 | 6.229 | 5.75 MiB | PASS |
-| **Candidate C (`direct_residual`, Winner)** | **4.300 / 6.586 / 0.7833** | **6.214 / 9.410 / 0.5572** | **6.680 / 10.359 / 0.4628** | **5.731** | **7.49 MiB** | **PASS** |
-
-> **ผลลัพธ์ Promotion Gate (`direct_residual` Winner)**:
-> - ชนะ `Diurnal Persistence` MAE **ครบทุกช่วงเวลา**: Day 1 ดีขึ้น `-1.596 µg/m³` (`-27.1%`), Day 3 ดีขึ้น `-1.287 µg/m³` (`-17.2%`), Day 7 ดีขึ้น `-1.827 µg/m³` (`-21.5%`) และชนะ `Persistence` ถึง `31%–35%`
-> - ขนาด Artifacts รวม **`7.49 MiB`** (`7,857,551` bytes) ผ่านเกณฑ์ `<= 15 MiB` อย่างสบาย
-> - ตรวจสอบ Vectorized vs Single-Trajectory Parity (`Chiang Mai @ 2025-03-15 00:00`, 168 steps): `max_feature_abs_diff = 1.819e-12`, `max_prediction_abs_diff = 0.0`
-
----
-
-### 2. รายละเอียดผล Backtest ของ Production Model (`direct_residual` vs Baselines — Test 2025)
-
-| Horizon | ช่วงประเมิน (Slice) | Samples | โมเดล (Model) | MAE (µg/m³) | RMSE (µg/m³) | R² |
-|---|---|---:|---|---:|---:|---:|
-| **Day 1** | Daily window (`1–24h`) | 68,736 | **`XGBoost (Direct Multi-Horizon)`** | **4.300** | **6.586** | **0.7833** |
-| **Day 1** | Daily window (`1–24h`) | 68,736 | `Persistence Baseline` | 6.622 | 9.561 | 0.5434 |
-| **Day 1** | Daily window (`1–24h`) | 68,736 | `24h Diurnal Persistence` | 5.896 | 8.708 | 0.6212 |
-| **Day 1** | Exact horizon (`24h`) | 2,864 | **`XGBoost (Direct Multi-Horizon)`** | **5.710** | **8.434** | **0.6561** |
-| **Day 1** | Exact horizon (`24h`) | 2,864 | `Persistence / Diurnal Persistence` | 6.455 | 9.271 | 0.5845 |
-| **Day 3** | Daily window (`49–72h`) | 68,736 | **`XGBoost (Direct Multi-Horizon)`** | **6.214** | **9.410** | **0.5572** |
-| **Day 3** | Daily window (`49–72h`) | 68,736 | `Persistence Baseline` | 9.044 | 12.686 | 0.1953 |
-| **Day 3** | Daily window (`49–72h`) | 68,736 | `24h Diurnal Persistence` | 7.501 | 10.984 | 0.3968 |
-| **Day 3** | Exact horizon (`72h`) | 2,864 | **`XGBoost (Direct Multi-Horizon)`** | **6.739** | **10.122** | **0.5044** |
-| **Day 3** | Exact horizon (`72h`) | 2,864 | `Persistence / Diurnal Persistence` | 8.255 | 11.908 | 0.3140 |
-| **Day 7** | Daily window (`145–168h`) | 68,736 | **`XGBoost (Direct Multi-Horizon)`** | **6.680** | **10.359** | **0.4628** |
-| **Day 7** | Daily window (`145–168h`) | 68,736 | `Persistence Baseline` | 10.050 | 14.128 | 0.0006 |
-| **Day 7** | Daily window (`145–168h`) | 68,736 | `24h Diurnal Persistence` | 8.507 | 12.560 | 0.2102 |
-| **Day 7** | Exact horizon (`168h`) | 2,864 | **`XGBoost (Direct Multi-Horizon)`** | **7.306** | **11.189** | **0.3931** |
-| **Day 7** | Exact horizon (`168h`) | 2,864 | `Persistence / Diurnal Persistence` | 9.231 | 13.237 | 0.1506 |
-
-*(หมายเหตุ: ที่ชั่วโมงพหุคูณของ 24h คือ `24h`, `72h`, `168h` ค่า Persistence และ 24h Diurnal Persistence เท่ากันพอดีเพราะอ้างอิงค่า PM2.5 ณ เวลา `t₀` เดียวกัน)*
-
-<details>
-<summary><b>สรุปผลการฝึกสอนราย Horizon Bucket (Validation Split 2024-07-01 – 2024-12-31)</b></summary>
-
-| Bucket | Horizons | Train Rows | Val Rows | Best Iteration | Val MAE (µg/m³) | Val Diurnal MAE | Val RMSE (µg/m³) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| `h1_6` | `1–6h` | 102,336 | 8,496 | 498 | 1.512 | 3.797 | 2.419 |
-| `h7_24` | `7–24h` | 170,560 | 25,488 | 318 | 3.016 | 3.550 | 4.093 |
-| `h25_48` | `25–48h` | 204,672 | 33,984 | 334 | 3.452 | 4.318 | 4.717 |
-| `h49_72` | `49–72h` | 204,672 | 33,984 | 431 | 3.696 | 4.726 | 5.067 |
-| `h73_168` | `73–168h` | 409,344 | 135,936 | 499 | 3.824 | 5.163 | 5.232 |
 
 </details>
 
 ---
 
-### 3. การประเมินผล Horizon `h=1` (1-Step Evaluation)
+## 📊 ผลประเมิน Probabilistic Benchmark (`v3.0.0` Ablation: `M0`–`M4` บน Online Test 2025)
 
-ใช้โมเดล bucket `h1_6` (`horizon_h = 1`) จาก `artifacts/models/xgb_h1_6.json` ประเมินค่าพยากรณ์ 1 ชั่วโมงถัดไป:
+ประเมินแบบ Strict Chronological Zero-Leakage (`Train: 2023` → `Cal: 2024` → `Online Test: 2025`, `358` daily origins × `8` provinces × `168h` = **`481,152` forecast points**) โดยใช้ `province_mean_map_2023` แยกต่างหากและ Cold-Start ACI ณ `2025-01-01` จากสคริปต์ `python src/modeling/benchmark_probabilistic.py` (บันทึกใน `data/processed/probabilistic_backtest_metrics.json`):
 
-| ขอบเขต (Scope) | ชุดข้อมูล (Split) | จำนวนตัวอย่าง (Samples) | MAE (µg/m³) | RMSE (µg/m³) | R² | MAPE (%) |
-|---|---|---:|---:|---:|---:|---:|
-| **All 8 Provinces** | Train | 103,672 | 1.211 | 2.363 | 0.9684 | 9.00% |
-| **All 8 Provinces** | Validation | 35,328 | 1.011 | 1.577 | 0.9558 | 11.58% |
-| **All 8 Provinces** | **Test 2025** | **70,080** | **1.608** | **2.937** | **0.9564** | **14.71%** |
-| **Chiang Mai Only** | Train | 12,959 | 1.502 | 2.482 | 0.9605 | 8.82% |
-| **Chiang Mai Only** | Validation | 4,416 | 1.592 | 2.342 | 0.9548 | 10.53% |
-| **Chiang Mai Only** | **Test 2025** | **8,760** | **2.265** | **3.661** | **0.9424** | **12.98%** |
+### 1. เปรียบเทียบภาพรวม 5 วิธี (`Overall`, `n = 481,152`) + Paired Wilcoxon Signed-Rank Test
+
+| Model | Method | PICP 90% | PICP 50% | MPIW 90% (µg/m³) | Winkler 90% (↓ ดีกว่า) | Avg Pinball | Wilcoxon `p_holm` (`M4` vs Baseline) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `M0` | Parametric Gaussian (Point + Cal std) | 85.09% | 56.08% | 20.88 | 44.96 | 2.109 | `4.09e-43` |
+| `M1` | Homoscedastic Split Conformal | 84.93% | 44.66% | 20.82 | 45.00 | 2.109 | `3.00e-43` |
+| `M2` | Static Asymmetric CQR | 84.54% | 45.21% | 21.02 | 36.61 | **1.960** | `0.0279` |
+| `M3` | Asymmetric CQR + Delayed ACI | **88.93%** | 61.72% | 24.06 | 36.11 | 1.994 | `3.69e-16` |
+| **`M4`** | **Proposed: CQR + Delayed ACI + Hotspot Vol** | **88.83%** | **60.90%** | **24.29** | **35.43** | **1.979** | **Proposed (`p_holm < 0.05` vs all)** |
+
+### 2. ประสิทธิภาพแยกตามเกณฑ์ฝุ่นไทย & ฤดูกาล (Thailand Regimes & Seasonal Shift)
+
+| Slice (กลุ่มข้อมูลจริงปี 2025) | Samples | `M0` PICP 90% / Winkler | `M2` PICP 90% / Winkler | **`M4` PICP 90% / Winkler** | `M4` Upper Miss (เทียบ `M0`) |
+|---|---:|---:|---:|---:|---:|
+| **Normal (`< 37.5 µg/m³`)** | 439,367 | 89.57% / 31.73 | 86.44% / 27.84 | **90.51% / 27.79** | **3.45%** (`4.20%`) |
+| **Moderate (`37.5–75.0 µg/m³`)** | 38,642 | 40.45% / 145.48 | 67.54% / 103.24 | **74.21% / 93.36** | **25.15%** (`53.25%`) |
+| **Unhealthy (`> 75.0 µg/m³`)** | 3,143 | 6.87% / 659.60 | 27.27% / 443.35 | **32.90% / 391.08** | **67.10%** (`92.14%`) |
+| **Burning Season (`Jan–Apr 2025`)** | 157,192 | 66.08% / 85.55 | 78.00% / 64.81 | **82.49% / 61.72** | `p_holm <= 1.27e-05` vs `M0`–`M3` |
+| **Non-Burning (`May–Dec 2025`)** | 323,960 | 94.31% / 25.27 | 87.71% / 22.92 | **91.90% / 22.67** | ช่วงอากาศสะอาดแคบลง (`18.20` vs `20.11`) |
+
+### 3. Cost-Sensitive 24h Peak Alerting (`2,864` Origin-Province Events)
+
+| Threshold (`T`) | Positives | Trigger | Recall | Precision | F1 | Expected Cost (`κ=5`) | Expected Cost (`κ=10`) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| `>= 37.5 µg/m³` | 609 / 2,864 | Point (`Predicted_PM25`) | 65.7% | **92.2%** | 0.767 | 0.377 | 0.742 |
+| `>= 37.5 µg/m³` | 609 / 2,864 | Median (`p50`) | 66.2% | **92.4%** | 0.771 | 0.371 | 0.731 |
+| **`>= 37.5 µg/m³`** | 609 / 2,864 | **`M4_ci90_upper` (Watch/Confirmed)** | **95.6%** | 58.4% | 0.725 | **0.192** | **0.239** |
+| `>= 75.0 µg/m³` | 74 / 2,864 | Point (`Predicted_PM25`) | 39.2% | **69.0%** | 0.500 | 0.083 | 0.162 |
+| `>= 75.0 µg/m³` | 74 / 2,864 | Median (`p50`) | 37.8% | 66.7% | 0.483 | 0.085 | 0.166 |
+| **`>= 75.0 µg/m³`** | 74 / 2,864 | **`M4_ci90_upper` (Watch/Confirmed)** | **83.8%** | 37.3% | 0.517 | **0.057** | **0.078** |
+
+> **ข้อค้นพบสำคัญ:** การใช้ Conformal `ci90_upper` (`M4`) เพิ่มโอกาสตรวจจับเหตุการณ์ฝุ่นพุ่งเกินเกณฑ์ 24 ชม. จาก **`65.7% → 95.6%`** (ที่ `37.5 µg/m³`) และ **`39.2% → 83.8%`** (ที่ `75.0 µg/m³`) พร้อมลด Expected Public-Health Cost ที่ `κ=10` ลง **`67.8%`** และ **`51.9%`** ตามลำดับ
 
 ---
 
-### 4. Live Operational Benchmark (การเปรียบเทียบกับ Open-Meteo AQ Forecast)
+## 📈 ผลประเมิน Point Model (Phase 2 Benchmark & 2025 Backtest)
 
-นอกจากการทำ Backtest บนข้อมูลปี 2025 ระบบยังติดตามความแม่นยำในการปฏิบัติงานจริงรายวันผ่าน 3 ส่วนประกอบ:
+ผลประเมินด้านล่างสร้างจาก `python src/modeling/evaluate.py` (บันทึกใน `data/processed/backtest_metrics.json`) สำหรับ **Point Forecast Backbone (`direct_residual`)** ซึ่งยังคงผลลัพธ์เดิม 100% หลังแปลงโมเดลจาก `.json` → `.ubj`:
 
-1. **`predictions/predictions_history.csv`** (สร้างโดย `app/predict.py`): บันทึกค่าพยากรณ์แบบ long-format ณ Horizons `[1, 6, 12, 24, 48, 72, 120, 168]` ชั่วโมง พร้อมเก็บค่า **Persistence (`persistence_pred`)** และ **Open-Meteo Air Quality Forecast (`openmeteo_aq_pred`)** ณ เวลาที่ออกพยากรณ์ไว้เปรียบเทียบ
-2. **`app/evaluate_daily.py`**: เมื่อเวลาผ่านไปและมีค่า PM2.5 จริงเข้ามาใน `data/processed/dashboard_data.csv` (`is_predicted == False`) สคริปต์จะจับคู่ตาม `['Province', 'target_datetime']` แล้วคำนวณ `mae_xgb`, `rmse_xgb`, `bias_xgb`, `mae_persistence`, `rmse_persistence`, `mae_openmeteo`, `rmse_openmeteo` แยกตามวันที่และ `horizon_h`
-3. **`predictions/model_metrics.csv`**: บันทึกผลประเมินแบบ idempotent เพื่อนำไปแสดงกราฟเปรียบเทียบราย Horizon, แนวโน้ม MAE รายวัน และตารางความคลาดเคลื่อนรายจังหวัดในแท็บ **📈 Model Performance** บน Streamlit Dashboard
+### 1. Phase 2 Architecture Benchmark — Rolling-Origin 2025 Backtest (`2,864` Trajectories)
 
-> **เหตุผลที่เปรียบเทียบ Open-Meteo AQ Forecast แบบ Live**:
-> Open-Meteo Previous Runs API เก็บข้อมูลย้อนหลังเฉพาะ **พยากรณ์อุตุนิยมวิทยา (Weather Forecast)** เท่านั้น ไม่ได้จัดเก็บ archive ของพยากรณ์คุณภาพอากาศ (**Air Quality / PM2.5 Forecast**) หลายวันล่วงหน้าสำหรับปี 2025 จึงไม่สามารถจำลองผล Open-Meteo AQ ย้อนหลังปี 2025 ได้โดยตรง ระบบจึงบันทึก `openmeteo_aq_pred` ณ เวลารันจริงทุกวันเพื่อประเมินเทียบกันแบบ Live อย่างโปร่งใส
+| โมเดล (Model) | Day 1 (`1–24h`) MAE / RMSE / R² | Day 3 (`49–72h`) MAE / RMSE / R² | Day 7 (`145–168h`) MAE / RMSE / R² | Mean MAE | Size | Promotion Gate |
+|---|---:|---:|---:|---:|---:|:---:|
+| `Persistence Baseline` | 6.622 / 9.561 / 0.5434 | 9.044 / 12.686 / 0.1953 | 10.050 / 14.128 / 0.0006 | 8.572 | - | - |
+| `Diurnal Persistence` | 5.896 / 8.708 / 0.6212 | 7.501 / 10.984 / 0.3968 | 8.507 / 12.560 / 0.2102 | 7.301 | - | - |
+| Candidate A (`recursive`) | 4.573 / 7.031 / 0.7531 | 6.941 / 10.577 / 0.4406 | 7.867 / 11.977 / 0.2818 | 6.460 | 3.71 MiB | PASS |
+| Candidate B (`residual_recursive`) | 4.754 / 7.478 / 0.7207 | 6.683 / 10.183 / 0.4815 | 7.249 / 11.271 / 0.3640 | 6.229 | 5.75 MiB | PASS |
+| **Candidate C (`direct_residual`, Winner)** | **4.300 / 6.586 / 0.7833** | **6.214 / 9.410 / 0.5572** | **6.680 / 10.359 / 0.4628** | **5.731** | **11.33 MiB (v3 total)** | **PASS** |
+
+<details>
+<summary><b>รายละเอียด Point Model ราย Window, Horizon Bucket และ 1-Step Evaluation (Test 2025)</b></summary>
+
+| Horizon | ช่วงประเมิน (Slice) | Samples | โมเดล (Model) | MAE (µg/m³) | RMSE (µg/m³) | R² |
+|---|---|---:|---|---:|---:|---:|
+| **Day 1** | Daily window (`1–24h`) | 68,736 | **`XGBoost (Direct Multi-Horizon)`** | **4.300** | **6.586** | **0.7833** |
+| **Day 1** | Exact horizon (`24h`) | 2,864 | **`XGBoost (Direct Multi-Horizon)`** | **5.710** | **8.434** | **0.6561** |
+| **Day 3** | Daily window (`49–72h`) | 68,736 | **`XGBoost (Direct Multi-Horizon)`** | **6.214** | **9.410** | **0.5572** |
+| **Day 3** | Exact horizon (`72h`) | 2,864 | **`XGBoost (Direct Multi-Horizon)`** | **6.739** | **10.122** | **0.5044** |
+| **Day 7** | Daily window (`145–168h`) | 68,736 | **`XGBoost (Direct Multi-Horizon)`** | **6.680** | **10.359** | **0.4628** |
+| **Day 7** | Exact horizon (`168h`) | 2,864 | **`XGBoost (Direct Multi-Horizon)`** | **7.306** | **11.189** | **0.3931** |
+
+- **Horizon `h=1` (`xgb_h1_6.ubj`) — All 8 Provinces Test 2025 (`70,080` rows):** MAE **`1.608`**, RMSE **`2.937`**, R² **`0.9564`**, MAPE **`14.71%`** (`Chiang Mai Only`: MAE `2.265`, RMSE `3.661`, R² `0.9424`).
+- **Live Operational Benchmark:** `app/evaluate_daily.py` เปรียบเทียบค่าจริงรายวันกับ `XGBoost`, `Persistence` และ `Open-Meteo AQ Forecast` (`openmeteo_aq_pred` ที่บันทึก ณ เวลาออกพยากรณ์) พร้อมคำนวณ `picp_90`, `picp_50`, `mpiw_90` และ `winkler_90` ลงใน `predictions/model_metrics.csv`
+
+</details>
 
 ---
 
-## 🆕 Phase 1 → Phase 2 Changelog (`v2.0.0`)
+## 🆕 Changelog (`v2.0.0` → `v3.0.0`)
 
-- **Model Architecture Upgrade**: เปลี่ยนจากโมเดล Phase 1 (`xgb_pm25.json` แบบ recursive 1-step ที่เคยเทรนเฉพาะจังหวัดเชียงใหม่เพราะ indentation bug ใน `modeling.ipynb`) เป็น **8-Province Direct Multi-Horizon Residual XGBoost (`direct_residual`)** 5 horizon buckets (`59` leak-free `DIRECT_FEATURES`, `artifacts/model_manifest.json`, ขนาดรวม `7.49 MiB`)
-- **Eliminated Recursive Drift**: ลด Test 2025 Window MAE จาก Phase 1 (`7.043 / 9.265 / 9.095 µg/m³` สำหรับ Day 1 / Day 3 / Day 7) ลงเหลือ **`4.300 / 6.214 / 6.680 µg/m³`** (`-38.9% / -32.9% / -26.6%`) และเอาชนะ `Diurnal Persistence` ได้ครบทุกช่วงเวลา
-- **Fixed `notebooks/modeling.ipynb`**: แก้ไข indentation bug ใน Cell 1 ที่เคย `return` ตั้งแต่จังหวัดแรก ให้ประมวลผลครบทั้ง 8 จังหวัดสอดคล้องกับ `src/preprocessing/build_features.py`
-- **Pipeline & Dashboard `v2.0.0`**: อัปเกรด `app/predict.py`, `app/sanity_check.py`, `app/components.py` และ `app/main.py` ให้รองรับ bundle manifest, TreeSHAP residual additivity (`diurnal_baseline + expected_value + sum(shap)`), กราฟ Feature Importance เฉลี่ยข้ามทุก horizon buckets และแสดงผลเฉพาะโมเดล Phase 2 บน Dashboard
+- **Probabilistic Engine & Dual `.ubj` Bundle:** เพิ่ม `src/modeling/conformal.py` และ `src/modeling/train_quantile.py`, แปลง 5 Point models เป็น `.ubj` (lossless `< 1e-5`) ร่วมกับ 5 Multi-Quantile models (`reg:quantileerror`) และ `conformal_calibration.json` ภายใต้ขนาดรวม **`11.33 MiB`** (`<= 15 MiB` gate)
+- **Strict Chronological Ablation (`M0`–`M4`):** เพิ่ม `src/modeling/benchmark_probabilistic.py` พิสูจน์ความเหนือกว่าของ `M4` บน Test 2025 (`481,152` points, Wilcoxon `p_holm < 0.05` ทั้งภาพรวมและฤดูเผา)
+- **Causal Production Pipeline Reordering:** ย้าย `evaluate_daily.py` มารัน **ก่อน** `predict.py` ใน `.github/workflows/daily_fetch.yml`, รองรับ Union actuals จาก `data/raw/openmeteo_all_provinces.csv` (`Datetime < cutoff_now`), อัปเดต `predictions/aci_state.json` เฉพาะ Error ที่ครบกำหนดแล้ว และเพิ่ม 3-point validation ใน `app/sanity_check.py`
+- **Dashboard Fan Charts & Risk Alerting:** เปลี่ยนกราฟพยากรณ์ 7 วันจาก `±15%` เป็น **50%/90% Fan Chart** รอบ `pm25_p50` (Light & Dark mode), เพิ่ม Risk Badges บน Tab 0/Tab 1 และ Calibration/ACI views ใน Tab 5, และอัปเกรด `app/notify.py` เป็น **Two-Tier Conformal Risk Alerting** (`Watch` / `Confirmed` พร้อม display-only $P(\text{PM2.5} > T)$)
+- **CI Hardening & Test Expansion:** เพิ่มชุดทดสอบครบ 9 ไฟล์ครอบคลุม CQR/ACI, Size Gate, E2E Pipeline, Workflow Order, 5 Risk Tiers, v3 Fan Chart และ Streamlit `AppTest` พร้อมเพิ่ม `python app/sanity_check.py` ใน `.github/workflows/ci.yml`
+
+<details>
+<summary><b>ประวัติ Phase 1 → Phase 2 Changelog (v2.0.0)</b></summary>
+
+- อัปเกรดจาก Phase 1 recursive 1-step (`xgb_pm25.json`) เป็น 8-Province Direct Multi-Horizon Residual XGBoost (`direct_residual`, `59` leak-free features) ลด Test 2025 Window MAE จาก `7.043 / 9.265 / 9.095` ลงเหลือ `4.300 / 6.214 / 6.680 µg/m³`
+- แก้ indentation bug ใน `notebooks/modeling.ipynb` และแทนที่ GADM Shapefile (`~102 MB`) ด้วย `data/geo/northern_8_provinces.geojson` (`~180 KB`)
+
+</details>
 
 ---
 
@@ -370,12 +364,12 @@ streamlit run app/main.py
 Pipeline รันอัตโนมัติทุกวัน **06:23 น. เวลาไทย (`23:23 UTC`)** เพื่อเลี่ยงคิวหนาแน่นช่วง `00:00 UTC` (หรือกดรันด้วยตนเองที่ **Actions → Daily PM2.5 Data Fetch → Run workflow**):
 
 ```text
-fetch_daily.py + fetch_forecast.py → predict.py → sanity_check.py → notify.py --daily-summary → evaluate_daily.py → commit data/ & predictions/
+fetch_daily.py → fetch_forecast.py → evaluate_daily.py (Causal ACI Update) → predict.py → sanity_check.py → notify.py --daily-summary → commit data/ & predictions/
 ```
 
 ### 2. Continuous Integration (`.github/workflows/ci.yml`)
 
-รันอัตโนมัติเมื่อมีการ `push` หรือ `pull_request` ไปยัง branch `main` บน Python `3.11` เพื่อติดตั้ง `requirements.txt` + `requirements-dev.txt` และรัน `pytest -v`
+รันอัตโนมัติเมื่อมีการ `push` หรือ `pull_request` ไปยัง branch `main` บน Python `3.11` เพื่อติดตั้ง `requirements.txt` + `requirements-dev.txt`, รัน `pytest -v` ครบทั้ง 9 suites และตรวจสอบ `python app/sanity_check.py`
 
 ### ตั้งค่า GitHub Actions Secrets
 
@@ -386,7 +380,7 @@ fetch_daily.py + fetch_forecast.py → predict.py → sanity_check.py → notify
 | `MAP_KEY` | จำเป็น (สำหรับ FIRMS) | NASA FIRMS API Key สำหรับดึงจุดความร้อนรายวัน |
 | `TELEGRAM_BOT_TOKEN` | ทางเลือก | Token ของ Telegram Bot จาก `@BotFather` (ใช้คู่กับ `TELEGRAM_CHAT_ID`) |
 | `TELEGRAM_CHAT_ID` | ทางเลือก | Chat ID หรือ Group ID ปลายทางบน Telegram |
-| `LINE_CHANNEL_ACCESS_TOKEN` | ทางเลือก | Channel Access Token ของ LINE Messaging API (ใช้แทน LINE Notify ที่ปิดบริการ) |
+| `LINE_CHANNEL_ACCESS_TOKEN` | ทางเลือก | Channel Access Token ของ LINE Messaging API |
 | `LINE_TO_ID` | ทางเลือก | LINE User ID / Group ID สำหรับส่งแบบ Push (หากว่างไว้ จะส่งแบบ Broadcast) |
 | `DASHBOARD_URL` | ทางเลือก | URL ของ Streamlit Dashboard ที่ Deploy แล้ว สำหรับแนบลิงก์ในข้อความแจ้งเตือน |
 
@@ -415,9 +409,9 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 
 ---
 
-## 📊 ระดับ PM2.5 (มาตรฐานไทย)
+## 📊 ระดับ PM2.5 และการแจ้งเตือนความเสี่ยงสองระดับ (`app/notify.py`)
 
-| ระดับ | ค่า (µg/m³) | ความหมาย |
+| ระดับ (Dashboard / AQI ไทย) | ค่า (µg/m³) | ความหมาย |
 |---|---|---|
 | 🟢 ดีมาก | 0 – 25 | ทำกิจกรรมกลางแจ้งได้ตามปกติ |
 | 🟡 ดี | 26 – 37 | อากาศดี ไม่มีผลต่อสุขภาพ |
@@ -425,14 +419,24 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 | 🔴 เริ่มมีผลต่อสุขภาพ | 51 – 90 | ทุกคนควรลดกิจกรรมกลางแจ้ง |
 | 🟣 มีผลต่อสุขภาพ | > 90 | หยุดทุกกิจกรรมกลางแจ้ง สวมหน้ากาก N95 |
 
-> ระบบแจ้งเตือนอัตโนมัติ (`app/notify.py`) ในโหมด `🚨 แจ้งเตือน` จะเน้นเตือนจังหวัดที่ค่าพยากรณ์ 24 ชม. ข้างหน้าเกิน **50 µg/m³** (`🟠 เริ่มมีผลต่อสุขภาพ`) และยกระดับเป็น **`🔴 มีผลต่อสุขภาพ`** เมื่อเกิน **75 µg/m³** โดยใน GitHub Actions เปิดใช้งาน `--daily-summary` (`🌤️ สรุปพยากรณ์รายวัน`) เพื่อส่งสรุปอันดับทั้ง 8 จังหวัดให้ทุกเช้าแม้วันที่ค่าฝุ่นปกติ (ปรับเกณฑ์ได้ผ่าน `NOTIFY_THRESHOLD`)
+### เกณฑ์ Two-Tier Conformal Risk Alerting (24h Window Peak)
+
+| Priority | Tier | เงื่อนไข (`24h Peak`) | รูปแบบการแจ้งเตือน |
+|---:|---|---|---|
+| 1 | `CONFIRMED_RED` | `max(p50) >= 75.0` | 🔴 `[Confirmed]` อันตราย (พร้อมแสดง `โอกาส >75` แบบ display-only) |
+| 2 | `WATCH_RED` | `max(p50) < 75.0` และ `max(ci90_upper) >= 75.0` | ⚠️🔴 `[Watch]` เฝ้าระวังความเสี่ยงแตะระดับอันตราย (`>= 75.0`) |
+| 3 | `CONFIRMED_ORANGE` | `max(p50) >= 37.5` | 🟠 `[Confirmed]` เริ่มมีผลกระทบ (พร้อมแสดง `โอกาส >37.5` แบบ display-only) |
+| 4 | `WATCH_ORANGE` | `max(p50) < 37.5` และ `max(ci90_upper) >= 37.5` | ⚠️🟠 `[Watch]` เฝ้าระวังความเสี่ยงเกินเกณฑ์มาตรฐาน (`>= 37.5`) |
+| 5 | `NORMAL` | `max(ci90_upper) < 37.5` | 🟢/🟡 ปกติ (ส่งเฉพาะเมื่อเปิด `--daily-summary`) |
+
+> สามารถปรับเกณฑ์ Orange ผ่าน `NOTIFY_THRESHOLD` ได้ และยังคงรองรับ legacy fallback (`> 50 µg/m³`) หากอ่านไฟล์ CSV รุ่นเก่าที่ไม่มีคอลัมน์ความน่าจะเป็น
 
 ---
 
 ## 🛠️ Tech Stack
 
-- **ML & Explainability** — XGBoost (Native JSON), scikit-learn, SHAP
-- **Dashboard** — Streamlit, Plotly
+- **ML, Conformal & Explainability** — XGBoost (`.ubj` Point + Multi-Quantile `reg:quantileerror`), scikit-learn, SciPy, SHAP
+- **Dashboard** — Streamlit, Plotly (50%/90% Fan Charts)
 - **Data & Geospatial** — pandas, numpy, geopandas, shapely
 - **Testing & Automation** — pytest, GitHub Actions, Telegram Bot API, LINE Messaging API
 - **APIs** — NASA FIRMS, Open-Meteo

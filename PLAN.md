@@ -657,22 +657,37 @@ Then update `PROGRESS.md` and create local commit `feat(ui,notify): add CQR-ACI 
 
 ---
 
-### Phase 6 — Full Test Suite Expansion, E2E Verification & Docs Sync
+### Phase 6 — Final Coverage Gaps, CI Hardening, E2E Verification & Docs Sync (`v3.0.0`)
 
-**Objective:** Lock in full regression coverage across all 6 test files, run every production gate, and update project documentation with verified benchmark results.
+**Objective:** Close the remaining local environment & E2E coverage gaps without duplicating Phase 2–5 tests, harden GitHub Actions CI, synchronize `README.md` and `PROGRESS.md` to verified `v3.0.0` results, and verify all 4 Exit Gates cleanly before user-approved `git push`.
 
-**Files to Update:**
-1. `tests/test_model_and_predict.py` — Verify v3 bundle loading, `.ubj` point parity, probabilistic output columns, monotonic bands, TreeSHAP additivity, and `artifacts/ <= 15 MiB`.
-2. `tests/test_evaluate_daily.py` — Add tests for `picp_90`/`winkler_90` computation, raw `openmeteo_all_provinces.csv` (`Datetime < now_th`) actuals loading vs `dashboard_data.csv` fallback, and idempotent 40-state `aci_state.json` update.
-3. `tests/test_notify.py` — Add tests covering all 5 risk tiers (`CONFIRMED_RED`, `WATCH_RED`, `CONFIRMED_ORANGE`, `WATCH_ORANGE`, `NORMAL`), proving `prob_gt_*` is display-only (changing `prob_gt_75_0` to `0.99` when `ci90_upper < 75.0` does NOT trigger Red Watch!), and verifying legacy fallback still passes.
-4. `tests/test_geo_and_sanity.py` — Add negative tests ensuring `sanity_check.py` FAILS on crossed quantiles (`ci50_upper > ci90_upper`), negative `ci90_lower`, or `prob_gt_75_0 > prob_gt_37_5`.
-5. `tests/test_dashboard_theme.py` — Add tests verifying `plot_7day_forecast()` renders both 90% and 50% Fan Chart traces centered on `pm25_p50` in Light & Dark modes, and `AppTest` renders cleanly.
-6. `README.md` & `PROGRESS.md` — Update architecture summary to `v3.0.0`, insert verified `M0`–`M4` benchmark tables & Wilcoxon p-values, and mark all gates green.
+**Locked Phase 6 Decisions (`D22`–`D25`):**
+- **P6-1 (`D22` — Local Geo Dependencies for Full `pytest -v`):** Install pinned `geopandas==1.2.1` and `shapely==2.2.0` (matching `requirements.txt`) into the local Python `3.11.9` environment so bare `python -m pytest -v` executes 100% of all 9 test files (including `tests/test_geo_and_sanity.py`) with exact CI parity.
+- **P6-2 (`D23` — Targeted Coverage Gaps & CI Gate):** Do **NOT** duplicate Phase 2–5 unit tests already passing across `test_model_and_predict.py`, `test_evaluate_daily.py`, `test_notify.py`, `test_sanity_check_probabilistic.py`, and `test_dashboard_theme.py`. Close only the 2 genuine gaps:
+  1. Add a full v3 `AppTest` test in `tests/test_dashboard_theme.py` running `app/main.py` against temporary v3 `dashboard_data.csv` & `model_metrics.csv` (using optional cache-keyed env overrides `PM25_DASHBOARD_DATA_PATH` / `PM25_MODEL_METRICS_PATH` in `app/main.py`, zero production behavior change when unset) so KPI Card #2 `ขอบบน 90%`, Tab 0 risk cards, Tab 1 Fan Chart + daily risk table, and Tab 5 Live Probabilistic KPIs are verified end-to-end inside Streamlit `AppTest` in Light & Dark modes.
+  2. Add a zero-dependency (plain-text, no `PyYAML`) regression test in `tests/test_sanity_check_probabilistic.py` locking the causal step order in `.github/workflows/daily_fetch.yml` (`app/evaluate_daily.py` < `app/predict.py` < `app/sanity_check.py` < `app/notify.py`).
+  3. Add a `python app/sanity_check.py` verification step to `.github/workflows/ci.yml` right after `pytest -v`.
+- **P6-3 (`D24` — `README.md` `v3.0.0` Upgrade & Engineering Docs):** Upgrade `README.md` cleanly to `v3.0.0` while preserving Phase 2 point backtest tables intact:
+  - Update title/summary, architecture table (`.ubj` Dual Point + Multi-Quantile bundle, `13` files, `11,875,434` bytes / `11.33 MiB`), project tree (add `conformal.py`, `train_quantile.py`, `benchmark_probabilistic.py`, `xgb_q_*.ubj`, `conformal_calibration.json`, `probabilistic_backtest_metrics.json`, `aci_state.json`, and all 9 test files), Tech Stack (`scipy`, Universal Binary JSON `.ubj`), and links to engineering specs (`MATH_SPEC.md`, `docs/audit_summary.md`, `PROGRESS.md`).
+  - Update CLI commands & Daily Pipeline order to the causal v3 sequence (`fetch_daily.py` → `fetch_forecast.py` → `evaluate_daily.py` → `predict.py` → `sanity_check.py` → `notify.py --daily-summary` → commit `data/` & `predictions/`), plus training/benchmark commands (`train_quantile.py`, `benchmark_probabilistic.py`).
+  - Update the alerting section to document two-tier conformal risk alerting (`Confirmed` / `Watch` at `37.5` & `75.0` µg/m³ using `p50` + `ci90_upper`, with display-only $P(\text{PM2.5} > T)$).
+  - Add a dedicated **`v3.0.0` Probabilistic Benchmark (`M0`–`M4`)** section populated strictly from `data/processed/probabilistic_backtest_metrics.json` (Overall + Wilcoxon `p_holm`, Thailand Regimes `<37.5` / `37.5–75.0` / `>75.0`, Burning vs. Non-Burning season, and 24h Peak Cost-Sensitive Alerting recall/cost improvements) and a **`v2.0.0` → `v3.0.0` Changelog**.
+- **P6-4 (`D25` — Release Commit & Push Policy):** Keep live repo CSVs untouched (D17). Finish Phase 6 with one clean **local** commit `chore(release): finalize v3.0.0 tests, CI gate, and documentation` on `main` (do **NOT** `git push` automatically). Report the full 7-commit summary and Exit Gate evidence so the user can approve `git push origin main` and trigger `Daily PM2.5 Data Fetch` on GitHub Actions to generate the first live v3 CSVs.
 
-#### Final Exit Gate Commands (ALL MUST PASS)
+**Files to Modify:**
+1. `app/main.py` — Add cache-keyed optional env overrides `PM25_DASHBOARD_DATA_PATH` / `PM25_MODEL_METRICS_PATH` on `load_dashboard_data()` & `load_model_metrics()` (100% backward-compatible).
+2. `tests/test_dashboard_theme.py` — Add `test_streamlit_apptest_v3_probabilistic_views(tmp_path, monkeypatch)` covering Light & Dark modes on v3 probabilistic `dashboard_data.csv` + `model_metrics.csv`.
+3. `tests/test_sanity_check_probabilistic.py` — Add `test_daily_fetch_workflow_enforces_causal_order()` (zero external deps, checks `evaluate_daily.py` < `predict.py` < `sanity_check.py` < `notify.py`).
+4. `.github/workflows/ci.yml` — Add `python app/sanity_check.py` step after `pytest -v`.
+5. `README.md` — Full `v3.0.0` documentation sync with verified numbers from `data/processed/probabilistic_backtest_metrics.json` & `artifacts/model_manifest.json`.
+6. `PROGRESS.md` — Mark all Phase 6 items & Verification Gates green and record final `pytest -v` counts and resolved `geopandas`/`shapely` local env note.
+
+#### Final Exit Gate Commands (ALL MUST PASS — ZERO SKIPS / ZERO ERRORS)
 ```powershell
+python -m pip install geopandas==1.2.1 shapely==2.2.0
 python -m pytest -v
 python -c "from pathlib import Path; b=sum(p.stat().st_size for p in Path('artifacts').rglob('*') if p.is_file()); print(f'{b:,} bytes ({b/1048576:.2f} MiB)'); assert b <= 15*1024*1024"
 python app/sanity_check.py
 python app/notify.py --dry-run --daily-summary
 ```
+Then update `PROGRESS.md` and create local commit `chore(release): finalize v3.0.0 tests, CI gate, and documentation` (do **not** `git push`).

@@ -430,11 +430,8 @@ def load_model_artifacts():
 
 
 @st.cache_data(show_spinner="📂 กำลังโหลดข้อมูล...", ttl=3600)
-def load_dashboard_data() -> pd.DataFrame:
-    """
-    อ่าน dashboard_data.csv ที่ predict.py สร้างไว้แล้ว
-    """
-    path = ROOT / "data" / "processed" / "dashboard_data.csv"
+def _load_dashboard_data_cached(path_str: str) -> pd.DataFrame:
+    path = Path(path_str)
     if not path.exists():
         st.error(
             "⚠️ ยังไม่มีไฟล์ `dashboard_data.csv`\n\n"
@@ -442,6 +439,15 @@ def load_dashboard_data() -> pd.DataFrame:
         )
         st.stop()
     return pd.read_csv(path, parse_dates=["Datetime"])
+
+
+def load_dashboard_data() -> pd.DataFrame:
+    """
+    อ่าน dashboard_data.csv ที่ predict.py สร้างไว้แล้ว
+    """
+    override = os.environ.get("PM25_DASHBOARD_DATA_PATH", "").strip()
+    path = Path(override) if override else (ROOT / "data" / "processed" / "dashboard_data.csv")
+    return _load_dashboard_data_cached(str(path))
 
 
 @st.cache_data(show_spinner="🛰️ กำลังโหลดข้อมูล FIRMS...", ttl=3600)
@@ -471,8 +477,8 @@ def load_shap_data() -> pd.DataFrame | None:
 
 
 @st.cache_data(show_spinner="📊 กำลังโหลดผลประเมินรายวัน...", ttl=1800)
-def load_model_metrics() -> pd.DataFrame:
-    path = ROOT / "predictions" / "model_metrics.csv"
+def _load_model_metrics_cached(path_str: str) -> pd.DataFrame:
+    path = Path(path_str)
     if not path.exists() or path.stat().st_size == 0:
         return pd.DataFrame()
     try:
@@ -504,6 +510,12 @@ def load_model_metrics() -> pd.DataFrame:
     df["horizon_h"] = df["horizon_h"].astype(int)
     df["n_samples"] = df["n_samples"].astype(int)
     return df
+
+
+def load_model_metrics() -> pd.DataFrame:
+    override = os.environ.get("PM25_MODEL_METRICS_PATH", "").strip()
+    path = Path(override) if override else (ROOT / "predictions" / "model_metrics.csv")
+    return _load_model_metrics_cached(str(path))
 
 
 @st.cache_data(show_spinner="📜 กำลังโหลดประวัติพยากรณ์...", ttl=1800)

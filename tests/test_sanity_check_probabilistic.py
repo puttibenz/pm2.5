@@ -286,3 +286,26 @@ def test_sanity_check_fails_on_corrupted_aci_state(tmp_path: Path) -> None:
     # 4. Missing file when explicitly passed via aci_state_path
     p_missing = _create_valid_v3_sanity_bundle(tmp_path / "aci_missing_file", with_aci=False)
     assert run_sanity_checks(**p_missing) is False
+
+
+def test_daily_fetch_workflow_enforces_causal_order() -> None:
+    """Lock causal workflow order in daily_fetch.yml without external YAML dependencies."""
+    wf_path = REPO_ROOT / ".github" / "workflows" / "daily_fetch.yml"
+    assert wf_path.exists()
+    content = wf_path.read_text(encoding="utf-8")
+
+    ordered_commands = [
+        "python app/fetch_daily.py",
+        "python src/data_collection/fetch_forecast.py",
+        "python app/evaluate_daily.py",
+        "python app/predict.py",
+        "python app/sanity_check.py",
+        "python app/notify.py --daily-summary",
+        "git add data/ predictions/",
+    ]
+    positions = [content.find(cmd) for cmd in ordered_commands]
+    for cmd, pos in zip(ordered_commands, positions):
+        assert pos != -1, f"Missing workflow command {cmd!r} in daily_fetch.yml"
+    assert positions == sorted(positions), (
+        f"Workflow causal order violated: {list(zip(ordered_commands, positions))}"
+    )

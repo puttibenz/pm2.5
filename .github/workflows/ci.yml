@@ -27,3 +27,6 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+      - name: Run pipeline sanity check
+        run: python app/sanity_check.py

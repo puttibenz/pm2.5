@@ -29,6 +29,10 @@
 | D19 | Phase 5 Dashboard Probabilistic Scope | Upgrade Tab 1 + Tab 5 per `PLAN.md` plus non-breaking `90% Upper` sub-label on KPI Card #2 and `90% Upper` + `Watch`/`Confirmed` badge on Tab 0 (`render_province_overview` 24h aligned with `notify.py`); keep Tab 2 untouched in Phase 5 | 2026-12-13 |
 | D20 | Phase 5 Tab 5 Calibration Layout | 3 blocks: (1) Live Probabilistic KPIs (`PICP 90%`/`50%`, `MPIW 90%`, `Winkler 90%` with waiting notice while `NaN`, fixing `eval_df` merge clobber), (2) `M0`–`M4` chart & Overall table (column `"Model"`, never `"Method"`) + Expanders (Regime/Season & Cost-Sensitive 24h Alerting), (3) Expander for 40-State Live ACI Snapshot | 2026-12-13 |
 | D21 | Phase 5 Live CSV Policy & Test Expansion | Keep live repo CSVs untouched (D17); add `now_th` kwarg to `run_notify()` and `--data-path` CLI arg; fix date-hardcoded `test_notify.py` case and expand `test_notify.py` + `test_dashboard_theme.py` (v3 Fan Chart Light/Dark, 5 Risk Tiers, display-only `prob_gt_*`, Tab 5 backtest/ACI) in Phase 5 | 2026-12-13 |
+| D22 | Phase 6 Local Geo Env Parity | Install pinned `geopandas==1.2.1` and `shapely==2.2.0` locally so bare `python -m pytest -v` executes 100% of all 9 test suites (including `tests/test_geo_and_sanity.py`) matching GitHub Actions CI | 2026-12-13 |
+| D23 | Phase 6 Targeted Gaps & CI Gate | Avoid duplicating Phase 2–5 tests; add only (1) v3 `AppTest` in `tests/test_dashboard_theme.py` via cache-keyed optional env path overrides in `app/main.py`, (2) plain-text causal order test for `daily_fetch.yml` in `tests/test_sanity_check_probabilistic.py`, and (3) `python app/sanity_check.py` step in `.github/workflows/ci.yml` | 2026-12-13 |
+| D24 | Phase 6 `README.md` `v3.0.0` Sync | Upgrade `README.md` to `v3.0.0` (preserve Phase 2 point tables + add verified `M0`–`M4` Overall/Regime/Season/Wilcoxon/Cost-Sensitive Alerting tables, `.ubj` `11.33 MiB` tree, causal pipeline order, two-tier alerting, `v2→v3` changelog, and links to `MATH_SPEC.md`, `docs/audit_summary.md`, `PROGRESS.md`) | 2026-12-13 |
+| D25 | Phase 6 Release Commit & Push Policy | Keep live repo CSVs untouched (D17); finish with local commit `chore(release): ...` on `main` (no auto `git push`), report all 7 commits & Exit Gate results for user approval before pushing and triggering GitHub Actions daily workflow | 2026-12-13 |
 
 ---
 
@@ -72,10 +76,12 @@
 - [x] Upgrade `app/main.py` (KPI Card #2 `90% Upper` sub-label, Tab 1 daily P50/CI90/risk table, Tab 5 Live prob metrics merge fix + `M0`–`M4` chart/Overall `"Model"` table + Regime/Season/Alerting & 40-State ACI expanders)
 - [x] Fix & expand `tests/test_notify.py` and `tests/test_dashboard_theme.py` (5 tiers, display-only `prob_gt_*`, Light/Dark v3 Fan Chart, Tab 5 backtest/ACI, AppTest), run verification commands (`54 passed`), and create local commit `feat(ui,notify): ...`
 
-### Phase 6 — End-to-End Verification & Docs Sync
-- [ ] Update & expand tests across `tests/` and run full `pytest -v`
-- [ ] Run `app/sanity_check.py` and `app/notify.py --dry-run --daily-summary`
-- [ ] Update `README.md` and record final metrics below
+### Phase 6 — Final Coverage Gaps, CI Hardening, E2E Verification & Docs Sync
+- [x] Install pinned `geopandas==1.2.1` & `shapely==2.2.0` locally for 100% CI test parity
+- [x] Add cache-keyed optional path overrides in `app/main.py` + v3 `AppTest` in `tests/test_dashboard_theme.py` + `daily_fetch.yml` causal order test in `tests/test_sanity_check_probabilistic.py`
+- [x] Add `python app/sanity_check.py` step to `.github/workflows/ci.yml`
+- [x] Sync `README.md` to `v3.0.0` (verified `M0`–`M4` tables, `.ubj` `11.33 MiB` architecture, causal pipeline order, two-tier alerting, `v2→v3` changelog, spec links)
+- [x] Run all Exit Gates (`python -m pytest -v`: `65 passed` across all 9 suites, artifact size `11.33 MiB`, `sanity_check.py`, `notify.py --dry-run --daily-summary`), mark `PROGRESS.md` green, and create local commit `chore(release): ...` (do not `git push`)
 
 ---
 
@@ -83,19 +89,20 @@
 
 | Gate | Target | Current Baseline | Status |
 |---|---|---|---|
-| `artifacts/` Total Size | `<= 15.00 MiB` (`15,728,640 B`) | `11.33 MiB` (`11,875,434 B`, 13 files v3 `.ubj` bundle) | Phase 2 Passed |
-| Point Forecast Parity (`Predicted_PM25`) | `max_abs_diff < 1e-5` vs Phase 2 `.json` | Verified `< 1e-5` across all 5 `.json` → `.ubj` conversions | Phase 2 Passed |
-| TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` & live `sanity_check.py` (`max_shap_diff=9.15e-06`) | Phase 4 Passed |
-| Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–4 pytest suites | Phase 4 Passed |
-| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order | Phase 4 Passed |
-| Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | Phase 3 Passed |
-| Full `pytest -v` Suite | 100% Pass | Phase 5 run: `54 passed` across 8 suites (`conformal_aci`, `train_quantile`, `benchmark_probabilistic`, `evaluate_daily`, `model_and_predict`, `sanity_check_probabilistic`, `notify`, `dashboard_theme`); `geopandas` env pending CI/Phase 6 | Partial (Phase 6) |
+| `artifacts/` Total Size | `<= 15.00 MiB` (`15,728,640 B`) | `11.33 MiB` (`11,875,434 B`, 13 files v3 `.ubj` bundle) | All Gates Passed |
+| Point Forecast Parity (`Predicted_PM25`) | `max_abs_diff < 1e-5` vs Phase 2 `.json` | Verified `< 1e-5` across all 5 `.json` → `.ubj` conversions | All Gates Passed |
+| TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` & live `sanity_check.py` (`max_shap_diff=9.15e-06`) | All Gates Passed |
+| Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–6 pytest suites | All Gates Passed |
+| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order test | All Gates Passed |
+| Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | All Gates Passed |
+| Full `pytest -v` Suite | 100% Pass | Phase 6 Final: `65 passed in 35.95s` across **all 9 test suites** (`benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `sanity_check_probabilistic`, `train_quantile`) | All Gates Passed |
+| Pipeline Sanity & Notify Dry-Run | Exit `0` | `python app/sanity_check.py` PASSED (`aci_state: 40 states`); `python app/notify.py --dry-run --daily-summary` Exit `0` | All Gates Passed |
 
 ---
 
 ## 4. Known Blockers & Environment Notes
 
-1. **Local Test Dependencies:** Global Python `3.11.9` currently lacks `geopandas` and `shapely`, causing collection failure on `tests/test_geo_and_sanity.py` (`requirements.txt` includes them for GitHub Actions CI).
-2. **`scipy` Pin:** `scipy==1.17.1` is now explicitly pinned in `requirements.txt` (Phase 1).
-3. **Actuals Dependency on Workflow Reorder:** `app/fetch_daily.py` writes fresh observed PM2.5 to `data/raw/openmeteo_all_provinces.csv` (not `dashboard_data.csv`). Moving `evaluate_daily.py` before `predict.py` requires `evaluate_daily.py` to read actuals (`Datetime < now_th`) from `openmeteo_all_provinces.csv` with fallback to `dashboard_data.csv` (designed in `PLAN.md` Phase 4).
+1. **Resolved in Phase 6 — Local Test Dependencies:** Pinned `geopandas==1.2.1` and `shapely==2.2.0` are now installed in the local Python `3.11.9` environment; `python -m pytest -v` passes across all 9 test files (`65 passed`) matching GitHub Actions CI.
+2. **`scipy` Pin:** `scipy==1.17.1` is explicitly pinned in `requirements.txt` (Phase 1).
+3. **Resolved in Phase 4 — Actuals Dependency on Workflow Reorder:** `app/evaluate_daily.py` uses Union + Raw Override (`openmeteo_all_provinces.csv` `< cutoff_now` + `dashboard_data.csv`), verified in `daily_fetch.yml` before `predict.py`.
 4. **Resolved in Phase 5 — Pre-existing Date-Sensitive `test_notify.py` Case:** Fixed `run_notify(now_th=...)` and updated `tests/test_notify.py::test_daily_summary_mode_and_threshold_override` to pass deterministic `now_th=now_th`.
