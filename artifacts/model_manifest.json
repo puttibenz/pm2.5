@@ -53,5 +53,5 @@
   },
   "calibration_path": "artifacts/conformal_calibration.json",
   "promoted_at_utc": "2026-12-13T04:14:04.944978+00:00",
-  "artifact_size_bytes": 11875434
+  "artifact_size_bytes": 11855122
 }

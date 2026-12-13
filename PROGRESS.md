@@ -31,7 +31,7 @@
 | D21 | Phase 5 Live CSV Policy & Test Expansion | Keep live repo CSVs untouched (D17); add `now_th` kwarg to `run_notify()` and `--data-path` CLI arg; fix date-hardcoded `test_notify.py` case and expand `test_notify.py` + `test_dashboard_theme.py` (v3 Fan Chart Light/Dark, 5 Risk Tiers, display-only `prob_gt_*`, Tab 5 backtest/ACI) in Phase 5 | 2026-12-13 |
 | D22 | Phase 6 Local Geo Env Parity | Install pinned `geopandas==1.2.1` and `shapely==2.2.0` locally so bare `python -m pytest -v` executes 100% of all 9 test suites (including `tests/test_geo_and_sanity.py`) matching GitHub Actions CI | 2026-12-13 |
 | D23 | Phase 6 Targeted Gaps & CI Gate | Avoid duplicating Phase 2–5 tests; add only (1) v3 `AppTest` in `tests/test_dashboard_theme.py` via cache-keyed optional env path overrides in `app/main.py`, (2) plain-text causal order test for `daily_fetch.yml` in `tests/test_sanity_check_probabilistic.py`, and (3) `python app/sanity_check.py` step in `.github/workflows/ci.yml` | 2026-12-13 |
-| D24 | Phase 6 `README.md` `v3.0.0` Sync | Upgrade `README.md` to `v3.0.0` (preserve Phase 2 point tables + add verified `M0`–`M4` Overall/Regime/Season/Wilcoxon/Cost-Sensitive Alerting tables, `.ubj` `11.33 MiB` tree, causal pipeline order, two-tier alerting, `v2→v3` changelog, and links to `MATH_SPEC.md`, `docs/audit_summary.md`, `PROGRESS.md`) | 2026-12-13 |
+| D24 | Phase 6 `README.md` `v3.0.0` Sync | Upgrade `README.md` to `v3.0.0` (preserve Phase 2 point tables + add verified `M0`–`M4` Overall/Regime/Season/Wilcoxon/Cost-Sensitive Alerting tables, `.ubj` `11.31 MiB` tree, causal pipeline order, two-tier alerting, `v2→v3` changelog, and links to `MATH_SPEC.md`, `docs/audit_summary.md`, `PROGRESS.md`) | 2026-12-13 |
 | D25 | Phase 6 Release Commit & Push Policy | Keep live repo CSVs untouched (D17); finish with local commit `chore(release): ...` on `main` (no auto `git push`), report all 7 commits & Exit Gate results for user approval before pushing and triggering GitHub Actions daily workflow | 2026-12-13 |
 
 ---
@@ -54,7 +54,7 @@
 - [x] Extend `load_model_bundle()` in `src/preprocessing/build_features.py` (preserve v2 keys + add `quantiles`, `quantile_models`, `calibration`)
 - [x] Implement `src/modeling/train_quantile.py` (2023 4-fold blocked CV + refit, Joint 2D OOF Cal 2024 tuning, idempotent `.json`→`.ubj` parity, auto-shrink staging, safe `--init-aci-state`)
 - [x] Add `tests/test_train_quantile.py` & update `tests/test_model_and_predict.py` (`xgb_h1_6.ubj`, quantile/calibration assertions, v2 fallback test)
-- [x] Run `train_quantile.py --promote --init-aci-state` and verify `artifacts/` `<= 15.0 MiB` (`11,875,434 B / 11.33 MiB`, `10` `.ubj` + `0` legacy `.json` + `40` ACI states)
+- [x] Run `train_quantile.py --promote --init-aci-state` and verify `artifacts/` `<= 15.0 MiB` (`11,855,122 B / 11.31 MiB` LF cross-platform, `10` `.ubj` + `0` legacy `.json` + `40` ACI states)
 - [x] Run Phase 2 pytest suites (`29 passed`, `0` Phase 1–2 or dashboard/predict failures; 1 unrelated date-hardcoded baseline failure in `tests/test_notify.py::test_daily_summary_mode_and_threshold_override`, scheduled for Phase 5)
 
 ### Phase 3 — Offline Ablation Benchmark (`M0`–`M4`)
@@ -80,8 +80,8 @@
 - [x] Install pinned `geopandas==1.2.1` & `shapely==2.2.0` locally for 100% CI test parity
 - [x] Add cache-keyed optional path overrides in `app/main.py` + v3 `AppTest` in `tests/test_dashboard_theme.py` + `daily_fetch.yml` causal order test in `tests/test_sanity_check_probabilistic.py`
 - [x] Add `python app/sanity_check.py` step to `.github/workflows/ci.yml`
-- [x] Sync `README.md` to `v3.0.0` (verified `M0`–`M4` tables, `.ubj` `11.33 MiB` architecture, causal pipeline order, two-tier alerting, `v2→v3` changelog, spec links)
-- [x] Run all Exit Gates (`python -m pytest -v`: `65 passed` across all 9 suites, artifact size `11.33 MiB`, `sanity_check.py`, `notify.py --dry-run --daily-summary`), mark `PROGRESS.md` green, and create local commit `chore(release): ...` (do not `git push`)
+- [x] Sync `README.md` to `v3.0.0` (verified `M0`–`M4` tables, `.ubj` `11.31 MiB` architecture, causal pipeline order, two-tier alerting, `v2→v3` changelog, spec links)
+- [x] Run all Exit Gates (`python -m pytest -v`: `65 passed` across all 9 suites, artifact size `11.31 MiB`, `sanity_check.py`, `notify.py --dry-run --daily-summary`), mark `PROGRESS.md` green, and create local commit `chore(release): ...` (do not `git push`)
 
 ---
 
@@ -89,7 +89,7 @@
 
 | Gate | Target | Current Baseline | Status |
 |---|---|---|---|
-| `artifacts/` Total Size | `<= 15.00 MiB` (`15,728,640 B`) | `11.33 MiB` (`11,875,434 B`, 13 files v3 `.ubj` bundle) | All Gates Passed |
+| `artifacts/` Total Size | `<= 15.00 MiB` (`15,728,640 B`) | `11.31 MiB` (`11,855,122 B`, 13 files v3 `.ubj` bundle, LF enforced via `.gitattributes`) | All Gates Passed |
 | Point Forecast Parity (`Predicted_PM25`) | `max_abs_diff < 1e-5` vs Phase 2 `.json` | Verified `< 1e-5` across all 5 `.json` → `.ubj` conversions | All Gates Passed |
 | TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` & live `sanity_check.py` (`max_shap_diff=9.15e-06`) | All Gates Passed |
 | Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–6 pytest suites | All Gates Passed |

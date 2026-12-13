@@ -949,7 +949,11 @@ def _write_manifest_exact_size(
     }
 
     for _ in range(4):
-        manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
         total_bytes = sum(p.stat().st_size for p in target_dir.rglob("*") if p.is_file())
         if manifest["artifact_size_bytes"] == total_bytes:
             break
@@ -979,6 +983,7 @@ def _stage_and_enforce_size_budget(
     (staging_dir / "feature_list.json").write_text(
         json.dumps(list(feature_list), indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
     # 2. Prepare small deterministic sample for lossless .json -> .ubj parity verification
@@ -1019,6 +1024,7 @@ def _stage_and_enforce_size_budget(
         (staging_dir / "conformal_calibration.json").write_text(
             json.dumps(cal_payload, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
         man = _write_manifest_exact_size(staging_dir, is_default_artifacts=False)
         return updated_arrays, cal_payload, oof_diag, man, int(man["artifact_size_bytes"])

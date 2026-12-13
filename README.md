@@ -79,7 +79,7 @@ pm2.5/
 │       ├── evaluate.py                      # ประเมินผล Point h=1 & Rolling-Origin 2025 Backtest (2,864 trajectories)
 │       └── benchmark_probabilistic.py       # Offline Ablation Benchmark (M0–M4) บน Test 2025 + Wilcoxon & Alert Cost
 │
-├── artifacts/                               # v3.0.0 Bundle (13 ไฟล์, 11,875,434 bytes / 11.33 MiB <= 15 MiB Gate)
+├── artifacts/                               # v3.0.0 Bundle (13 ไฟล์, 11,855,122 bytes / 11.31 MiB <= 15 MiB Gate)
 │   ├── model_manifest.json                  # Manifest schema_version=3 (คง model_type="direct_residual")
 │   ├── feature_list.json                    # รายชื่อ 59 DIRECT_FEATURES ตามลำดับที่ใช้เทรน
 │   ├── conformal_calibration.json           # ตาราง Nonconformity Score Grid (1,001 knots/side) + พารามิเตอร์ Volatility/ACI
@@ -247,7 +247,7 @@ streamlit run app/main.py
 | Point Models (5 Buckets) | `xgb_{bucket}.ubj` (`reg:absoluteerror`, แปลง lossless จาก `.json`, ค่าความต่าง `< 1e-5`) — คง `Predicted_PM25` & `TreeSHAP` เดิม 100% |
 | Multi-Quantile Models (5 Buckets) | `xgb_q_{bucket}.ubj` (`reg:quantileerror`, $\tau \in \{0.05, 0.25, 0.50, 0.75, 0.95\}$, `max_depth=4`) เทรนเฉพาะ `Train 2023` ด้วย 4-Fold Blocked Temporal CV (7-day purge gap) |
 | Conformal & Online Adaptation | Asymmetric CQR บน `Cal 2024` (4-Fold OOF Blocked CV หา $(\lambda_b, \gamma_b)$) + Causal Hotspot Volatility $\hat{\sigma}_{p,t_0,b}$ + 40-State Delayed-Feedback ACI (`predictions/aci_state.json`) |
-| Format & Size Gate | Universal Binary JSON (`.ubj`) + JSON Calibration (`artifacts/` รวม 13 ไฟล์ = **`11,875,434` bytes / `11.33 MiB`**, ผ่านเกณฑ์ `<= 15.00 MiB`) |
+| Format & Size Gate | Universal Binary JSON (`.ubj`) + JSON Calibration (`artifacts/` รวม 13 ไฟล์ = **`11,855,122` bytes / `11.31 MiB`**, ผ่านเกณฑ์ `<= 15.00 MiB`) |
 | จำนวน Features | `59` leak-free `DIRECT_FEATURES` (`artifacts/feature_list.json` / `src/preprocessing/build_features.py`) |
 | Horizon Buckets & Timezone | `h1_6` (`1–6h`), `h7_24` (`7–24h`), `h25_48` (`25–48h`), `h49_72` (`49–72h`), `h73_168` (`73–168h`) · `Asia/Bangkok` (`ICT`) |
 
@@ -318,7 +318,7 @@ streamlit run app/main.py
 | `Diurnal Persistence` | 5.896 / 8.708 / 0.6212 | 7.501 / 10.984 / 0.3968 | 8.507 / 12.560 / 0.2102 | 7.301 | - | - |
 | Candidate A (`recursive`) | 4.573 / 7.031 / 0.7531 | 6.941 / 10.577 / 0.4406 | 7.867 / 11.977 / 0.2818 | 6.460 | 3.71 MiB | PASS |
 | Candidate B (`residual_recursive`) | 4.754 / 7.478 / 0.7207 | 6.683 / 10.183 / 0.4815 | 7.249 / 11.271 / 0.3640 | 6.229 | 5.75 MiB | PASS |
-| **Candidate C (`direct_residual`, Winner)** | **4.300 / 6.586 / 0.7833** | **6.214 / 9.410 / 0.5572** | **6.680 / 10.359 / 0.4628** | **5.731** | **11.33 MiB (v3 total)** | **PASS** |
+| **Candidate C (`direct_residual`, Winner)** | **4.300 / 6.586 / 0.7833** | **6.214 / 9.410 / 0.5572** | **6.680 / 10.359 / 0.4628** | **5.731** | **11.31 MiB (v3 total)** | **PASS** |
 
 <details>
 <summary><b>รายละเอียด Point Model ราย Window, Horizon Bucket และ 1-Step Evaluation (Test 2025)</b></summary>
@@ -341,7 +341,7 @@ streamlit run app/main.py
 
 ## 🆕 Changelog (`v2.0.0` → `v3.0.0`)
 
-- **Probabilistic Engine & Dual `.ubj` Bundle:** เพิ่ม `src/modeling/conformal.py` และ `src/modeling/train_quantile.py`, แปลง 5 Point models เป็น `.ubj` (lossless `< 1e-5`) ร่วมกับ 5 Multi-Quantile models (`reg:quantileerror`) และ `conformal_calibration.json` ภายใต้ขนาดรวม **`11.33 MiB`** (`<= 15 MiB` gate)
+- **Probabilistic Engine & Dual `.ubj` Bundle:** เพิ่ม `src/modeling/conformal.py` และ `src/modeling/train_quantile.py`, แปลง 5 Point models เป็น `.ubj` (lossless `< 1e-5`) ร่วมกับ 5 Multi-Quantile models (`reg:quantileerror`) และ `conformal_calibration.json` ภายใต้ขนาดรวม **`11.31 MiB`** (`<= 15 MiB` gate)
 - **Strict Chronological Ablation (`M0`–`M4`):** เพิ่ม `src/modeling/benchmark_probabilistic.py` พิสูจน์ความเหนือกว่าของ `M4` บน Test 2025 (`481,152` points, Wilcoxon `p_holm < 0.05` ทั้งภาพรวมและฤดูเผา)
 - **Causal Production Pipeline Reordering:** ย้าย `evaluate_daily.py` มารัน **ก่อน** `predict.py` ใน `.github/workflows/daily_fetch.yml`, รองรับ Union actuals จาก `data/raw/openmeteo_all_provinces.csv` (`Datetime < cutoff_now`), อัปเดต `predictions/aci_state.json` เฉพาะ Error ที่ครบกำหนดแล้ว และเพิ่ม 3-point validation ใน `app/sanity_check.py`
 - **Dashboard Fan Charts & Risk Alerting:** เปลี่ยนกราฟพยากรณ์ 7 วันจาก `±15%` เป็น **50%/90% Fan Chart** รอบ `pm25_p50` (Light & Dark mode), เพิ่ม Risk Badges บน Tab 0/Tab 1 และ Calibration/ACI views ใน Tab 5, และอัปเกรด `app/notify.py` เป็น **Two-Tier Conformal Risk Alerting** (`Watch` / `Confirmed` พร้อม display-only $P(\text{PM2.5} > T)$)

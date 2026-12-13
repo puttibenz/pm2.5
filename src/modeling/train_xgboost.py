@@ -328,7 +328,11 @@ def _measure_artifact_bytes(models_payload: Mapping[str, XGBRegressor], feature_
         tmp = Path(tmpdir)
         total = 0
         feat_p = tmp / "feature_list.json"
-        feat_p.write_text(json.dumps(feature_list, indent=2, ensure_ascii=False), encoding="utf-8")
+        feat_p.write_text(
+            json.dumps(feature_list, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+            newline="\n",
+        )
         total += feat_p.stat().st_size
         for name, model in models_payload.items():
             m_p = tmp / f"xgb_{name}.json"
@@ -363,7 +367,7 @@ def save_promoted_artifacts(
                 shutil.rmtree(stale_models_dir)
 
     feature_path = resolved_dir / "feature_list.json"
-    with open(feature_path, "w", encoding="utf-8") as f:
+    with open(feature_path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(list(feature_list), f, indent=2, ensure_ascii=False)
 
     models_rel: dict[str, str] = {}
@@ -408,6 +412,7 @@ def save_promoted_artifacts(
         manifest_path.write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
         total_bytes = sum(p.stat().st_size for p in resolved_dir.rglob("*") if p.is_file())
         if manifest["artifact_size_bytes"] == total_bytes:
@@ -417,6 +422,7 @@ def save_promoted_artifacts(
     manifest_path.write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
     final_total = sum(p.stat().st_size for p in resolved_dir.rglob("*") if p.is_file())
     if final_total != manifest["artifact_size_bytes"]:
@@ -424,6 +430,7 @@ def save_promoted_artifacts(
         manifest_path.write_text(
             json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8",
+            newline="\n",
         )
 
     if manifest["artifact_size_bytes"] > MAX_ARTIFACT_BYTES:
