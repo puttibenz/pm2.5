@@ -17,6 +17,8 @@ if str(REPO_ROOT) not in sys.path:
 from app import notify  # noqa: E402
 from app.notify import (  # noqa: E402
     build_alert_message,
+    classify_risk_tier,
+    format_prob_display,
     run_notify,
     send_line_messaging,
     send_telegram,
@@ -24,8 +26,10 @@ from app.notify import (  # noqa: E402
 
 
 def _write_dashboard_csv(path: Path, rows: list[dict]) -> None:
-    cols = ["Datetime", "Province", "PM25", "predicted", "is_predicted"]
-    pd.DataFrame(rows, columns=cols).to_csv(path, index=False)
+    df = pd.DataFrame(rows)
+    base_cols = ["Datetime", "Province", "PM25", "predicted", "is_predicted"]
+    extra_cols = [c for c in df.columns if c not in base_cols]
+    df.to_csv(path, columns=base_cols + extra_cols, index=False)
 
 
 def test_bangkok_window_excludes_actuals_and_uses_bangkok_date(
@@ -394,7 +398,227 @@ def test_daily_summary_mode_and_threshold_override(
         return resp
 
     monkeypatch.setattr(notify.requests, "post", fake_post)
-    assert run_notify(data_path=data_path, daily_summary=True) is True
+    assert run_notify(data_path=data_path, daily_summary=True, now_th=now_th) is True
     assert len(sent) == 1
     assert "สรุปพยากรณ์ PM2.5 ภาคเหนือ" in sent[0]["json"]["text"]
+
+
+def test_classify_risk_tier_and_format_prob_display() -> None:
+    assert classify_risk_tier(75.0, 90.0) == ("CONFIRMED_RED", 4)
+    assert classify_risk_tier(61.0, 75.0) == ("WATCH_RED", 3)
+    assert classify_risk_tier(37.5, 60.0) == ("CONFIRMED_ORANGE", 2)
+    assert classify_risk_tier(31.5, 37.5) == ("WATCH_ORANGE", 1)
+    assert classify_risk_tier(31.5, 37.4) == ("NORMAL", 0)
+
+    # Custom Orange threshold override & Red-only mode when orange >= 75
+    assert classify_risk_tier(45.0, 52.0, orange_threshold=50.0) == ("WATCH_ORANGE", 1)
+    assert classify_risk_tier(45.0, 49.9, orange_threshold=50.0) == ("NORMAL", 0)
+    assert classify_risk_tier(76.0, 79.0, orange_threshold=80.0) == ("NORMAL", 0)
+    assert classify_risk_tier(76.0, 81.0, orange_threshold=80.0) == ("WATCH_RED", 3)
+    assert classify_risk_tier(80.0, 95.0, orange_threshold=80.0) == ("CONFIRMED_RED", 4)
+
+    assert format_prob_display(0.95) == ">95%"
+    assert format_prob_display(0.99) == ">95%"
+    assert format_prob_display(0.05) == "<5%"
+    assert format_prob_display(0.01) == "<5%"
+    assert format_prob_display(0.684) == "68%"
+    assert format_prob_display(None) == ""
+    assert format_prob_display(float("nan")) == ""
+    assert format_prob_display(float("inf")) == ""
+
+
+def test_v3_probabilistic_five_tiers_ordering_and_display_only_prob(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("NOTIFY_THRESHOLD", raising=False)
+    monkeypatch.delenv("NOTIFY_DAILY_SUMMARY", raising=False)
+
+    data_path = tmp_path / "dashboard_data_v3.csv"
+    now_th = pd.Timestamp("2026-03-15 07:00:00")
+
+    _write_dashboard_csv(
+        data_path,
+        [
+            # Actual row inside 24h window MUST still be excluded
+            {
+                "Datetime": "2026-03-15 09:00:00",
+                "Province": "Phrae",
+                "PM25": 200.0,
+                "predicted": 200.0,
+                "is_predicted": False,
+                "pm25_p50": 200.0,
+                "ci90_upper": 220.0,
+                "prob_gt_37_5": 0.95,
+                "prob_gt_75_0": 0.95,
+            },
+            # Tier 1: CONFIRMED_RED
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 80.0,
+                "is_predicted": True,
+                "pm25_p50": 82.4,
+                "ci90_upper": 104.2,
+                "prob_gt_37_5": 0.95,
+                "prob_gt_75_0": 0.68,
+            },
+            # Tier 2: WATCH_RED
+            {
+                "Datetime": "2026-03-15 16:00:00",
+                "Province": "Chiang Rai",
+                "PM25": float("nan"),
+                "predicted": 60.0,
+                "is_predicted": True,
+                "pm25_p50": 61.0,
+                "ci90_upper": 81.5,
+                "prob_gt_37_5": 0.92,
+                "prob_gt_75_0": 0.18,
+            },
+            # Tier 3: CONFIRMED_ORANGE with artificially high prob_gt_75_0=0.99
+            # MUST NOT escalate to WATCH_RED because ci90_upper=59.8 < 75.0
+            {
+                "Datetime": "2026-03-15 17:00:00",
+                "Province": "Lampang",
+                "PM25": float("nan"),
+                "predicted": 45.0,
+                "is_predicted": True,
+                "pm25_p50": 44.2,
+                "ci90_upper": 59.8,
+                "prob_gt_37_5": 0.72,
+                "prob_gt_75_0": 0.99,
+            },
+            # Tier 4: WATCH_ORANGE
+            {
+                "Datetime": "2026-03-15 18:00:00",
+                "Province": "Nan",
+                "PM25": float("nan"),
+                "predicted": 31.0,
+                "is_predicted": True,
+                "pm25_p50": 31.5,
+                "ci90_upper": 42.1,
+                "prob_gt_37_5": 0.24,
+                "prob_gt_75_0": 0.05,
+            },
+            # Tier 5: NORMAL with artificially high prob_gt_*=0.99
+            # MUST NOT trigger Watch/Confirmed because ci90_upper=31.0 < 37.5
+            {
+                "Datetime": "2026-03-15 19:00:00",
+                "Province": "Phrae",
+                "PM25": float("nan"),
+                "predicted": 22.0,
+                "is_predicted": True,
+                "pm25_p50": 22.0,
+                "ci90_upper": 31.0,
+                "prob_gt_37_5": 0.99,
+                "prob_gt_75_0": 0.99,
+            },
+        ],
+    )
+
+    msg = build_alert_message(data_path=data_path, now_th=now_th)
+    assert msg is not None
+    assert "🔴 [Confirmed] Chiang Mai: P50 82.4 | 90% สูงสุด 104.2 µg/m³ (โอกาส >75: 68%)" in msg
+    assert "⚠️🔴 [Watch] Chiang Rai: P50 61.0 | 90% สูงสุด 81.5 µg/m³ (โอกาส >75: 18%)" in msg
+    assert "🟠 [Confirmed] Lampang: P50 44.2 | 90% สูงสุด 59.8 µg/m³ (โอกาส >37.5: 72%)" in msg
+    assert "⚠️🟠 [Watch] Nan: P50 31.5 | 90% สูงสุด 42.1 µg/m³ (โอกาส >37.5: 24%)" in msg
+    assert "Phrae" not in msg
+    assert "โอกาส >75: >95%" not in msg
+    assert (
+        msg.index("Chiang Mai")
+        < msg.index("Chiang Rai")
+        < msg.index("Lampang")
+        < msg.index("Nan")
+    )
+
+
+def test_v3_threshold_override_calm_summary_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("NOTIFY_THRESHOLD", raising=False)
+    monkeypatch.delenv("NOTIFY_DAILY_SUMMARY", raising=False)
+
+    data_path = tmp_path / "dashboard_data_calm.csv"
+    now_th = pd.Timestamp("2026-03-15 07:00:00")
+
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 28.0,
+                "is_predicted": True,
+                "pm25_p50": 27.5,
+                "ci90_upper": 34.0,
+                "prob_gt_37_5": 0.05,
+                "prob_gt_75_0": 0.05,
+            },
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Nan",
+                "PM25": float("nan"),
+                "predicted": 20.0,
+                "is_predicted": True,
+                "pm25_p50": 19.2,
+                "ci90_upper": 25.4,
+                "prob_gt_37_5": 0.05,
+                "prob_gt_75_0": 0.05,
+            },
+        ],
+    )
+
+    assert build_alert_message(data_path=data_path, now_th=now_th) is None
+
+    summary_msg = build_alert_message(
+        data_path=data_path, daily_summary=True, now_th=now_th
+    )
+    assert summary_msg is not None
+    assert "ไม่เกิน 37.5 µg/m³" in summary_msg
+    assert "Chiang Mai: P50 27.5 | 90% สูงสุด 34.0 µg/m³" in summary_msg
+    assert "Nan: P50 19.2 | 90% สูงสุด 25.4 µg/m³" in summary_msg
+
+    # Threshold override: NOTIFY_THRESHOLD=50.0 suppresses Watch Orange below 50
+    v3_mid = tmp_path / "dashboard_data_mid.csv"
+    _write_dashboard_csv(
+        v3_mid,
+        [
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Lampang",
+                "PM25": float("nan"),
+                "predicted": 40.0,
+                "is_predicted": True,
+                "pm25_p50": 40.0,
+                "ci90_upper": 48.0,
+                "prob_gt_37_5": 0.60,
+                "prob_gt_75_0": 0.05,
+            },
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Phayao",
+                "PM25": float("nan"),
+                "predicted": 45.0,
+                "is_predicted": True,
+                "pm25_p50": 45.0,
+                "ci90_upper": 55.0,
+                "prob_gt_37_5": 0.70,
+                "prob_gt_75_0": 0.05,
+            },
+        ],
+    )
+    monkeypatch.setenv("NOTIFY_THRESHOLD", "50")
+    override_msg = build_alert_message(data_path=v3_mid, now_th=now_th)
+    assert override_msg is not None
+    assert "⚠️🟠 [Watch] Phayao: P50 45.0 | 90% สูงสุด 55.0 µg/m³" in override_msg
+    assert "โอกาส >37.5" not in override_msg
+    assert "Lampang" not in override_msg
+
+    # dry-run via run_notify with explicit data_path succeeds without HTTP calls
+    assert run_notify(data_path=v3_mid, dry_run=True, now_th=now_th) is True
+    out = capsys.readouterr().out
+    assert "[Dry Run]" in out and "Phayao" in out
 

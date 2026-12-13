@@ -524,72 +524,136 @@ python -c "import yaml; from pathlib import Path; d=yaml.safe_load(Path('.github
 
 ### Phase 5 — Streamlit Fan Chart & Risk-Based Alerting
 
-**Objective:** Replace the fake `±15%` chart band with calibrated 50%/90% Fan Charts, surface calibration metrics on Tab 5, and upgrade `app/notify.py` to two-tier conformal risk alerting.
+**Objective:** Replace the fake `±15%` chart band with calibrated 50%/90% Fan Charts, surface probabilistic risk consistently across KPI Card #2 / Tab 0 / Tab 1 / Tab 5 (Live coverage + `M0`–`M4` backtest + 40-state ACI snapshot), upgrade `app/notify.py` to two-tier conformal risk alerting, and lock in full Phase 5 unit/AppTest coverage without modifying live repo CSVs (D17/D21).
+
+**Locked Phase 5 Decisions (`D18`–`D21`):**
+- **P5-1 (`D18` — `app/notify.py` Threshold Override & Daily Summary in v3):** Default v3 thresholds are `(37.5, 75.0)` (`>=`); explicit `threshold` arg or `NOTIFY_THRESHOLD` env overrides the Orange threshold (if `>= 75.0`, evaluates Red tier only at `>= override`). Keep v2 `--daily-summary` behavior (alert message lists only `WATCH`/`CONFIRMED` provinces; calm summary lists all 8 provinces when all are `NORMAL`). Legacy fallback (no prob cols) keeps `> 50.0` untouched.
+- **P5-2 (`D19` — Dashboard Probabilistic UI Scope):** Upgrade **Tab 1** + **Tab 5** per spec, plus non-breaking probabilistic additions on **KPI Card #2** (sub-label `90% สูงสุด XX.X µg/m³`) and **Tab 0** (`render_province_overview`: 24h `90% สูงสุด` + `Watch`/`Confirmed` risk badge aligned with `notify.py`). Leave **Tab 2** unchanged in Phase 5.
+- **P5-3 (`D20` — Tab 5 Probabilistic Layout):** Add 3 blocks below existing Point Evaluation: (1) Live Probabilistic KPIs (`PICP 90%` vs `90%`, `PICP 50%`, `MPIW 90%`, `Winkler 90%`, or clean `st.info` waiting notice while `NaN`), (2) Offline 2025 Probabilistic Backtest (`M0`–`M4`) chart + Overall table (column named `"Model"`, NEVER `"Method"`) with Wilcoxon `p_holm` badges + expanders for Thailand Regimes / Burning vs. Non-Burning and Cost-Sensitive 24h Alerting, and (3) `st.expander` for 40-State Live ACI Snapshot (`predictions/aci_state.json`).
+- **P5-4 (`D21` — Live CSV Isolation & Phase 5 Test Coverage):** Keep live repo CSVs (`dashboard_data.csv`, `predictions/*.csv`, `aci_state.json`) untouched during Phase 5 (D17). Add optional `now_th` to `run_notify()` and `--data-path` CLI arg to `app/notify.py`; fix the pre-existing date-hardcoded test in `tests/test_notify.py`; expand `tests/test_notify.py` and `tests/test_dashboard_theme.py` in Phase 5 to cover v3 Fan Chart (Light/Dark), all 5 Risk Tiers, display-only `prob_gt_*` proof, and Tab 5 probabilistic backtest/ACI rendering.
 
 **Files to Modify:**
-1. `app/components.py`
-2. `app/main.py`
-3. `app/notify.py`
+1. `app/notify.py`
+2. `app/components.py`
+3. `app/main.py`
+4. `tests/test_notify.py`
+5. `tests/test_dashboard_theme.py`
+
+#### Critical Implementation Guardrails (Verified Against Existing Code & Tests)
+- **Tab 5 Live Metrics Clobber Prevention:** `app/main.py` merges `metrics_df` with `_compute_live_metrics_from_joined(live_joined)` using `drop_duplicates(["date", "horizon_h"], keep="last")`. You **MUST** extend `load_model_metrics()`, `load_predictions_history()`, AND `_compute_live_metrics_from_joined()` to parse/compute `PROBABILISTIC_METRICS_COLS` (`picp_90`, `picp_50`, `mpiw_90`, `winkler_90`), otherwise `keep="last"` overwrites `model_metrics.csv` probabilistic values with `NaN`.
+- **`test_dashboard_theme.py` Table & Caption Assertions:**
+  - `tests/test_dashboard_theme.py:194-198` asserts `len([d for d in at.dataframe if "Method" in d.value.columns]) == 1`. Therefore the new `M0`–`M4` Probabilistic Backtest dataframe in Tab 5 **MUST name its model column `"Model"`** (never `"Method"`).
+  - `tests/test_dashboard_theme.py:190` asserts `"XGBoost Multi-Horizon (59 features)" in captions_text`. Keep `_format_model_caption()` preserving that exact substring (leave as-is or append ` + CQR-ACI`).
+- **Fan Chart Geometry & Peak Guardrails:**
+  - Use `shape="linear"` (NOT `shape="spline"`) for the 90%/50% fan polygons and `pm25_p50` line so cubic spline overshoot never dips below `0` or visually crosses bands.
+  - Compute `peak_idx` strictly on forecast rows (`is_predicted == True`), excluding the stitched historical anchor point `hist.iloc[[-1]]` so the peak annotation never points to a past observation.
+  - Guard `y_max` against all-`NaN` `PM25` slices before `max(...)`.
 
 #### Exact File-by-File Edit Checklist
 
-##### 5.1 `app/components.py`
+##### 5.1 `app/notify.py` (Implement First so `classify_risk_tier` Can Be Reused by `components.py` / `main.py`)
+- Import `NOTIFY_THRESHOLD_MODERATE` alongside `NOTIFY_THRESHOLD_HIGH`, `NOTIFY_THRESHOLD_DANGER`, `TIMEZONE` from `app.config`.
+- Extend `_resolve_threshold(threshold: float | None, default: float = float(NOTIFY_THRESHOLD_HIGH)) -> float` backward-compatibly so v3 mode passes `default=float(NOTIFY_THRESHOLD_MODERATE)` (`37.5`) while legacy mode keeps `default=float(NOTIFY_THRESHOLD_HIGH)` (`50.0`).
+- Add pure helper `classify_risk_tier(p50_max: float, ci90_upper_max: float, *, orange_threshold: float = float(NOTIFY_THRESHOLD_MODERATE), red_threshold: float = float(NOTIFY_THRESHOLD_DANGER)) -> tuple[str, int]` strictly following `MATH_SPEC.md` Section 8.1 & Decision P5-1:
+  - `eff_red = max(float(red_threshold), float(orange_threshold))`
+  - `p50_max >= eff_red` → `("CONFIRMED_RED", 4)`
+  - `ci90_upper_max >= eff_red` → `("WATCH_RED", 3)`
+  - if `orange_threshold < eff_red`:
+    - `p50_max >= orange_threshold` → `("CONFIRMED_ORANGE", 2)`
+    - `ci90_upper_max >= orange_threshold` → `("WATCH_ORANGE", 1)`
+  - else → `("NORMAL", 0)`
+- Add pure helper `format_prob_display(prob: float | None) -> str`:
+  - `None` or non-finite/`NaN` → `""`
+  - `prob >= 0.95` → `">95%"`
+  - `prob <= 0.05` → `"<5%"`
+  - else → `f"{prob * 100:.0f}%"`
+- Inside `build_alert_message(...)` (preserve exact signature):
+  - Check `has_prob = {"pm25_p50", "ci90_upper"}.issubset(fore_24h.columns) and fore_24h[["pm25_p50", "ci90_upper"]].notna().all(axis=1).any()`.
+  - **When `has_prob` is True (v3 Risk-Based Mode):**
+    - Resolve `orange_thresh = _resolve_threshold(threshold, default=float(NOTIFY_THRESHOLD_MODERATE))` and `red_thresh = float(NOTIFY_THRESHOLD_DANGER)` (`eff_red = max(red_thresh, orange_thresh)`).
+    - Aggregate per province over the 24h window (`dropna(subset=["pm25_p50", "ci90_upper"])`): `p50_max = max(pm25_p50)`, `ci90_upper_max = max(ci90_upper)`, plus optional `prob_37_5 = max(prob_gt_37_5)` and `prob_75_0 = max(prob_gt_75_0)` (numeric-coerced, `None` if absent/all-NaN).
+    - Classify every province with `classify_risk_tier(p50_max, ci90_upper_max, orange_threshold=orange_thresh, red_threshold=red_thresh)`.
+    - Sort descending by `(priority_rank, p50_max, ci90_upper_max)`.
+    - Filter `alerts = ranking[ranking["priority_rank"] >= 1]`.
+    - If `alerts` is non-empty: format alert message listing ONLY alerted provinces (matching v2 behavior per P5-1), showing Tier badge + `P50` + `ขอบบน 90%` + **display-only** $P(\text{PM2.5} > T)$ (show `โอกาส >75` only on Red tiers when `eff_red == 75.0` and `prob_75_0` is finite; show `โอกาส >37.5` only on Orange tiers when `orange_thresh == 37.5` and `prob_37_5` is finite):
+      - `CONFIRMED_RED`: `🔴 [Confirmed] {prov}: P50 {p50:.1f} | 90% สูงสุด {u90:.1f} µg/m³ (โอกาส >75: {p75_txt})`
+      - `WATCH_RED`: `⚠️🔴 [Watch] {prov}: P50 {p50:.1f} | 90% สูงสุด {u90:.1f} µg/m³ (โอกาส >75: {p75_txt})`
+      - `CONFIRMED_ORANGE`: `🟠 [Confirmed] {prov}: P50 {p50:.1f} | 90% สูงสุด {u90:.1f} µg/m³ (โอกาส >37.5: {p37_txt})`
+      - `WATCH_ORANGE`: `⚠️🟠 [Watch] {prov}: P50 {p50:.1f} | 90% สูงสุด {u90:.1f} µg/m³ (โอกาส >37.5: {p37_txt})`
+      (Omit the parenthetical cleanly if the corresponding prob string is `""`.)
+    - If `alerts` is empty: return `None` unless `include_summary` is True; when `include_summary` is True, format calm daily summary for all provinces using `P50` and `90% สูงสุด` (with `_format_calm_level(p50_max)` emoji/label and threshold note `orange_thresh:g`).
+  - **When `has_prob` is False (Legacy Mode):** preserve the exact existing v2 logic (`> 50` default) untouched so all existing v2 tests stay 100% green.
+- Extend `run_notify(..., now_th: pd.Timestamp | None = None) -> bool` (optional kwarg forwarded to `build_alert_message()`) and add optional `--data-path` (Path) CLI flag to `argparse` in `__main__` so v3 dry-runs can be invoked cleanly against synthetic/temp v3 CSVs without touching live repo files (P5-4).
+- Never introduce placeholder URLs (`pm25-warning.streamlit.app`, `notify-api.line.me`).
+
+##### 5.2 `app/components.py`
 - In `get_theme_palette(dark_mode)`: add 3 new tokens (keeping all existing tokens unchanged!):
   - Dark mode: `"fan90_fill": "rgba(255, 138, 101, 0.14)"`, `"fan50_fill": "rgba(255, 138, 101, 0.30)"`, `"p50_line": "#ff8a65"`
   - Light mode: `"fan90_fill": "rgba(255, 112, 67, 0.14)"`, `"fan50_fill": "rgba(255, 112, 67, 0.28)"`, `"p50_line": "#ff7043"`
 - In `plot_7day_forecast(prov_data, province, now=None, dark_mode=False)`:
-  - Detect probabilistic columns: `has_prob = {"pm25_p50", "ci50_lower", "ci50_upper", "ci90_lower", "ci90_upper"}.issubset(fore.columns) and fore["ci90_upper"].notna().any()`.
+  - Keep `fore_only = d[d["is_predicted"] == True].copy()` separate from stitched `fore` (which prepends `hist.iloc[[-1]]`).
+  - Detect probabilistic columns on `fore_only`: `has_prob = {"pm25_p50", "ci50_lower", "ci50_upper", "ci90_lower", "ci90_upper"}.issubset(fore_only.columns) and fore_only["ci90_upper"].notna().any()`.
   - **If `has_prob` is True:**
-    - When stitching the anchor point `hist.iloc[[-1]]` onto `fore` so bands fan smoothly from the last observed actual PM2.5, fill that anchor row's `pm25_p50`, `ci50_lower`, `ci50_upper`, `ci90_lower`, `ci90_upper` with `hist.iloc[-1]["PM25"]`!
+    - When stitching anchor row `hist.iloc[[-1]]` onto `fore`, fill that anchor row's `pm25_p50`, `ci50_lower`, `ci50_upper`, `ci90_lower`, `ci90_upper`, and `predicted` with `hist.iloc[-1]["PM25"]` so both bands fan smoothly from the last observed value.
     - Trace order:
       1. Background danger zones (`37.5–75`, `75–500`).
-      2. **90% Outer Fan Band** (`ci90_upper` → `ci90_lower`, `fill="toself"`, `fillcolor=pal["fan90_fill"]`, name `"ช่วงความเชื่อมั่น 90% (CQR-ACI)"`).
-      3. **50% Inner Fan Band** (`ci50_upper` → `ci50_lower`, `fill="toself"`, `fillcolor=pal["fan50_fill"]`, name `"ช่วงความเชื่อมั่น 50%"`).
+      2. **90% Outer Fan Band** (`ci90_upper` → `ci90_lower`, `fill="toself"`, `fillcolor=pal["fan90_fill"]`, `line=dict(color="rgba(255,255,255,0)", shape="linear")`, `hoverinfo="skip"`, name `"ช่วงความเชื่อมั่น 90% (CQR-ACI)"`).
+      3. **50% Inner Fan Band** (`ci50_upper` → `ci50_lower`, `fill="toself"`, `fillcolor=pal["fan50_fill"]`, `line=dict(color="rgba(255,255,255,0)", shape="linear")`, `hoverinfo="skip"`, name `"ช่วงความเชื่อมั่น 50%"`).
       4. **Historical Actual** (`hist["PM25"]`, `pal["actual_line"]`).
-      5. **Median Forecast (`pm25_p50`)** (`pal["p50_line"]`, width `3.5`, name `"พยากรณ์กลาง (Median P50)"`) with `customdata` carrying `(ci50_lower, ci50_upper, ci90_lower, ci90_upper, predicted)` so unified hover displays Median, 50% band, 90% band, and Point forecast.
-    - Set `y_max = max(150, actual_max * 1.1, float(fore["ci90_upper"].max()) * 1.08)` so the 90% upper bound is never clipped off-chart!
-    - Peak annotation points to max `pm25_p50` (and mentions 90% upper bound, e.g., `สูงสุด P50: 42 (90% ถึง 58)`).
-  - **If `has_prob` is False (legacy fallback for tests/old CSVs):** keep existing `±15%` rendering intact so `tests/test_dashboard_theme.py` never regresses.
+      5. **Median Forecast (`pm25_p50`)** (`pal["p50_line"]`, width `3.5`, `shape="linear"`, name `"พยากรณ์กลาง (Median P50)"`) with `customdata` carrying `(ci50_lower, ci50_upper, ci90_lower, ci90_upper, predicted)` so unified hover shows Median P50, 50% band, 90% band, and Point forecast.
+    - Peak annotation computed strictly on `fore_only` (`fore_only["pm25_p50"].idxmax()`): e.g. `สูงสุด P50: {p50:.0f} (90% ถึง {u90:.0f} µg/m³)`.
+    - NaN-safe `y_max = max(150.0, actual_max * 1.1, float(fore_only["ci90_upper"].max()) * 1.08)` so the 90% upper bound is never clipped.
+  - **If `has_prob` is False (legacy fallback):** keep existing `±15%` rendering intact (with NaN-safe `actual_max`) so legacy CSVs and tests never regress.
+- In `render_province_overview(all_data, now, dark_mode=False)` (Decision P5-2):
+  - Detect `has_prob = {"pm25_p50", "ci90_upper"}.issubset(forecast_24h.columns) and forecast_24h[["pm25_p50", "ci90_upper"]].notna().all(axis=1).any()`.
+  - When `has_prob` is True: aggregate per province `p50_max = max(pm25_p50)`, `ci90_upper_max = max(ci90_upper)`, classify via `classify_risk_tier(p50_max, ci90_upper_max)`, rank descending by `(priority_rank, p50_max, ci90_upper_max)`, and display `P50 สูงสุด` + sub-line `90% สูงสุด {u90:.1f} µg/m³` + compact risk tier badge (`Confirmed Red` / `Watch Red` / `Confirmed Orange` / `Watch Orange` / `ปกติ`) aligned with `app/notify.py`.
+  - When `has_prob` is False: preserve exact existing point-forecast card layout.
 
-##### 5.2 `app/main.py`
-- **Tab 1 (`พยากรณ์ 7 วัน`):** If `pm25_p50` and `ci90_upper` exist in `fore_period`, enhance the daily 7-day summary table with `ค่ากลาง (P50 สูงสุด)`, `ขอบบน 90% (CI90 Upper)` and risk badge (`Confirmed` / `Watch` / `ปกติ`).
-- **Tab 5 (`Model Performance`):**
-  - Load `predictions/aci_state.json` (if present) and `data/processed/probabilistic_backtest_metrics.json` (if present) via `@st.cache_data` helpers returning `None` gracefully if missing.
-  - Display Live Probabilistic KPIs (`PICP 90%` vs target `90%`, `MPIW 90%`, `Winkler Score 90%`) when non-null in `eval_df`.
-  - Add a clean expandable/section table showing the `M0`–`M4` 2025 Probabilistic Backtest comparison (Overall + Thailand Regimes `<37.5`, `37.5–75.0`, `>75.0`) and current ACI $(\alpha_{\text{lo}}, \alpha_{\text{hi}})$ snapshot across the 8 provinces.
+##### 5.3 `app/main.py`
+- **Cached Loaders & Live Metrics Fix (Critical Guardrail):**
+  - Import `PROBABILISTIC_METRICS_COLS, winkler_score` from `src.modeling.conformal` and `classify_risk_tier` from `app.notify` (with `try/except ImportError` fallback).
+  - Add `@st.cache_data` helpers `load_probabilistic_backtest_metrics() -> dict | None` (reads `data/processed/probabilistic_backtest_metrics.json`) and `load_aci_state() -> dict | None` (reads `predictions/aci_state.json`); both return `None` gracefully if missing/empty/malformed.
+  - Extend `load_model_metrics()` to coerce `*PROBABILISTIC_METRICS_COLS` (`picp_90`, `picp_50`, `mpiw_90`, `winkler_90`) via `pd.to_numeric(..., errors="coerce")` (default `np.nan` if column absent).
+  - Extend `load_predictions_history()` to coerce optional `("pm25_p50", "ci50_lower", "ci50_upper", "ci90_lower", "ci90_upper")` (default `np.nan`, never dropping legacy 7-column rows).
+  - Extend `_compute_live_metrics_from_joined(joined)` to include `*PROBABILISTIC_METRICS_COLS` and compute `picp_90`, `picp_50`, `mpiw_90`, `winkler_90` whenever `ci90_lower`/`ci90_upper` (and `ci50_lower`/`ci50_upper` for `picp_50`) are non-null, matching `app/evaluate_daily.py` exactly so `keep="last"` never overwrites live probabilistic metrics with `NaN`.
+  - Keep `_format_model_caption()` containing exact substring `"XGBoost Multi-Horizon (59 features)"` (optionally append `" + CQR-ACI"` when `model_bundle.get("quantile_models")` is non-empty).
+- **KPI Card #2 (`สูงสุดพยากรณ์ 7 วัน`, Decision P5-2):**
+  - Keep primary card rendering (`pm25_pred_max` or `pm25_p50` max); if `ci90_upper` exists and is non-null in `fore_period`, add a clean sub-line showing `ขอบบน 90%: {ci90_max:.1f} µg/m³`.
+- **Tab 1 (`พยากรณ์ 7 วัน`):**
+  - If `{"pm25_p50", "ci90_upper"}.issubset(fore_period.columns)` and `fore_period["ci90_upper"].notna().any()`: enrich daily 7-day summary table with `ค่ากลาง (P50 สูงสุด)`, `ขอบบน 90% (CI90 Upper)`, and risk tier badge from `classify_risk_tier(p50_max, ci90_upper_max)` (`🔴 Confirmed Red`, `⚠️🔴 Watch Red`, `🟠 Confirmed Orange`, `⚠️🟠 Watch Orange`, `✅ ปกติ`) alongside existing daily summary stats. Keep legacy table fallback when prob cols are absent.
+- **Tab 5 (`Model Performance`, Decision P5-3):**
+  - Keep existing Live Point Evaluation + Offline 2025 Point Backtest (`Method` column table + `Horizon h=1 Evaluation` expander) 100% intact.
+  - **Block 1 — Live Probabilistic Calibration KPIs** (inside Live Forecast Evaluation section):
+    - If `eval_df` has non-null `picp_90`/`winkler_90` (for `focus_df`, falling back to overall `eval_df`): display 4 KPI metrics (`PICP 90%` with delta vs `90.0%` target, `PICP 50%`, `MPIW 90%`, `Winkler Score 90%`).
+    - Otherwise display a clean `st.info` note explaining live probabilistic coverage will populate after the first v3 forecasts mature (zero broken `N/A` cards).
+  - **Block 2 — Offline 2025 Probabilistic Backtest (`M0`–`M4`)** (when `load_probabilistic_backtest_metrics()` is not `None`):
+    - Render grouped Plotly comparison chart (`Winkler 90%` & `PICP 90%` with `90%` horizontal target line, themed via `_style_plotly_fig`) + Overall `M0`–`M4` summary dataframe using column name **`"Model"`** (NEVER `"Method"`!) with `PICP 90%`, `MPIW 90%`, `Winkler 90%`, `Avg Pinball`, and Wilcoxon `p_holm` (`wilcoxon_tests["overall"][f"M4_vs_{m}"]["p_holm"]`).
+    - Expander 1: **Thailand PM2.5 Regimes (`lt_37_5`, `37_5_to_75_0`, `gt_75_0`) & Seasonal Split (`burning_jan_apr`, `non_burning_may_dec`)** tables (also using column `"Model"`).
+    - Expander 2: **Cost-Sensitive 24h Peak Alerting (`37.5` & `75.0` µg/m³)** table from `cost_sensitive_alerting[T]["triggers"]` showing Recall, Precision, F1, and Expected Cost (`κ=5`, `κ=10`) across `point`, `p50`, and `M0_ci90_upper`..`M4_ci90_upper`.
+  - **Block 3 — Live 40-State ACI Snapshot (`predictions/aci_state.json`)** (when `load_aci_state()` is not `None`):
+    - Clean `st.expander("🎛️ สถานะ Adaptive Conformal Inference (40 States: 8 จังหวัด × 5 Buckets)", expanded=False)` displaying metadata (`updated_at_utc`, `alpha_target`) and a sortable dataframe of `(Province, Bucket, alpha_lo, alpha_hi, residual_ema, n_updates, rolling_picp_90, last_matured)`.
 
-##### 5.3 `app/notify.py`
-- Add pure helper `classify_risk_tier(p50_max: float, ci90_upper_max: float) -> tuple[str, int]` returning `(tier_code, priority_rank)` strictly following `MATH_SPEC.md` Section 8.1:
-  - `p50_max >= 75.0` → `("CONFIRMED_RED", 4)`
-  - `ci90_upper_max >= 75.0` → `("WATCH_RED", 3)`
-  - `p50_max >= 37.5` → `("CONFIRMED_ORANGE", 2)`
-  - `ci90_upper_max >= 37.5` → `("WATCH_ORANGE", 1)`
-  - else → `("NORMAL", 0)`
-- Add pure helper `format_prob_display(prob: float | None) -> str`:
-  - `None`/`NaN` → `""`
-  - `prob >= 0.95` → `">95%"`
-  - `prob <= 0.05` → `"<5%"`
-  - else → `f"{prob * 100:.0f}%"`
-- Inside `build_alert_message(...)`:
-  - Check `has_prob = {"pm25_p50", "ci90_upper"}.issubset(fore_24h.columns) and fore_24h[["pm25_p50", "ci90_upper"]].notna().all(axis=1).any()`.
-  - **When `has_prob` is True (v3 Risk-Based Mode):**
-    - Aggregate per province over the 24h window: `p50_max = max(pm25_p50)`, `ci90_upper_max = max(ci90_upper)`, `prob_37_5 = max(prob_gt_37_5)` (if present), `prob_75_0 = max(prob_gt_75_0)` (if present).
-    - Classify every province with `classify_risk_tier(p50_max, ci90_upper_max)`.
-    - Sort descending by `(priority_rank, p50_max, ci90_upper_max)`.
-    - Trigger alert if any province has `priority_rank >= 1` (`WATCH_ORANGE` or higher).
-    - Format each alerted province clearly showing Tier badge + `P50` + `ขอบบน 90%` + **display-only** $P(\text{PM2.5} > T)$:
-      - e.g. `🔴 [Confirmed] Chiang Mai: P50 82.4 | 90% สูงสุด 104.2 µg/m³ (โอกาส >75: 68%)`
-      - e.g. `⚠️🔴 [Watch] Chiang Rai: P50 61.0 | 90% สูงสุด 81.5 µg/m³ (โอกาส >75: 18%)`
-      - e.g. `🟠 [Confirmed] Lampang: P50 44.2 | 90% สูงสุด 59.8 µg/m³ (โอกาส >37.5: 72%)`
-      - e.g. `⚠️🟠 [Watch] Nan: P50 31.5 | 90% สูงสุด 42.1 µg/m³ (โอกาส >37.5: 24%)`
-    - If all provinces are `NORMAL`: return `None` unless `include_summary` is True (in which case format the calm daily summary with `P50` and `90% upper`).
-  - **When `has_prob` is False (Legacy Mode):** preserve the exact existing v2 logic untouched so all existing tests in `tests/test_notify.py` stay 100% green!
+##### 5.4 `tests/test_notify.py` & `tests/test_dashboard_theme.py` (Decision P5-4)
+- **`tests/test_notify.py`:**
+  - Fix `test_daily_summary_mode_and_threshold_override` line 397 by passing `now_th=now_th` to `run_notify()` (eliminating the wall-clock date failure).
+  - Add dedicated v3 tests covering:
+    1. All 5 risk tiers (`CONFIRMED_RED`, `WATCH_RED`, `CONFIRMED_ORANGE`, `WATCH_ORANGE`, `NORMAL`) + descending priority ordering.
+    2. **Display-only proof for `prob_gt_*`:** setting `prob_gt_75_0 = 0.99` when `ci90_upper = 70.0 < 75.0` MUST NOT trigger `WATCH_RED` (only conformal `p50`/`ci90_upper` triggers alerts).
+    3. `format_prob_display()` edge cases (`0.95 -> ">95%"`, `0.05 -> "<5%"`, `0.684 -> "68%"`, `None`/`NaN -> ""`).
+    4. Threshold override in v3 mode (`NOTIFY_THRESHOLD=50.0` overrides Orange threshold while keeping Red at `75.0`; `threshold=80.0` triggers Red only) + calm v3 `--daily-summary` when all provinces are `NORMAL`.
+    5. Legacy v2 fallback tests remain 100% green without modification to legacy assertions.
+- **`tests/test_dashboard_theme.py`:**
+  - Add tests verifying `plot_7day_forecast()` with v3 probabilistic columns in both Light & Dark modes: renders 90% and 50% fan band traces + `pm25_p50` centerline (`shape="linear"`), stitches anchor cleanly, places peak annotation on forecast rows (not past anchor even when past `PM25` is higher), and sets `y_max >= ci90_upper.max()`.
+  - Add test verifying `render_province_overview()` and Tab 5 helper builders (`_compute_live_metrics_from_joined` preserving `picp_90`/`winkler_90`, probabilistic backtest table using `"Model"` not `"Method"`, and ACI 40-state table) work cleanly.
+  - Verify `test_streamlit_apptest_renders_light_and_dark_mode_without_errors()` passes cleanly in both Light & Dark modes with `probabilistic_backtest_metrics.json` and `aci_state.json` live on disk!
 
 #### Phase 5 Verification Commands
 ```powershell
 python -m pytest tests/test_notify.py tests/test_dashboard_theme.py -v
 python app/notify.py --dry-run --daily-summary
+python -c "import tempfile, pandas as pd; from pathlib import Path; from app.notify import build_alert_message; now=pd.Timestamp('2026-03-15 07:00:00'); df=pd.DataFrame([{'Datetime':'2026-03-15 15:00:00','Province':'Chiang Mai','PM25':float('nan'),'predicted':80.0,'is_predicted':True,'pm25_p50':82.4,'ci50_lower':70.0,'ci50_upper':92.0,'ci90_lower':60.0,'ci90_upper':104.2,'prob_gt_37_5':0.95,'prob_gt_75_0':0.68},{'Datetime':'2026-03-15 15:00:00','Province':'Nan','PM25':float('nan'),'predicted':31.0,'is_predicted':True,'pm25_p50':31.5,'ci50_lower':26.0,'ci50_upper':36.0,'ci90_lower':21.0,'ci90_upper':42.1,'prob_gt_37_5':0.24,'prob_gt_75_0':0.05}]); td=tempfile.TemporaryDirectory(); p=Path(td.name)/'v3.csv'; df.to_csv(p,index=False); msg=build_alert_message(data_path=p, now_th=now); td.cleanup(); print(msg); assert '[Confirmed]' in msg and '[Watch]' in msg"
 ```
+Then update `PROGRESS.md` and create local commit `feat(ui,notify): add CQR-ACI fan charts, Tab 5 calibration views, and two-tier risk alerts` (do not `git push`).
 
 ---
 

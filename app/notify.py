@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from pathlib import Path
@@ -17,9 +18,19 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
-    from app.config import NOTIFY_THRESHOLD_DANGER, NOTIFY_THRESHOLD_HIGH, TIMEZONE
+    from app.config import (
+        NOTIFY_THRESHOLD_DANGER,
+        NOTIFY_THRESHOLD_HIGH,
+        NOTIFY_THRESHOLD_MODERATE,
+        TIMEZONE,
+    )
 except ImportError:  # pragma: no cover
-    from config import NOTIFY_THRESHOLD_DANGER, NOTIFY_THRESHOLD_HIGH, TIMEZONE
+    from config import (
+        NOTIFY_THRESHOLD_DANGER,
+        NOTIFY_THRESHOLD_HIGH,
+        NOTIFY_THRESHOLD_MODERATE,
+        TIMEZONE,
+    )
 
 load_dotenv()
 
@@ -117,7 +128,10 @@ def _format_calm_level(val: float) -> tuple[str, str]:
     return "🟠", "ปานกลาง"
 
 
-def _resolve_threshold(threshold: float | None) -> float:
+def _resolve_threshold(
+    threshold: float | None,
+    default: float = float(NOTIFY_THRESHOLD_HIGH),
+) -> float:
     """Resolve alert threshold from explicit arg, NOTIFY_THRESHOLD env, or default."""
     if threshold is not None:
         return float(threshold)
@@ -126,8 +140,50 @@ def _resolve_threshold(threshold: float | None) -> float:
         try:
             return float(env_val)
         except ValueError:
-            print(f"  WARN: Invalid NOTIFY_THRESHOLD={env_val!r}; using {NOTIFY_THRESHOLD_HIGH}.")
-    return float(NOTIFY_THRESHOLD_HIGH)
+            print(f"  WARN: Invalid NOTIFY_THRESHOLD={env_val!r}; using {default:g}.")
+    return float(default)
+
+
+def classify_risk_tier(
+    p50_max: float,
+    ci90_upper_max: float,
+    *,
+    orange_threshold: float = float(NOTIFY_THRESHOLD_MODERATE),
+    red_threshold: float = float(NOTIFY_THRESHOLD_DANGER),
+) -> tuple[str, int]:
+    """Classify 24h probabilistic forecast peak into two-tier Watch/Confirmed risk levels."""
+    orange_t = float(orange_threshold)
+    eff_red = max(float(red_threshold), orange_t)
+    p50 = float(p50_max)
+    u90 = float(ci90_upper_max)
+
+    if p50 >= eff_red:
+        return "CONFIRMED_RED", 4
+    if u90 >= eff_red:
+        return "WATCH_RED", 3
+    if orange_t < eff_red:
+        if p50 >= orange_t:
+            return "CONFIRMED_ORANGE", 2
+        if u90 >= orange_t:
+            return "WATCH_ORANGE", 1
+    return "NORMAL", 0
+
+
+def format_prob_display(prob: float | None) -> str:
+    """Format display-only exceedance probability P(PM2.5 > T) with >=95% / <=5% clipping."""
+    if prob is None:
+        return ""
+    try:
+        val = float(prob)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(val):
+        return ""
+    if val >= 0.95:
+        return ">95%"
+    if val <= 0.05:
+        return "<5%"
+    return f"{val * 100:.0f}%"
 
 
 def _resolve_daily_summary(daily_summary: bool | None) -> bool:
@@ -142,6 +198,121 @@ def _resolve_daily_summary(daily_summary: bool | None) -> bool:
     }
 
 
+def _build_probabilistic_alert_message(
+    fore_24h: pd.DataFrame,
+    today_str: str,
+    resolved_url: str,
+    include_summary: bool,
+    threshold: float | None,
+) -> str | None:
+    """Build v3 conformal Watch/Confirmed risk message with display-only exceedance prob."""
+    prob_df = fore_24h.copy()
+    prob_df["pm25_p50"] = pd.to_numeric(prob_df["pm25_p50"], errors="coerce")
+    prob_df["ci90_upper"] = pd.to_numeric(prob_df["ci90_upper"], errors="coerce")
+    for p_col in ("prob_gt_37_5", "prob_gt_75_0"):
+        if p_col in prob_df.columns:
+            prob_df[p_col] = pd.to_numeric(prob_df[p_col], errors="coerce")
+
+    prob_valid = prob_df.dropna(subset=["pm25_p50", "ci90_upper"])
+    if prob_valid.empty:
+        print("  Info: No valid probabilistic forecast values found for next 24h.")
+        return None
+
+    agg_spec: dict[str, tuple[str, str]] = {
+        "p50_max": ("pm25_p50", "max"),
+        "ci90_upper_max": ("ci90_upper", "max"),
+    }
+    if "prob_gt_37_5" in prob_valid.columns:
+        agg_spec["prob_37_5"] = ("prob_gt_37_5", "max")
+    if "prob_gt_75_0" in prob_valid.columns:
+        agg_spec["prob_75_0"] = ("prob_gt_75_0", "max")
+
+    ranking = prob_valid.groupby("Province", as_index=False).agg(**agg_spec)
+    orange_thresh = _resolve_threshold(threshold, default=float(NOTIFY_THRESHOLD_MODERATE))
+    red_thresh = float(NOTIFY_THRESHOLD_DANGER)
+    eff_red = max(red_thresh, orange_thresh)
+
+    tiers = [
+        classify_risk_tier(
+            r.p50_max,
+            r.ci90_upper_max,
+            orange_threshold=orange_thresh,
+            red_threshold=red_thresh,
+        )
+        for r in ranking.itertuples(index=False)
+    ]
+    ranking["tier"] = [t[0] for t in tiers]
+    ranking["priority_rank"] = [t[1] for t in tiers]
+    ranking = ranking.sort_values(
+        ["priority_rank", "p50_max", "ci90_upper_max"],
+        ascending=[False, False, False],
+    ).reset_index(drop=True)
+
+    alerts = ranking[ranking["priority_rank"] >= 1]
+    if alerts.empty:
+        if not include_summary:
+            print("  Info: No provinces exceed the notification threshold.")
+            return None
+
+        thresh_label = f"{orange_thresh:g}"
+        lines = [
+            f"🌤️ สรุปพยากรณ์ PM2.5 ภาคเหนือ [{today_str}]",
+            "",
+            f"✅ ทุกจังหวัดอยู่ในเกณฑ์ปกติ (ไม่เกิน {thresh_label} µg/m³ ใน 24h ข้างหน้า)",
+            "",
+            "ค่าสูงสุด 24h รายจังหวัด:",
+        ]
+        for _, row in ranking.iterrows():
+            province = row["Province"]
+            p50_val = float(row["p50_max"])
+            u90_val = float(row["ci90_upper_max"])
+            emoji, label = _format_calm_level(p50_val)
+            lines.append(
+                f"{emoji} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³ ({label})"
+            )
+        if resolved_url:
+            lines.append("")
+            lines.append(f"ดูรายละเอียด:\n{resolved_url}")
+        return "\n".join(lines)
+
+    tier_prefixes = {
+        "CONFIRMED_RED": "🔴 [Confirmed]",
+        "WATCH_RED": "⚠️🔴 [Watch]",
+        "CONFIRMED_ORANGE": "🟠 [Confirmed]",
+        "WATCH_ORANGE": "⚠️🟠 [Watch]",
+    }
+    lines = [
+        f"🚨 แจ้งเตือน PM2.5 ภาคเหนือ [{today_str}]",
+        "",
+        "จังหวัดที่น่าเป็นห่วง (24h ข้างหน้า):",
+    ]
+    for _, row in alerts.iterrows():
+        province = row["Province"]
+        p50_val = float(row["p50_max"])
+        u90_val = float(row["ci90_upper_max"])
+        tier = str(row["tier"])
+        prefix = tier_prefixes[tier]
+
+        prob_note = ""
+        if tier in ("CONFIRMED_RED", "WATCH_RED") and math.isclose(eff_red, 75.0):
+            p75_txt = format_prob_display(row.get("prob_75_0"))
+            if p75_txt:
+                prob_note = f" (โอกาส >75: {p75_txt})"
+        elif tier in ("CONFIRMED_ORANGE", "WATCH_ORANGE") and math.isclose(orange_thresh, 37.5):
+            p37_txt = format_prob_display(row.get("prob_37_5"))
+            if p37_txt:
+                prob_note = f" (โอกาส >37.5: {p37_txt})"
+
+        lines.append(
+            f"{prefix} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³{prob_note}"
+        )
+
+    if resolved_url:
+        lines.append("")
+        lines.append(f"ดูรายละเอียด:\n{resolved_url}")
+    return "\n".join(lines)
+
+
 def build_alert_message(
     data_path: Path = DEFAULT_DATA_PATH,
     dashboard_url: str | None = None,
@@ -150,13 +321,16 @@ def build_alert_message(
     threshold: float | None = None,
 ) -> str | None:
     """Build PM2.5 alert (or daily summary) message for the next 24h."""
-    if not data_path.exists():
-        print(f"  Error: {data_path.name} not found ({data_path}).")
+    data_p = Path(data_path)
+    if not data_p.exists():
+        print(f"  Error: {data_p.name} not found ({data_p}).")
         return None
 
-    df = pd.read_csv(data_path, parse_dates=["Datetime"])
-    required_cols = {"Datetime", "Province", "predicted", "is_predicted"}
-    if df.empty or not required_cols.issubset(df.columns):
+    df = pd.read_csv(data_p, parse_dates=["Datetime"])
+    base_required = {"Datetime", "Province", "is_predicted"}
+    has_pred_col = "predicted" in df.columns
+    has_prob_cols = {"pm25_p50", "ci90_upper"}.issubset(df.columns)
+    if df.empty or not base_required.issubset(df.columns) or not (has_pred_col or has_prob_cols):
         print("  Info: dashboard_data.csv is empty or missing required columns.")
         return None
 
@@ -186,6 +360,33 @@ def build_alert_message(
         print("  Info: No forecast data found for next 24h.")
         return None
 
+    today_str = now_th.strftime("%d %b %Y")
+    resolved_url = (
+        os.environ.get("DASHBOARD_URL", "").strip()
+        if dashboard_url is None
+        else dashboard_url.strip()
+    )
+    include_summary = _resolve_daily_summary(daily_summary)
+
+    has_prob = False
+    if {"pm25_p50", "ci90_upper"}.issubset(fore_24h.columns):
+        p50_num = pd.to_numeric(fore_24h["pm25_p50"], errors="coerce")
+        u90_num = pd.to_numeric(fore_24h["ci90_upper"], errors="coerce")
+        has_prob = bool((p50_num.notna() & u90_num.notna()).any())
+
+    if has_prob:
+        return _build_probabilistic_alert_message(
+            fore_24h=fore_24h,
+            today_str=today_str,
+            resolved_url=resolved_url,
+            include_summary=include_summary,
+            threshold=threshold,
+        )
+
+    if not has_pred_col:
+        print("  Info: No valid predicted values found for next 24h.")
+        return None
+
     ranking = (
         fore_24h.dropna(subset=["predicted"])
         .groupby("Province")["predicted"]
@@ -198,14 +399,7 @@ def build_alert_message(
         return None
 
     effective_threshold = _resolve_threshold(threshold)
-    include_summary = _resolve_daily_summary(daily_summary)
     alerts = ranking[ranking["predicted"] > effective_threshold]
-    today_str = now_th.strftime("%d %b %Y")
-    resolved_url = (
-        os.environ.get("DASHBOARD_URL", "").strip()
-        if dashboard_url is None
-        else dashboard_url.strip()
-    )
 
     if alerts.empty:
         if not include_summary:
@@ -259,6 +453,7 @@ def run_notify(
     dry_run: bool = False,
     daily_summary: bool | None = None,
     threshold: float | None = None,
+    now_th: pd.Timestamp | None = None,
 ) -> bool:
     """Evaluate 24h forecast alerts and dispatch to all configured channels."""
     telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -288,6 +483,7 @@ def run_notify(
     msg = build_alert_message(
         data_path=target_path,
         dashboard_url=DASHBOARD_URL,
+        now_th=now_th,
         daily_summary=daily_summary,
         threshold=threshold,
     )
@@ -322,10 +518,17 @@ if __name__ == "__main__":
         action="store_true",
         help="Always send a daily regional PM2.5 summary even when no province exceeds threshold.",
     )
+    parser.add_argument(
+        "--data-path",
+        type=Path,
+        default=None,
+        help="Optional path to dashboard_data.csv (defaults to data/processed/dashboard_data.csv).",
+    )
     args = parser.parse_args()
 
     print("\nChecking for provinces needing notification...")
     ok = run_notify(
+        data_path=args.data_path,
         dry_run=args.dry_run,
         daily_summary=True if args.daily_summary else None,
     )

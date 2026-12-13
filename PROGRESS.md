@@ -25,6 +25,10 @@
 | D15 | Phase 4 Sanity Check Scope | 3-point backward-compatible validation in `app/sanity_check.py`: `predictions_7d.csv` (7 prob cols), `predictions_history.csv` latest origin (bands + `sigma_used > 0` + `alpha`), and `predictions/aci_state.json` (40 states + bounds + EMA > 0) | 2026-12-13 |
 | D16 | Phase 4 Local Test Suite Layout | Add non-`geopandas` `tests/test_sanity_check_probabilistic.py` + expand `tests/test_evaluate_daily.py` & `tests/test_model_and_predict.py` (including E2E `evaluate_daily -> predict -> sanity_check`), keeping `tests/test_geo_and_sanity.py` intact for CI | 2026-12-13 |
 | D17 | Phase 4 Live Repo CSV Policy | Do NOT overwrite committed live CSVs (`predictions/*.csv`, `dashboard_data.csv`, `aci_state.json`) during Phase 4; verify `python app/sanity_check.py` backward compatibility on live files + full v3 E2E in `tmp_path` via `pytest` | 2026-12-13 |
+| D18 | Phase 5 Alert Threshold & Summary (`notify.py`) | v3 default `(37.5, 75.0)` (`>=`); explicit `threshold`/`NOTIFY_THRESHOLD` overrides Orange threshold (if `>= 75.0`, Red-only); Alert lists only `Watch`/`Confirmed` provinces like v2; calm `--daily-summary` lists all 8 provinces when all `NORMAL`; legacy fallback keeps `> 50` untouched | 2026-12-13 |
+| D19 | Phase 5 Dashboard Probabilistic Scope | Upgrade Tab 1 + Tab 5 per `PLAN.md` plus non-breaking `90% Upper` sub-label on KPI Card #2 and `90% Upper` + `Watch`/`Confirmed` badge on Tab 0 (`render_province_overview` 24h aligned with `notify.py`); keep Tab 2 untouched in Phase 5 | 2026-12-13 |
+| D20 | Phase 5 Tab 5 Calibration Layout | 3 blocks: (1) Live Probabilistic KPIs (`PICP 90%`/`50%`, `MPIW 90%`, `Winkler 90%` with waiting notice while `NaN`, fixing `eval_df` merge clobber), (2) `M0`–`M4` chart & Overall table (column `"Model"`, never `"Method"`) + Expanders (Regime/Season & Cost-Sensitive 24h Alerting), (3) Expander for 40-State Live ACI Snapshot | 2026-12-13 |
+| D21 | Phase 5 Live CSV Policy & Test Expansion | Keep live repo CSVs untouched (D17); add `now_th` kwarg to `run_notify()` and `--data-path` CLI arg; fix date-hardcoded `test_notify.py` case and expand `test_notify.py` + `test_dashboard_theme.py` (v3 Fan Chart Light/Dark, 5 Risk Tiers, display-only `prob_gt_*`, Tab 5 backtest/ACI) in Phase 5 | 2026-12-13 |
 
 ---
 
@@ -63,9 +67,10 @@
 - [x] Add `tests/test_sanity_check_probabilistic.py`, expand `tests/test_evaluate_daily.py` & `tests/test_model_and_predict.py` (including E2E `evaluate_daily -> predict -> sanity_check`), verify `python app/sanity_check.py`, and create local commit `feat(pipeline): ...`
 
 ### Phase 5 — Dashboard Fan Charts & Risk-Based Alerts
-- [ ] Upgrade `app/components.py` (`plot_7day_forecast()` 50%/90% Fan Chart centered on `pm25_p50`, Light/Dark theme parity)
-- [ ] Upgrade `app/main.py` (Tab 1 daily upper-bound summary, Tab 5 Live coverage/Winkler + `M0`–`M4` backtest comparison)
-- [ ] Upgrade `app/notify.py` (`Watch` vs `Confirmed Alert` at `37.5` / `75.0` using `p50` + conformal `ci90_upper`, display-only $P(\text{PM2.5} > T)$)
+- [x] Upgrade `app/notify.py` (`classify_risk_tier` + `format_prob_display`, two-tier `Watch`/`Confirmed` at `37.5`/`75.0` with Orange threshold override, display-only $P(\text{PM2.5} > T)$, `run_notify(now_th=...)`, `--data-path` CLI arg, legacy `> 50` fallback)
+- [x] Upgrade `app/components.py` (`get_theme_palette` fan tokens, `plot_7day_forecast()` linear 50%/90% Fan Chart centered on `pm25_p50` with forecast-only peak & legacy fallback, `render_province_overview()` 24h `90% Upper` + risk badge)
+- [x] Upgrade `app/main.py` (KPI Card #2 `90% Upper` sub-label, Tab 1 daily P50/CI90/risk table, Tab 5 Live prob metrics merge fix + `M0`–`M4` chart/Overall `"Model"` table + Regime/Season/Alerting & 40-State ACI expanders)
+- [x] Fix & expand `tests/test_notify.py` and `tests/test_dashboard_theme.py` (5 tiers, display-only `prob_gt_*`, Light/Dark v3 Fan Chart, Tab 5 backtest/ACI, AppTest), run verification commands (`54 passed`), and create local commit `feat(ui,notify): ...`
 
 ### Phase 6 — End-to-End Verification & Docs Sync
 - [ ] Update & expand tests across `tests/` and run full `pytest -v`
@@ -84,7 +89,7 @@
 | Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–4 pytest suites | Phase 4 Passed |
 | Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order | Phase 4 Passed |
 | Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | Phase 3 Passed |
-| Full `pytest -v` Suite | 100% Pass | Phase 4 run: `43 passed` across 7 suites (`conformal_aci`, `train_quantile`, `benchmark_probabilistic`, `evaluate_daily`, `model_and_predict`, `sanity_check_probabilistic`, `dashboard_theme`); `test_notify.py` & `geopandas` env pending Phase 5/6 | Partial (Phase 5/6) |
+| Full `pytest -v` Suite | 100% Pass | Phase 5 run: `54 passed` across 8 suites (`conformal_aci`, `train_quantile`, `benchmark_probabilistic`, `evaluate_daily`, `model_and_predict`, `sanity_check_probabilistic`, `notify`, `dashboard_theme`); `geopandas` env pending CI/Phase 6 | Partial (Phase 6) |
 
 ---
 
@@ -93,4 +98,4 @@
 1. **Local Test Dependencies:** Global Python `3.11.9` currently lacks `geopandas` and `shapely`, causing collection failure on `tests/test_geo_and_sanity.py` (`requirements.txt` includes them for GitHub Actions CI).
 2. **`scipy` Pin:** `scipy==1.17.1` is now explicitly pinned in `requirements.txt` (Phase 1).
 3. **Actuals Dependency on Workflow Reorder:** `app/fetch_daily.py` writes fresh observed PM2.5 to `data/raw/openmeteo_all_provinces.csv` (not `dashboard_data.csv`). Moving `evaluate_daily.py` before `predict.py` requires `evaluate_daily.py` to read actuals (`Datetime < now_th`) from `openmeteo_all_provinces.csv` with fallback to `dashboard_data.csv` (designed in `PLAN.md` Phase 4).
-4. **Pre-existing Date-Sensitive `test_notify.py` Case:** `tests/test_notify.py::test_daily_summary_mode_and_threshold_override` hardcodes `"2026-12-09 12:00:00"` and calls `run_notify()` without `now_th`, causing failure whenever wall-clock time is past `2026-12-09 12:00` (will be resolved during the Phase 5 `app/notify.py` & `tests/test_notify.py` upgrade).
+4. **Resolved in Phase 5 — Pre-existing Date-Sensitive `test_notify.py` Case:** Fixed `run_notify(now_th=...)` and updated `tests/test_notify.py::test_daily_summary_mode_and_threshold_override` to pass deterministic `now_th=now_th`.

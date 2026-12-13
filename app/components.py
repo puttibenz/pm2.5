@@ -37,6 +37,23 @@ from src.preprocessing.build_features import (
     get_horizon_bucket,
 )
 
+try:
+    from app.notify import classify_risk_tier
+except ImportError:  # pragma: no cover
+    from notify import classify_risk_tier
+
+
+def risk_tier_badge(tier_code: str) -> tuple[str, str]:
+    """Return human-readable Thai/English risk badge label and accent color for a risk tier."""
+    badges = {
+        "CONFIRMED_RED": ("🔴 Confirmed Red", "#ef4444"),
+        "WATCH_RED": ("⚠️🔴 Watch Red", "#ef4444"),
+        "CONFIRMED_ORANGE": ("🟠 Confirmed Orange", "#ff9100"),
+        "WATCH_ORANGE": ("⚠️🟠 Watch Orange", "#f59e0b"),
+        "NORMAL": ("✅ ปกติ", "#10b981"),
+    }
+    return badges.get(str(tier_code), ("✅ ปกติ", "#10b981"))
+
 
 def clean_html(html_str: str) -> str:
     """Helper to strip all leading/trailing whitespace from each line of HTML to prevent Markdown code blocks."""
@@ -214,6 +231,9 @@ def get_theme_palette(dark_mode: bool = False) -> dict:
             "hotspot_ring": "rgba(251, 191, 36, 0.45)",
             "band_fill": "rgba(96, 165, 250, 0.12)",
             "fore_fill": "rgba(255, 112, 67, 0.12)",
+            "fan90_fill": "rgba(255, 138, 101, 0.14)",
+            "fan50_fill": "rgba(255, 138, 101, 0.30)",
+            "p50_line": "#ff8a65",
             "zone_warn": "rgba(255, 145, 0, 0.07)",
             "zone_danger": "rgba(255, 23, 68, 0.08)",
             "actual_line": "#60a5fa",
@@ -253,6 +273,9 @@ def get_theme_palette(dark_mode: bool = False) -> dict:
         "hotspot_ring": "rgba(255, 160, 0, 0.30)",
         "band_fill": "rgba(15, 98, 254, 0.05)",
         "fore_fill": "rgba(255, 112, 67, 0.05)",
+        "fan90_fill": "rgba(255, 112, 67, 0.14)",
+        "fan50_fill": "rgba(255, 112, 67, 0.28)",
+        "p50_line": "#ff7043",
         "zone_warn": "rgba(255, 145, 0, 0.03)",
         "zone_danger": "rgba(255, 23, 68, 0.03)",
         "actual_line": "#0f62fe",
@@ -331,10 +354,38 @@ def plot_7day_forecast(
         now = pd.Timestamp.now().floor('h')
         
     d = prov_data.sort_values("Datetime").tail(14 * 24).copy()
-    hist = d[d["is_predicted"] == False]
-    fore = d[d["is_predicted"] == True]
+    if pd.api.types.is_bool_dtype(d["is_predicted"]):
+        is_pred_mask = d["is_predicted"].fillna(False)
+    else:
+        is_pred_mask = d["is_predicted"].astype(str).str.strip().str.lower().eq("true")
+
+    hist = d[~is_pred_mask].copy()
+    fore_only = d[is_pred_mask].copy()
+
+    prob_cols = ["pm25_p50", "ci50_lower", "ci50_upper", "ci90_lower", "ci90_upper"]
+    has_prob = False
+    if not fore_only.empty and set(prob_cols).issubset(fore_only.columns):
+        for col in prob_cols:
+            fore_only[col] = pd.to_numeric(fore_only[col], errors="coerce")
+        valid_prob_mask = fore_only[prob_cols].notna().all(axis=1)
+        if valid_prob_mask.any():
+            has_prob = True
+            fore_only = fore_only[valid_prob_mask].copy()
+
+    fore = fore_only.copy()
     if not hist.empty and not fore.empty:
-        fore = pd.concat([hist.iloc[[-1]], fore], ignore_index=True)
+        if has_prob:
+            hist_valid = hist[pd.to_numeric(hist["PM25"], errors="coerce").notna()]
+            if not hist_valid.empty:
+                anchor = hist_valid.iloc[[-1]].copy()
+                anchor_val = float(pd.to_numeric(anchor["PM25"], errors="coerce").iloc[0])
+                for col in prob_cols:
+                    anchor[col] = anchor_val
+                if "predicted" in anchor.columns:
+                    anchor["predicted"] = anchor_val
+                fore = pd.concat([anchor, fore], ignore_index=True)
+        else:
+            fore = pd.concat([hist.iloc[[-1]], fore], ignore_index=True)
 
     fig = go.Figure()
 
@@ -342,48 +393,76 @@ def plot_7day_forecast(
     fig.add_hrect(y0=37.5, y1=75, fillcolor=pal["zone_warn"], line_width=0, layer="below")
     fig.add_hrect(y0=75, y1=500, fillcolor=pal["zone_danger"], line_width=0, layer="below")
 
-    # 2. Historical Actual (Smooth Line - Accent Blue)
-    fig.add_trace(go.Scatter(
-        x=hist["Datetime"], y=hist["PM25"],
-        name="อดีต (Actual)",
-        line=dict(color=pal["actual_line"], width=3, shape='spline', smoothing=0.8),
-        mode="lines",
-        hovertemplate="<b>%{x|%d %b %H:%M}</b><br>PM2.5 จริง: %{y:.1f} µg/m³<extra></extra>"
-    ))
-
-    if not fore.empty:
-        # 3. Confidence Band (Smooth and highly transparent)
-        upper = fore["predicted"] * 1.15
-        lower = fore["predicted"] * 0.85
+    if has_prob and not fore.empty:
+        # 2. 90% Outer Fan Band (CQR-ACI) — linear segments prevent spline overshoot
         fig.add_trace(go.Scatter(
             x=pd.concat([fore["Datetime"], fore["Datetime"].iloc[::-1]]),
-            y=pd.concat([upper, lower.iloc[::-1]]),
-            fill='toself',
-            fillcolor=pal["band_fill"],
-            line=dict(color='rgba(255,255,255,0)', shape='spline', smoothing=0.8),
+            y=pd.concat([fore["ci90_upper"], fore["ci90_lower"].iloc[::-1]]),
+            fill="toself",
+            fillcolor=pal["fan90_fill"],
+            line=dict(color="rgba(255,255,255,0)", shape="linear"),
             hoverinfo="skip",
             showlegend=True,
-            name="ช่วงความไม่แน่นอน"
+            name="ช่วงความเชื่อมั่น 90% (CQR-ACI)",
         ))
 
-        # 4. Forecast Line (Smooth Area - Vibrant Prediction Coral/Orange)
+        # 3. 50% Inner Fan Band
         fig.add_trace(go.Scatter(
-            x=fore["Datetime"], y=fore["predicted"],
-            name="พยากรณ์ (Forecast)",
-            line=dict(color=pal["forecast_line"], width=3.5, shape='spline', smoothing=0.8),
-            fill='tozeroy',
-            fillcolor=pal["fore_fill"],
-            mode="lines",
-            hovertemplate="<b>%{x|%d %b %H:%M}</b><br>พยากรณ์: %{y:.1f} µg/m³<br><extra></extra>"
+            x=pd.concat([fore["Datetime"], fore["Datetime"].iloc[::-1]]),
+            y=pd.concat([fore["ci50_upper"], fore["ci50_lower"].iloc[::-1]]),
+            fill="toself",
+            fillcolor=pal["fan50_fill"],
+            line=dict(color="rgba(255,255,255,0)", shape="linear"),
+            hoverinfo="skip",
+            showlegend=True,
+            name="ช่วงความเชื่อมั่น 50%",
         ))
 
-        # 5. Highlight Peak Point with a nice annotation
-        peak_idx = fore["predicted"].idxmax()
-        peak_row = fore.loc[peak_idx]
+        # 4. Historical Actual (Smooth Line - Accent Blue)
+        fig.add_trace(go.Scatter(
+            x=hist["Datetime"], y=hist["PM25"],
+            name="อดีต (Actual)",
+            line=dict(color=pal["actual_line"], width=3, shape="spline", smoothing=0.8),
+            mode="lines",
+            hovertemplate="<b>%{x|%d %b %H:%M}</b><br>PM2.5 จริง: %{y:.1f} µg/m³<extra></extra>",
+        ))
+
+        # 5. Median Forecast Line (pm25_p50) with unified band hover
+        pred_series = (
+            pd.to_numeric(fore["predicted"], errors="coerce").fillna(fore["pm25_p50"])
+            if "predicted" in fore.columns
+            else fore["pm25_p50"]
+        )
+        customdata = np.column_stack([
+            fore["ci50_lower"].to_numpy(dtype=float),
+            fore["ci50_upper"].to_numpy(dtype=float),
+            fore["ci90_lower"].to_numpy(dtype=float),
+            fore["ci90_upper"].to_numpy(dtype=float),
+            pred_series.to_numpy(dtype=float),
+        ])
+        fig.add_trace(go.Scatter(
+            x=fore["Datetime"], y=fore["pm25_p50"],
+            name="พยากรณ์กลาง (Median P50)",
+            line=dict(color=pal["p50_line"], width=3.5, shape="linear"),
+            mode="lines",
+            customdata=customdata,
+            hovertemplate=(
+                "<b>%{x|%d %b %H:%M}</b><br>"
+                "พยากรณ์กลาง P50: %{y:.1f} µg/m³<br>"
+                "ช่วง 50%: %{customdata[0]:.1f}–%{customdata[1]:.1f} µg/m³<br>"
+                "ช่วง 90%: %{customdata[2]:.1f}–%{customdata[3]:.1f} µg/m³<br>"
+                "พยากรณ์จุด (Point): %{customdata[4]:.1f} µg/m³"
+                "<extra></extra>"
+            ),
+        ))
+
+        # 6. Peak Annotation strictly on forecast rows (never past anchor)
+        peak_idx = fore_only["pm25_p50"].idxmax()
+        peak_row = fore_only.loc[peak_idx]
         fig.add_annotation(
             x=peak_row["Datetime"],
-            y=peak_row["predicted"],
-            text=f"สูงสุด {peak_row['predicted']:.0f} µg/m³",
+            y=float(peak_row["pm25_p50"]),
+            text=f"สูงสุด P50: {float(peak_row['pm25_p50']):.0f} (90% ถึง {float(peak_row['ci90_upper']):.0f})",
             showarrow=True,
             arrowhead=2,
             arrowsize=1,
@@ -396,8 +475,66 @@ def plot_7day_forecast(
             bordercolor=pal["accent"],
             borderwidth=1,
             borderpad=4,
-            opacity=0.95
+            opacity=0.95,
         )
+    else:
+        # 2. Historical Actual (Smooth Line - Accent Blue)
+        fig.add_trace(go.Scatter(
+            x=hist["Datetime"], y=hist["PM25"],
+            name="อดีต (Actual)",
+            line=dict(color=pal["actual_line"], width=3, shape='spline', smoothing=0.8),
+            mode="lines",
+            hovertemplate="<b>%{x|%d %b %H:%M}</b><br>PM2.5 จริง: %{y:.1f} µg/m³<extra></extra>"
+        ))
+
+        if not fore.empty:
+            # 3. Legacy Confidence Band (Smooth and highly transparent)
+            upper = fore["predicted"] * 1.15
+            lower = fore["predicted"] * 0.85
+            fig.add_trace(go.Scatter(
+                x=pd.concat([fore["Datetime"], fore["Datetime"].iloc[::-1]]),
+                y=pd.concat([upper, lower.iloc[::-1]]),
+                fill='toself',
+                fillcolor=pal["band_fill"],
+                line=dict(color='rgba(255,255,255,0)', shape='spline', smoothing=0.8),
+                hoverinfo="skip",
+                showlegend=True,
+                name="ช่วงความไม่แน่นอน"
+            ))
+
+            # 4. Forecast Line (Smooth Area - Vibrant Prediction Coral/Orange)
+            fig.add_trace(go.Scatter(
+                x=fore["Datetime"], y=fore["predicted"],
+                name="พยากรณ์ (Forecast)",
+                line=dict(color=pal["forecast_line"], width=3.5, shape='spline', smoothing=0.8),
+                fill='tozeroy',
+                fillcolor=pal["fore_fill"],
+                mode="lines",
+                hovertemplate="<b>%{x|%d %b %H:%M}</b><br>พยากรณ์: %{y:.1f} µg/m³<br><extra></extra>"
+            ))
+
+            # 5. Highlight Peak Point on forecast slice
+            peak_src = fore_only if (not fore_only.empty and fore_only["predicted"].notna().any()) else fore
+            peak_idx = peak_src["predicted"].idxmax()
+            peak_row = peak_src.loc[peak_idx]
+            fig.add_annotation(
+                x=peak_row["Datetime"],
+                y=peak_row["predicted"],
+                text=f"สูงสุด {peak_row['predicted']:.0f} µg/m³",
+                showarrow=True,
+                arrowhead=2,
+                arrowsize=1,
+                arrowwidth=2,
+                arrowcolor=pal["accent"],
+                ax=0,
+                ay=-40,
+                font=dict(color=pal["accent"], size=12, family="Prompt, sans-serif"),
+                bgcolor=pal["accent_soft"],
+                bordercolor=pal["accent"],
+                borderwidth=1,
+                borderpad=4,
+                opacity=0.95
+            )
 
     # 6. 'Now' Vertical Line (Clean Slate Gray)
     fig.add_shape(
@@ -422,8 +559,17 @@ def plot_7day_forecast(
     fig.add_hline(y=75, line_dash="dot", line_color="#ef4444", line_width=1.5)
     fig.add_annotation(x=0.01, y=75, xref="paper", yref="y", text="อันตราย (75)", showarrow=False, font=dict(color="#ef4444", size=10, family="Prompt, sans-serif"), yanchor="bottom")
 
-    # 8. Clean Layout
-    y_max = max(150, float(prov_data["PM25"].max()) * 1.1, float(fore["predicted"].max() if not fore.empty else 0) * 1.1)
+    # 8. Clean Layout (NaN-safe y_max ensuring ci90_upper is never clipped)
+    actual_vals = pd.to_numeric(prov_data["PM25"], errors="coerce").dropna() if "PM25" in prov_data.columns else pd.Series(dtype=float)
+    actual_max = float(actual_vals.max()) if not actual_vals.empty else 0.0
+    if has_prob and not fore_only.empty:
+        fore_max = float(fore_only["ci90_upper"].max()) * 1.08
+    elif not fore.empty and "predicted" in fore.columns:
+        pred_vals = pd.to_numeric(fore["predicted"], errors="coerce").dropna()
+        fore_max = float(pred_vals.max()) * 1.1 if not pred_vals.empty else 0.0
+    else:
+        fore_max = 0.0
+    y_max = max(150.0, actual_max * 1.1, fore_max)
     
     fig.update_layout(
         title=dict(
@@ -1231,12 +1377,42 @@ def render_province_overview(
         .to_dict()
     )
 
-    ranking = (
-        forecast_24h.groupby("Province")["predicted"]
-        .max()
-        .reset_index()
-        .sort_values("predicted", ascending=False)
+    has_prob = (
+        not forecast_24h.empty
+        and {"pm25_p50", "ci90_upper"}.issubset(forecast_24h.columns)
+        and forecast_24h[["pm25_p50", "ci90_upper"]]
+        .apply(pd.to_numeric, errors="coerce")
+        .notna()
+        .all(axis=1)
+        .any()
     )
+
+    if has_prob:
+        prob_24h = forecast_24h.copy()
+        prob_24h["pm25_p50"] = pd.to_numeric(prob_24h["pm25_p50"], errors="coerce")
+        prob_24h["ci90_upper"] = pd.to_numeric(prob_24h["ci90_upper"], errors="coerce")
+        prob_24h = prob_24h.dropna(subset=["pm25_p50", "ci90_upper"])
+        ranking = prob_24h.groupby("Province", as_index=False).agg(
+            p50_max=("pm25_p50", "max"),
+            ci90_upper_max=("ci90_upper", "max"),
+        )
+        tiers = [
+            classify_risk_tier(r.p50_max, r.ci90_upper_max)
+            for r in ranking.itertuples(index=False)
+        ]
+        ranking["tier"] = [t[0] for t in tiers]
+        ranking["priority_rank"] = [t[1] for t in tiers]
+        ranking = ranking.sort_values(
+            ["priority_rank", "p50_max", "ci90_upper_max"],
+            ascending=[False, False, False],
+        ).reset_index(drop=True)
+    else:
+        ranking = (
+            forecast_24h.groupby("Province")["predicted"]
+            .max()
+            .reset_index()
+            .sort_values("predicted", ascending=False)
+        )
 
     # 2. Render Grid
     st.subheader("📊 สรุปสถานการณ์ 8 จังหวัดภาคเหนือ (พยากรณ์ 24h)")
@@ -1248,24 +1424,47 @@ def render_province_overview(
     cols = st.columns(4)
     for i, (_, row) in enumerate(ranking.iterrows()):
         prov = row["Province"]
-        pred_max = float(row["predicted"]) if pd.notna(row["predicted"]) else 0.0
         curr_val = float(current_vals.get(prov, 0.0) or 0.0)
-        info = pm25_level_info(pred_max)
+
+        if has_prob:
+            p50_max = float(row["p50_max"])
+            u90_max = float(row["ci90_upper_max"])
+            tier = str(row["tier"])
+            prio = int(row["priority_rank"])
+            info = pm25_level_info(p50_max)
+            badge_label, badge_color = risk_tier_badge(tier)
+            border_color = badge_color if prio >= 1 else info["color"]
+            val_block = (
+                f"<div style=\"font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 4px; font-family: 'Prompt', sans-serif;\">"
+                f"P50 สูงสุด: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 15px;\">{p50_max:.1f}</span> µg/m³"
+                f"</div>"
+                f"<div style=\"font-size: 11px; color: {pal['text_muted']}; margin-bottom: 8px; font-family: 'Prompt', sans-serif;\">"
+                f"90% สูงสุด: <b style=\"font-family: 'Plus Jakarta Sans', sans-serif; color: {pal['text_secondary']};\">{u90_max:.1f}</b> µg/m³"
+                f"</div>"
+            )
+        else:
+            pred_max = float(row["predicted"]) if pd.notna(row["predicted"]) else 0.0
+            info = pm25_level_info(pred_max)
+            border_color = info["color"]
+            badge_label, badge_color = info["label"], info["color"]
+            val_block = (
+                f"<div style=\"font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 8px; font-family: 'Prompt', sans-serif;\">"
+                f"พยากรณ์สูงสุด: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 15px;\">{pred_max:.1f}</span>"
+                f"</div>"
+            )
 
         with cols[i % 4]:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-top: 4px solid {info['color']}; text-align: center; margin-bottom: 12px; min-height: 200px; padding: 20px 16px; backdrop-filter: blur(10px); background: {pal['bg_card']};">
+                <div class="premium-card" style="border-top: 4px solid {border_color}; text-align: center; margin-bottom: 12px; min-height: 200px; padding: 20px 16px; backdrop-filter: blur(10px); background: {pal['bg_card']};">
                   <h4 style="margin: 0 0 4px; color: {pal['text_primary']}; font-size: 16px; font-weight: 750; font-family: 'Prompt', sans-serif;">📍 {prov}</h4>
                   <div style="font-size: 30px; margin: 8px 0; line-height: 1;">{info["emoji"]}</div>
                   <div style="font-size: 12px; color: {pal['text_muted']}; margin-bottom: 6px; font-family: 'Prompt', sans-serif;">
                     ปัจจุบัน: <b style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: {pal['text_secondary']};">{curr_val:.1f}</b> µg/m³
                   </div>
-                  <div style="font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 8px; font-family: 'Prompt', sans-serif;">
-                    พยากรณ์สูงสุด: <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 15px;">{pred_max:.1f}</span>
-                  </div>
-                  <div style="font-size: 10px; color: {info['color']}; font-weight: 800; background: {info['color']}18; padding: 3px 10px; border-radius: 9999px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {info['color']}28;">
-                    {info["label"]}
+                  {val_block}
+                  <div style="font-size: 10px; color: {badge_color}; font-weight: 800; background: {badge_color}18; padding: 3px 10px; border-radius: 9999px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {badge_color}28;">
+                    {badge_label}
                   </div>
                 </div>
                 """),

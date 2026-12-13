@@ -28,8 +28,15 @@ from components import (
     pm25_level_info,
     render_alert_section,
     render_province_overview,
+    risk_tier_badge,
 )
+try:
+    from app.notify import classify_risk_tier
+except ImportError:  # pragma: no cover
+    from notify import classify_risk_tier
+from src.modeling.conformal import PROBABILISTIC_METRICS_COLS, winkler_score
 from src.preprocessing.build_features import (
+    HORIZON_BUCKETS,
     build_direct_horizon_features,
     build_features_single_row,
     load_model_bundle,
@@ -487,6 +494,7 @@ def load_model_metrics() -> pd.DataFrame:
         "rmse_persistence",
         "mae_openmeteo",
         "rmse_openmeteo",
+        *PROBABILISTIC_METRICS_COLS,
     ):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -515,7 +523,15 @@ def load_predictions_history() -> pd.DataFrame:
     df["target_datetime"] = pd.to_datetime(df["target_datetime"], errors="coerce")
     df["horizon_h"] = pd.to_numeric(df["horizon_h"], errors="coerce")
     df["predicted_pm25"] = pd.to_numeric(df["predicted_pm25"], errors="coerce")
-    for col in ("openmeteo_aq_pred", "persistence_pred"):
+    for col in (
+        "openmeteo_aq_pred",
+        "persistence_pred",
+        "pm25_p50",
+        "ci50_lower",
+        "ci50_upper",
+        "ci90_lower",
+        "ci90_upper",
+    ):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         else:
@@ -537,6 +553,32 @@ def load_backtest_metrics() -> dict | None:
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner="🎯 กำลังโหลดผล Probabilistic Backtest...", ttl=3600)
+def load_probabilistic_backtest_metrics() -> dict | None:
+    path = ROOT / "data" / "processed" / "probabilistic_backtest_metrics.json"
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+@st.cache_data(show_spinner="🎛️ กำลังโหลดสถานะ ACI...", ttl=1800)
+def load_aci_state() -> dict | None:
+    path = ROOT / "predictions" / "aci_state.json"
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        return payload if isinstance(payload, dict) else None
     except Exception:
         return None
 
@@ -567,6 +609,7 @@ def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
         "mae_xgb", "rmse_xgb", "bias_xgb",
         "mae_persistence", "rmse_persistence",
         "mae_openmeteo", "rmse_openmeteo",
+        *PROBABILISTIC_METRICS_COLS,
     ]
     if joined.empty:
         return pd.DataFrame(columns=cols)
@@ -589,6 +632,34 @@ def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
         mae_om = float(mean_absolute_error(valid_om["PM25"], valid_om["openmeteo_aq_pred"])) if not valid_om.empty else np.nan
         rmse_om = float(np.sqrt(mean_squared_error(valid_om["PM25"], valid_om["openmeteo_aq_pred"]))) if not valid_om.empty else np.nan
 
+        if {"ci90_lower", "ci90_upper"}.issubset(grp.columns):
+            valid_90 = grp[grp["ci90_lower"].notna() & grp["ci90_upper"].notna()]
+        else:
+            valid_90 = grp.iloc[0:0]
+        if not valid_90.empty:
+            y90 = valid_90["PM25"].to_numpy(dtype=float)
+            lo90 = valid_90["ci90_lower"].to_numpy(dtype=float)
+            hi90 = valid_90["ci90_upper"].to_numpy(dtype=float)
+            picp_90 = float(np.mean((y90 >= lo90) & (y90 <= hi90)))
+            mpiw_90 = float(np.mean(hi90 - lo90))
+            winkler_90 = float(np.mean(winkler_score(y90, lo90, hi90, alpha=0.10)))
+        else:
+            picp_90 = np.nan
+            mpiw_90 = np.nan
+            winkler_90 = np.nan
+
+        if {"ci50_lower", "ci50_upper"}.issubset(grp.columns):
+            valid_50 = grp[grp["ci50_lower"].notna() & grp["ci50_upper"].notna()]
+        else:
+            valid_50 = grp.iloc[0:0]
+        if not valid_50.empty:
+            y50 = valid_50["PM25"].to_numpy(dtype=float)
+            lo50 = valid_50["ci50_lower"].to_numpy(dtype=float)
+            hi50 = valid_50["ci50_upper"].to_numpy(dtype=float)
+            picp_50 = float(np.mean((y50 >= lo50) & (y50 <= hi50)))
+        else:
+            picp_50 = np.nan
+
         records.append({
             "date": str(date_str),
             "horizon_h": int(horizon_h),
@@ -600,6 +671,10 @@ def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
             "rmse_persistence": rmse_p,
             "mae_openmeteo": mae_om,
             "rmse_openmeteo": rmse_om,
+            "picp_90": picp_90,
+            "picp_50": picp_50,
+            "mpiw_90": mpiw_90,
+            "winkler_90": winkler_90,
         })
     return pd.DataFrame(records, columns=cols).sort_values(["date", "horizon_h"]).reset_index(drop=True)
 
@@ -625,7 +700,9 @@ def _format_model_caption(model_bundle: dict, feature_names: list[str]) -> str:
         "recursive": "XGBoost Recursive",
     }
     model_label = label_map.get(model_type, "XGBoost")
-    return f"🤖 โมเดล: {model_label} ({n_feats} features)"
+    has_prob_bundle = bool(model_bundle.get("quantile_models")) and bool(model_bundle.get("calibration"))
+    suffix = " + CQR-ACI" if (model_type == "direct_residual" and has_prob_bundle) else ""
+    return f"🤖 โมเดล: {model_label} ({n_feats} features){suffix}"
 
 
 def _get_backtest_method_label(backtest: dict | None) -> str:
@@ -822,6 +899,181 @@ def _build_backtest_recursive_df(backtest: dict) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+_PROB_MODEL_LABELS: dict[str, str] = {
+    "M0": "M0: Gaussian",
+    "M1": "M1: Split Conformal",
+    "M2": "M2: Static CQR",
+    "M3": "M3: CQR + Delayed ACI",
+    "M4": "M4: CQR + ACI + Hotspot Vol (Proposed)",
+}
+
+
+def _format_p_value(val: float | None) -> str:
+    if val is None or not np.isfinite(val):
+        return "-"
+    if val < 1e-3:
+        return f"{val:.2e}"
+    return f"{val:.4f}"
+
+
+def _build_prob_backtest_overall_df(prob_bt: dict | None) -> pd.DataFrame:
+    """Build M0-M4 overall probabilistic backtest summary table (uses 'Model', never 'Method')."""
+    if not isinstance(prob_bt, dict):
+        return pd.DataFrame()
+    overall = prob_bt.get("overall")
+    if not isinstance(overall, dict) or not overall:
+        return pd.DataFrame()
+
+    wilcox_overall = (
+        prob_bt.get("wilcoxon_tests", {}).get("overall", {})
+        if isinstance(prob_bt.get("wilcoxon_tests"), dict)
+        else {}
+    )
+    rows = []
+    for m_key in ("M0", "M1", "M2", "M3", "M4"):
+        m_data = overall.get(m_key)
+        if not isinstance(m_data, dict):
+            continue
+        picp90 = _metric_val(m_data, "picp_90")
+        picp50 = _metric_val(m_data, "picp_50")
+        if m_key == "M4":
+            p_txt = "Proposed"
+        else:
+            w_entry = wilcox_overall.get(f"M4_vs_{m_key}", {})
+            p_txt = _format_p_value(_metric_val(w_entry, "p_holm", "p_value"))
+        rows.append({
+            "Model": _PROB_MODEL_LABELS.get(m_key, m_key),
+            "PICP 90% (%)": picp90 * 100.0 if picp90 is not None else np.nan,
+            "PICP 50% (%)": picp50 * 100.0 if picp50 is not None else np.nan,
+            "MPIW 90% (µg/m³)": _metric_val(m_data, "mpiw_90"),
+            "Winkler 90%": _metric_val(m_data, "winkler_90"),
+            "Avg Pinball": _metric_val(m_data, "avg_pinball"),
+            "Wilcoxon p_holm (vs M4)": p_txt,
+            "Samples": int(m_data.get("n_samples", 0) or 0),
+        })
+    return pd.DataFrame(rows)
+
+
+def _build_prob_backtest_regime_season_df(prob_bt: dict | None) -> pd.DataFrame:
+    """Build M0-M4 regime (<37.5, 37.5-75.0, >75.0) and seasonal (Burning/Non-Burning) table."""
+    if not isinstance(prob_bt, dict):
+        return pd.DataFrame()
+
+    slices: list[tuple[str, str, str]] = [
+        ("by_regime", "lt_37_5", "Regime: Normal (< 37.5 µg/m³)"),
+        ("by_regime", "37_5_to_75_0", "Regime: Moderate (37.5–75.0 µg/m³)"),
+        ("by_regime", "gt_75_0", "Regime: Unhealthy (> 75.0 µg/m³)"),
+        ("by_season", "burning_jan_apr", "Season: Burning (Jan–Apr)"),
+        ("by_season", "non_burning_may_dec", "Season: Non-Burning (May–Dec)"),
+    ]
+    rows = []
+    for section, key, slice_label in slices:
+        sec_data = prob_bt.get(section)
+        if not isinstance(sec_data, dict):
+            continue
+        slice_data = sec_data.get(key)
+        if not isinstance(slice_data, dict):
+            continue
+        for m_key in ("M0", "M1", "M2", "M3", "M4"):
+            m_data = slice_data.get(m_key)
+            if not isinstance(m_data, dict):
+                continue
+            picp90 = _metric_val(m_data, "picp_90")
+            up_miss = _metric_val(m_data, "upper_miss_90")
+            rows.append({
+                "Slice": slice_label,
+                "Model": _PROB_MODEL_LABELS.get(m_key, m_key),
+                "PICP 90% (%)": picp90 * 100.0 if picp90 is not None else np.nan,
+                "Upper Miss (%)": up_miss * 100.0 if up_miss is not None else np.nan,
+                "MPIW 90% (µg/m³)": _metric_val(m_data, "mpiw_90"),
+                "Winkler 90%": _metric_val(m_data, "winkler_90"),
+                "Samples": int(m_data.get("n_samples", 0) or 0),
+            })
+    return pd.DataFrame(rows)
+
+
+def _build_prob_cost_alerting_df(prob_bt: dict | None) -> pd.DataFrame:
+    """Build 24h peak cost-sensitive alerting comparison across thresholds 37.5 & 75.0."""
+    if not isinstance(prob_bt, dict):
+        return pd.DataFrame()
+    csa = prob_bt.get("cost_sensitive_alerting")
+    if not isinstance(csa, dict) or not csa:
+        return pd.DataFrame()
+
+    trigger_order = (
+        "point",
+        "p50",
+        "M0_ci90_upper",
+        "M1_ci90_upper",
+        "M2_ci90_upper",
+        "M3_ci90_upper",
+        "M4_ci90_upper",
+    )
+    rows = []
+    for t_key in ("37.5", "75.0"):
+        t_block = csa.get(t_key)
+        if not isinstance(t_block, dict):
+            continue
+        triggers = t_block.get("triggers", {})
+        if not isinstance(triggers, dict):
+            continue
+        for trig_name in trigger_order:
+            tr = triggers.get(trig_name)
+            if not isinstance(tr, dict):
+                continue
+            rec = _metric_val(tr, "recall")
+            prec = _metric_val(tr, "precision")
+            cost_map = tr.get("expected_cost_by_ratio", {}) if isinstance(tr.get("expected_cost_by_ratio"), dict) else {}
+            rows.append({
+                "Threshold (µg/m³)": float(t_block.get("threshold_ugm3", t_key)),
+                "Trigger": trig_name,
+                "Recall (%)": rec * 100.0 if rec is not None else np.nan,
+                "Precision (%)": prec * 100.0 if prec is not None else np.nan,
+                "F1": _metric_val(tr, "f1"),
+                "Cost (κ=5)": _metric_val(cost_map, "5"),
+                "Cost (κ=10)": _metric_val(cost_map, "10"),
+                "TP": int(tr.get("tp", 0) or 0),
+                "FN": int(tr.get("fn", 0) or 0),
+                "FP": int(tr.get("fp", 0) or 0),
+            })
+    return pd.DataFrame(rows)
+
+
+def _build_aci_state_df(aci_state: dict | None) -> pd.DataFrame:
+    """Flatten 40-state (8 provinces x 5 buckets) ACI JSON into a display dataframe."""
+    if not isinstance(aci_state, dict):
+        return pd.DataFrame()
+    provinces = aci_state.get("provinces")
+    if not isinstance(provinces, dict) or not provinces:
+        return pd.DataFrame()
+
+    bucket_order = [b for b, _, _ in HORIZON_BUCKETS]
+    rows = []
+    for prov_name in sorted(provinces.keys()):
+        b_map = provinces.get(prov_name)
+        if not isinstance(b_map, dict):
+            continue
+        ordered_buckets = [b for b in bucket_order if b in b_map] + [
+            b for b in sorted(b_map.keys()) if b not in bucket_order
+        ]
+        for b_name in ordered_buckets:
+            st_dict = b_map.get(b_name)
+            if not isinstance(st_dict, dict):
+                continue
+            r_picp = _metric_val(st_dict, "rolling_picp_90")
+            rows.append({
+                "Province": prov_name,
+                "Bucket": b_name,
+                "alpha_lo": _metric_val(st_dict, "alpha_lo"),
+                "alpha_hi": _metric_val(st_dict, "alpha_hi"),
+                "Residual EMA (µg/m³)": _metric_val(st_dict, "rolling_abs_residual_ema"),
+                "Rolling PICP 90% (%)": r_picp * 100.0 if r_picp is not None else np.nan,
+                "Updates": int(st_dict.get("n_updates", 0) or 0),
+                "Last Matured": st_dict.get("last_matured_target_datetime") or "-",
+            })
+    return pd.DataFrame(rows)
+
+
 def _build_backtest_onestep_df(backtest: dict) -> pd.DataFrame:
     one_step = backtest.get("one_step")
     if not isinstance(one_step, dict):
@@ -854,6 +1106,181 @@ def _build_backtest_onestep_df(backtest: dict) -> pd.DataFrame:
                 "R²": _metric_val(metrics, "r2", "R2"),
                 "MAPE (%)": _metric_val(metrics, "mape", "MAPE"),
                 "Samples": metrics.get("n_samples", np.nan),
+            })
+    return pd.DataFrame(rows)
+
+
+_PROB_MODEL_LABELS: dict[str, str] = {
+    "M0": "M0: Gaussian",
+    "M1": "M1: Split Conformal",
+    "M2": "M2: Static CQR",
+    "M3": "M3: CQR + Delayed ACI",
+    "M4": "M4: CQR + ACI + Hotspot Vol (Proposed)",
+}
+
+
+def _format_p_value(val: float | None) -> str:
+    if val is None or not np.isfinite(val):
+        return "-"
+    if val < 1e-3:
+        return f"{val:.2e}"
+    return f"{val:.4f}"
+
+
+def _build_prob_backtest_overall_df(prob_bt: dict | None) -> pd.DataFrame:
+    """Build M0-M4 overall probabilistic backtest summary table (uses 'Model', never 'Method')."""
+    if not isinstance(prob_bt, dict):
+        return pd.DataFrame()
+    overall = prob_bt.get("overall")
+    if not isinstance(overall, dict) or not overall:
+        return pd.DataFrame()
+
+    wilcox_overall = (
+        prob_bt.get("wilcoxon_tests", {}).get("overall", {})
+        if isinstance(prob_bt.get("wilcoxon_tests"), dict)
+        else {}
+    )
+    rows = []
+    for m_key in ("M0", "M1", "M2", "M3", "M4"):
+        m_data = overall.get(m_key)
+        if not isinstance(m_data, dict):
+            continue
+        picp90 = _metric_val(m_data, "picp_90")
+        picp50 = _metric_val(m_data, "picp_50")
+        if m_key == "M4":
+            p_txt = "Proposed"
+        else:
+            w_entry = wilcox_overall.get(f"M4_vs_{m_key}", {})
+            p_txt = _format_p_value(_metric_val(w_entry, "p_holm", "p_value"))
+        rows.append({
+            "Model": _PROB_MODEL_LABELS.get(m_key, m_key),
+            "PICP 90% (%)": picp90 * 100.0 if picp90 is not None else np.nan,
+            "PICP 50% (%)": picp50 * 100.0 if picp50 is not None else np.nan,
+            "MPIW 90% (µg/m³)": _metric_val(m_data, "mpiw_90"),
+            "Winkler 90%": _metric_val(m_data, "winkler_90"),
+            "Avg Pinball": _metric_val(m_data, "avg_pinball"),
+            "Wilcoxon p_holm (vs M4)": p_txt,
+            "Samples": int(m_data.get("n_samples", 0) or 0),
+        })
+    return pd.DataFrame(rows)
+
+
+def _build_prob_backtest_regime_season_df(prob_bt: dict | None) -> pd.DataFrame:
+    """Build M0-M4 regime (<37.5, 37.5-75.0, >75.0) and seasonal (Burning/Non-Burning) table."""
+    if not isinstance(prob_bt, dict):
+        return pd.DataFrame()
+
+    slices: list[tuple[str, str, str]] = [
+        ("by_regime", "lt_37_5", "Regime: Normal (< 37.5 µg/m³)"),
+        ("by_regime", "37_5_to_75_0", "Regime: Moderate (37.5–75.0 µg/m³)"),
+        ("by_regime", "gt_75_0", "Regime: Unhealthy (> 75.0 µg/m³)"),
+        ("by_season", "burning_jan_apr", "Season: Burning (Jan–Apr)"),
+        ("by_season", "non_burning_may_dec", "Season: Non-Burning (May–Dec)"),
+    ]
+    rows = []
+    for section, key, slice_label in slices:
+        sec_data = prob_bt.get(section)
+        if not isinstance(sec_data, dict):
+            continue
+        slice_data = sec_data.get(key)
+        if not isinstance(slice_data, dict):
+            continue
+        for m_key in ("M0", "M1", "M2", "M3", "M4"):
+            m_data = slice_data.get(m_key)
+            if not isinstance(m_data, dict):
+                continue
+            picp90 = _metric_val(m_data, "picp_90")
+            up_miss = _metric_val(m_data, "upper_miss_90")
+            rows.append({
+                "Slice": slice_label,
+                "Model": _PROB_MODEL_LABELS.get(m_key, m_key),
+                "PICP 90% (%)": picp90 * 100.0 if picp90 is not None else np.nan,
+                "Upper Miss (%)": up_miss * 100.0 if up_miss is not None else np.nan,
+                "MPIW 90% (µg/m³)": _metric_val(m_data, "mpiw_90"),
+                "Winkler 90%": _metric_val(m_data, "winkler_90"),
+                "Samples": int(m_data.get("n_samples", 0) or 0),
+            })
+    return pd.DataFrame(rows)
+
+
+def _build_prob_cost_alerting_df(prob_bt: dict | None) -> pd.DataFrame:
+    """Build 24h peak cost-sensitive alerting comparison across thresholds 37.5 & 75.0."""
+    if not isinstance(prob_bt, dict):
+        return pd.DataFrame()
+    csa = prob_bt.get("cost_sensitive_alerting")
+    if not isinstance(csa, dict) or not csa:
+        return pd.DataFrame()
+
+    trigger_order = (
+        "point",
+        "p50",
+        "M0_ci90_upper",
+        "M1_ci90_upper",
+        "M2_ci90_upper",
+        "M3_ci90_upper",
+        "M4_ci90_upper",
+    )
+    rows = []
+    for t_key in ("37.5", "75.0"):
+        t_block = csa.get(t_key)
+        if not isinstance(t_block, dict):
+            continue
+        triggers = t_block.get("triggers", {})
+        if not isinstance(triggers, dict):
+            continue
+        for trig_name in trigger_order:
+            tr = triggers.get(trig_name)
+            if not isinstance(tr, dict):
+                continue
+            rec = _metric_val(tr, "recall")
+            prec = _metric_val(tr, "precision")
+            cost_map = tr.get("expected_cost_by_ratio", {}) if isinstance(tr.get("expected_cost_by_ratio"), dict) else {}
+            rows.append({
+                "Threshold (µg/m³)": float(t_block.get("threshold_ugm3", t_key)),
+                "Trigger": trig_name,
+                "Recall (%)": rec * 100.0 if rec is not None else np.nan,
+                "Precision (%)": prec * 100.0 if prec is not None else np.nan,
+                "F1": _metric_val(tr, "f1"),
+                "Cost (κ=5)": _metric_val(cost_map, "5"),
+                "Cost (κ=10)": _metric_val(cost_map, "10"),
+                "TP": int(tr.get("tp", 0) or 0),
+                "FN": int(tr.get("fn", 0) or 0),
+                "FP": int(tr.get("fp", 0) or 0),
+            })
+    return pd.DataFrame(rows)
+
+
+def _build_aci_state_df(aci_state: dict | None) -> pd.DataFrame:
+    """Flatten 40-state (8 provinces x 5 buckets) ACI JSON into a display dataframe."""
+    if not isinstance(aci_state, dict):
+        return pd.DataFrame()
+    provinces = aci_state.get("provinces")
+    if not isinstance(provinces, dict) or not provinces:
+        return pd.DataFrame()
+
+    bucket_order = [b for b, _, _ in HORIZON_BUCKETS]
+    rows = []
+    for prov_name in sorted(provinces.keys()):
+        b_map = provinces.get(prov_name)
+        if not isinstance(b_map, dict):
+            continue
+        ordered_buckets = [b for b in bucket_order if b in b_map] + [
+            b for b in sorted(b_map.keys()) if b not in bucket_order
+        ]
+        for b_name in ordered_buckets:
+            st_dict = b_map.get(b_name)
+            if not isinstance(st_dict, dict):
+                continue
+            r_picp = _metric_val(st_dict, "rolling_picp_90")
+            rows.append({
+                "Province": prov_name,
+                "Bucket": b_name,
+                "alpha_lo": _metric_val(st_dict, "alpha_lo"),
+                "alpha_hi": _metric_val(st_dict, "alpha_hi"),
+                "Residual EMA (µg/m³)": _metric_val(st_dict, "rolling_abs_residual_ema"),
+                "Rolling PICP 90% (%)": r_picp * 100.0 if r_picp is not None else np.nan,
+                "Updates": int(st_dict.get("n_updates", 0) or 0),
+                "Last Matured": st_dict.get("last_matured_target_datetime") or "-",
             })
     return pd.DataFrame(rows)
 
@@ -903,6 +1330,17 @@ fore_period = prov_data[(~is_actual_row) & prov_data["predicted"].notna()].head(
 
 pm25_now = float(latest["PM25"]) if pd.notna(latest["PM25"]) else 0.0
 pm25_pred_max = float(fore_period["predicted"].max()) if not fore_period.empty else pm25_now
+has_prob_fore = (
+    not fore_period.empty
+    and {"pm25_p50", "ci90_upper"}.issubset(fore_period.columns)
+    and pd.to_numeric(fore_period["pm25_p50"], errors="coerce").notna().any()
+    and pd.to_numeric(fore_period["ci90_upper"], errors="coerce").notna().any()
+)
+ci90_max_7d = (
+    float(pd.to_numeric(fore_period["ci90_upper"], errors="coerce").max())
+    if has_prob_fore
+    else None
+)
 pm25_trend = (
     float(fore_period["predicted"].mean() - actual_data.tail(168)["PM25"].mean())
     if not fore_period.empty and not actual_data.empty
@@ -984,6 +1422,13 @@ with k1:
     )
 
 with k2:
+    ci90_sub_html = (
+        f"<div style=\"font-size: 11px; font-weight: 600; color: {pal['text_muted']}; margin-top: 6px; font-family: 'Prompt', sans-serif;\">"
+        f"ขอบบน 90%: <b style=\"font-family: 'Plus Jakarta Sans', sans-serif; color: {pal['text_secondary']};\">{ci90_max_7d:.1f}</b> µg/m³"
+        f"</div>"
+        if ci90_max_7d is not None
+        else ""
+    )
     st.markdown(
         clean_html(f"""
         <div class="premium-card" style="border-left: 5px solid {info_fore['color']};">
@@ -998,6 +1443,7 @@ with k2:
           <div style="font-size: 11px; font-weight: 700; color: {info_fore['color']}; background: {info_fore['color']}18; padding: 2px 8px; border-radius: 6px; display: inline-block; margin-top: 8px; font-family: 'Prompt', sans-serif;">
             {info_fore['label']}
           </div>
+          {ci90_sub_html}
         </div>
         """),
         unsafe_allow_html=True
@@ -1058,10 +1504,58 @@ with tab1:
     if not fore_period.empty:
         daily_rows = fore_period.copy()
         daily_rows["date_obj"] = daily_rows["Datetime"].dt.date
-        daily_tbl = daily_rows.groupby("date_obj")["predicted"].agg(["mean", "max", "min"]).reset_index()
-        daily_tbl["วันที่"] = pd.to_datetime(daily_tbl["date_obj"]).dt.strftime("%d %b %Y")
-        daily_tbl["ระดับ"] = daily_tbl["max"].apply(lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}")
-        st.dataframe(daily_tbl[["วันที่", "mean", "max", "min", "ระดับ"]].round(1), use_container_width=True, hide_index=True)
+        if has_prob_fore:
+            daily_rows["pm25_p50_num"] = pd.to_numeric(daily_rows["pm25_p50"], errors="coerce")
+            daily_rows["ci90_upper_num"] = pd.to_numeric(daily_rows["ci90_upper"], errors="coerce")
+            if "ci90_lower" in daily_rows.columns:
+                daily_rows["ci90_lower_num"] = pd.to_numeric(daily_rows["ci90_lower"], errors="coerce")
+            else:
+                daily_rows["ci90_lower_num"] = np.nan
+            daily_tbl = daily_rows.groupby("date_obj", as_index=False).agg(
+                p50_max=("pm25_p50_num", "max"),
+                ci90_upper_max=("ci90_upper_num", "max"),
+                ci90_lower_min=("ci90_lower_num", "min"),
+                mean=("predicted", "mean"),
+                max=("predicted", "max"),
+            )
+            daily_tbl["วันที่"] = pd.to_datetime(daily_tbl["date_obj"]).dt.strftime("%d %b %Y")
+            daily_tbl["ความเสี่ยง (CQR-ACI)"] = [
+                risk_tier_badge(classify_risk_tier(r.p50_max, r.ci90_upper_max)[0])[0]
+                if pd.notna(r.p50_max) and pd.notna(r.ci90_upper_max)
+                else "-"
+                for r in daily_tbl.itertuples(index=False)
+            ]
+            daily_tbl["ระดับ"] = daily_tbl["p50_max"].apply(
+                lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}"
+                if pd.notna(x)
+                else "-"
+            )
+            daily_tbl = daily_tbl.rename(columns={
+                "p50_max": "ค่ากลาง (P50 สูงสุด)",
+                "ci90_upper_max": "ขอบบน 90% (CI90 Upper)",
+                "ci90_lower_min": "ขอบล่าง 90% (CI90 Lower)",
+                "mean": "ค่าเฉลี่ย (Point)",
+            })
+            st.dataframe(
+                daily_tbl[
+                    [
+                        "วันที่",
+                        "ค่ากลาง (P50 สูงสุด)",
+                        "ขอบบน 90% (CI90 Upper)",
+                        "ขอบล่าง 90% (CI90 Lower)",
+                        "ค่าเฉลี่ย (Point)",
+                        "ความเสี่ยง (CQR-ACI)",
+                        "ระดับ",
+                    ]
+                ].round(1),
+                use_container_width=True,
+                hide_index=True,
+            )
+        else:
+            daily_tbl = daily_rows.groupby("date_obj")["predicted"].agg(["mean", "max", "min"]).reset_index()
+            daily_tbl["วันที่"] = pd.to_datetime(daily_tbl["date_obj"]).dt.strftime("%d %b %Y")
+            daily_tbl["ระดับ"] = daily_tbl["max"].apply(lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}")
+            st.dataframe(daily_tbl[["วันที่", "mean", "max", "min", "ระดับ"]].round(1), use_container_width=True, hide_index=True)
 
 with tab2:
     render_alert_section(pm25_pred_max, province, pm25_trend, dark_mode=dark_mode)
@@ -1229,12 +1723,25 @@ with tab5:
 
         live_eval_from_hist = _compute_live_metrics_from_joined(live_joined)
         if not metrics_df.empty and not live_eval_from_hist.empty:
-            eval_df = (
+            merged_eval = (
                 pd.concat([metrics_df, live_eval_from_hist], ignore_index=True)
                 .drop_duplicates(subset=["date", "horizon_h"], keep="last")
                 .sort_values(["date", "horizon_h"])
                 .reset_index(drop=True)
             )
+            # Preserve probabilistic metrics from model_metrics.csv if live_joined lacked bands
+            prob_src = metrics_df[["date", "horizon_h", *PROBABILISTIC_METRICS_COLS]].drop_duplicates(
+                subset=["date", "horizon_h"], keep="last"
+            )
+            merged_eval = merged_eval.merge(
+                prob_src, on=["date", "horizon_h"], how="left", suffixes=("", "_csv")
+            )
+            for p_col in PROBABILISTIC_METRICS_COLS:
+                csv_col = f"{p_col}_csv"
+                if csv_col in merged_eval.columns:
+                    merged_eval[p_col] = merged_eval[p_col].fillna(merged_eval[csv_col])
+                    merged_eval = merged_eval.drop(columns=[csv_col])
+            eval_df = merged_eval
         elif not metrics_df.empty:
             eval_df = metrics_df.sort_values(["date", "horizon_h"]).reset_index(drop=True)
         else:
@@ -1462,6 +1969,45 @@ with tab5:
             else:
                 st.caption("ยังไม่พบช่วงเวลาซ้อนทับระหว่าง `predictions_history.csv` และ `dashboard_data.csv` สำหรับจำแนกรายจังหวัด")
 
+            # Block 1: Live Probabilistic Calibration KPIs
+            st.markdown("#### 🎯 Live Probabilistic Calibration (CQR-ACI)")
+            prob_focus_df = focus_df[focus_df["picp_90"].notna()] if "picp_90" in focus_df.columns else pd.DataFrame()
+            prob_all_df = eval_df[eval_df["picp_90"].notna()] if "picp_90" in eval_df.columns else pd.DataFrame()
+            prob_kpi_src = prob_focus_df if not prob_focus_df.empty else prob_all_df
+            if not prob_kpi_src.empty:
+                scope_label = f"{focus_h}h" if not prob_focus_df.empty else "ทุก Horizon"
+                live_picp90 = _weighted_mean(prob_kpi_src, "picp_90")
+                live_picp50 = _weighted_mean(prob_kpi_src, "picp_50")
+                live_mpiw90 = _weighted_mean(prob_kpi_src, "mpiw_90")
+                live_wink90 = _weighted_mean(prob_kpi_src, "winkler_90")
+
+                pm1, pm2, pm3, pm4 = st.columns(4)
+                if live_picp90 is not None:
+                    pm1.metric(
+                        f"PICP 90% ({scope_label})",
+                        f"{live_picp90 * 100:.1f}%",
+                        delta=f"{(live_picp90 - 0.90) * 100:+.1f}% vs 90.0%",
+                    )
+                else:
+                    pm1.metric(f"PICP 90% ({scope_label})", "N/A")
+                pm2.metric(
+                    f"PICP 50% ({scope_label})",
+                    f"{live_picp50 * 100:.1f}%" if live_picp50 is not None else "N/A",
+                )
+                pm3.metric(
+                    f"MPIW 90% ({scope_label})",
+                    f"{live_mpiw90:.2f} µg/m³" if live_mpiw90 is not None else "N/A",
+                )
+                pm4.metric(
+                    f"Winkler Score 90% ({scope_label})",
+                    f"{live_wink90:.2f}" if live_wink90 is not None else "N/A",
+                )
+            else:
+                st.info(
+                    "⏳ Live Probabilistic Coverage (`PICP 90%`, `MPIW 90%`, `Winkler Score 90%`) "
+                    "จะเริ่มคำนวณอัตโนมัติหลังพยากรณ์ชุด v3 แรกครบกำหนดตรวจวัดจริง"
+                )
+
         st.divider()
         backtest_metrics = load_backtest_metrics()
         bt_meta_top = (
@@ -1536,5 +2082,83 @@ with tab5:
                 )
                 with st.expander(one_step_title, expanded=False):
                     st.dataframe(one_step_df.round(4), use_container_width=True, hide_index=True)
+
+        # Block 2: Offline 2025 Probabilistic Backtest (M0-M4)
+        prob_bt = load_probabilistic_backtest_metrics()
+        if prob_bt is not None:
+            st.divider()
+            st.markdown("### 🎯 Offline 2025 Probabilistic Backtest (M0–M4 Ablation)")
+            prob_meta = prob_bt.get("metadata", {}) if isinstance(prob_bt.get("metadata"), dict) else {}
+            n_pts = prob_meta.get("n_total_points")
+            n_orig = prob_meta.get("n_test_origins")
+            pts_txt = f"{int(n_pts):,} จุด ({int(n_orig):,} วัน × 8 จังหวัด × 168h)" if n_pts and n_orig else "Online Test 2025"
+            st.caption(
+                f"Train 2023 → Cal 2024 → Online Test 2025 ({pts_txt}) · "
+                "เปรียบเทียบ M0 (Gaussian) ถึง M4 (Asymmetric CQR + Delayed ACI + Hotspot Volatility)"
+            )
+
+            prob_overall_df = _build_prob_backtest_overall_df(prob_bt)
+            if not prob_overall_df.empty:
+                c_pb_w, c_pb_p = st.columns(2)
+                with c_pb_w:
+                    fig_wink = px.bar(
+                        prob_overall_df,
+                        x="Model",
+                        y="Winkler 90%",
+                        color="Model",
+                        title="Winkler Interval Score 90% (ยิ่งต่ำยิ่งดี)",
+                    )
+                    fig_wink.update_layout(height=360, showlegend=False, xaxis_title="")
+                    _style_plotly_fig(fig_wink, pal)
+                    st.plotly_chart(fig_wink, use_container_width=True)
+                with c_pb_p:
+                    fig_picp = px.bar(
+                        prob_overall_df,
+                        x="Model",
+                        y="PICP 90% (%)",
+                        color="Model",
+                        title="Empirical Coverage PICP 90% (เป้าหมาย 90%)",
+                    )
+                    fig_picp.add_hline(y=90.0, line_dash="dash", line_color="#10b981", line_width=2)
+                    fig_picp.update_layout(height=360, showlegend=False, xaxis_title="", yaxis_range=[0, 100])
+                    _style_plotly_fig(fig_picp, pal)
+                    st.plotly_chart(fig_picp, use_container_width=True)
+
+                st.dataframe(prob_overall_df.round(3), use_container_width=True, hide_index=True)
+
+            regime_season_df = _build_prob_backtest_regime_season_df(prob_bt)
+            if not regime_season_df.empty:
+                with st.expander(
+                    "📊 ผลแยกตามเกณฑ์ฝุ่นไทย (<37.5 / 37.5–75 / >75 µg/m³) และฤดูกาล (Burning vs Non-Burning)",
+                    expanded=False,
+                ):
+                    st.dataframe(regime_season_df.round(3), use_container_width=True, hide_index=True)
+
+            cost_alert_df = _build_prob_cost_alerting_df(prob_bt)
+            if not cost_alert_df.empty:
+                with st.expander(
+                    "🚨 ประสิทธิภาพการแจ้งเตือน 24h Peak Alerting (Cost-Sensitive Evaluation)",
+                    expanded=False,
+                ):
+                    st.dataframe(cost_alert_df.round(3), use_container_width=True, hide_index=True)
+
+        # Block 3: Live 40-State ACI Snapshot
+        aci_state = load_aci_state()
+        if aci_state is not None:
+            aci_df = _build_aci_state_df(aci_state)
+            if not aci_df.empty:
+                st.divider()
+                with st.expander(
+                    "🎛️ สถานะ Adaptive Conformal Inference (40 States: 8 จังหวัด × 5 Buckets)",
+                    expanded=False,
+                ):
+                    total_updates = int(aci_df["Updates"].sum())
+                    updated_utc = aci_state.get("updated_at_utc") or "-"
+                    alpha_target = aci_state.get("alpha_target", 0.10)
+                    st.caption(
+                        f"อัปเดตล่าสุด (UTC): {updated_utc} | α เป้าหมาย: {alpha_target} "
+                        f"| อัปเดตสะสม: {total_updates:,} ครั้ง ({len(aci_df)} states)"
+                    )
+                    st.dataframe(aci_df.round(4), use_container_width=True, hide_index=True)
     except Exception as e:
         st.error(f"เกิดข้อผิดพลาดในการโหลดข้อมูลประสิทธิภาพโมเดล: {e}")

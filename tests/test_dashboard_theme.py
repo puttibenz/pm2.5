@@ -17,6 +17,7 @@ if str(REPO_ROOT / "app") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "app"))
 
 import app.components as components
+import app.main as app_main
 from src.preprocessing.build_features import (
     ALL_FEATURES,
     DIRECT_FEATURES,
@@ -198,6 +199,15 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert "XGBoost (Recursive)" not in bt_methods
     assert any("Horizon h=1 Evaluation" in e.label for e in at.expander)
 
+    # Verify Tab 5 probabilistic backtest & 40-state ACI expander render cleanly without 'Method' collisions
+    prob_bt_tables = [
+        d.value for d in at.dataframe
+        if "Model" in d.value.columns and "Winkler 90%" in d.value.columns and "Slice" not in d.value.columns
+    ]
+    assert len(prob_bt_tables) == 1
+    assert len(prob_bt_tables[0]) == 5
+    assert any("Adaptive Conformal Inference" in e.label for e in at.expander)
+
     # Toggle Dark Mode on in sidebar and verify clean re-render
     dark_toggles = [t for t in at.toggle if "Dark Mode" in t.label]
     assert len(dark_toggles) == 1
@@ -213,3 +223,203 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert not at.exception
     assert not at.error
     assert at.session_state["dark_mode"] is True
+
+
+def test_plot_7day_forecast_probabilistic_fan_chart_light_and_dark() -> None:
+    now = pd.Timestamp("2026-03-15 00:00:00")
+    dts = pd.date_range("2026-03-14 00:00:00", periods=48, freq="h")
+    is_pred = np.arange(48) >= 24
+
+    # Historical actuals include 120.0 (higher than forecast peak 62.0) to prove
+    # peak annotation targets forecast rows only and ignores the stitched anchor.
+    pm25_actual = np.where(~is_pred, 40.0, np.nan)
+    pm25_actual[12] = 120.0
+    pm25_actual[23] = 35.0
+
+    p50_vals = np.full(48, np.nan)
+    ci50_lo = np.full(48, np.nan)
+    ci50_hi = np.full(48, np.nan)
+    ci90_lo = np.full(48, np.nan)
+    ci90_hi = np.full(48, np.nan)
+    pred_vals = np.where(is_pred, 50.0, np.nan)
+
+    p50_vals[24:] = 45.0
+    ci50_lo[24:] = 38.0
+    ci50_hi[24:] = 52.0
+    ci90_lo[24:] = 28.0
+    ci90_hi[24:] = 68.0
+    # Forecast peak at index 36 (2026-03-15 12:00)
+    p50_vals[36] = 62.0
+    ci50_lo[36] = 54.0
+    ci50_hi[36] = 74.0
+    ci90_lo[36] = 44.0
+    ci90_hi[36] = 95.0
+    pred_vals[36] = 61.0
+
+    prov_df = pd.DataFrame({
+        "Datetime": dts,
+        "PM25": pm25_actual,
+        "predicted": pred_vals,
+        "is_predicted": is_pred,
+        "pm25_p50": p50_vals,
+        "ci50_lower": ci50_lo,
+        "ci50_upper": ci50_hi,
+        "ci90_lower": ci90_lo,
+        "ci90_upper": ci90_hi,
+    })
+
+    for dark_mode in (False, True):
+        pal = components.get_theme_palette(dark_mode=dark_mode)
+        fig = components.plot_7day_forecast(prov_df, "Chiang Mai", now=now, dark_mode=dark_mode)
+        trace_by_name = {t.name: t for t in fig.data}
+
+        assert "ช่วงความเชื่อมั่น 90% (CQR-ACI)" in trace_by_name
+        assert "ช่วงความเชื่อมั่น 50%" in trace_by_name
+        assert "อดีต (Actual)" in trace_by_name
+        assert "พยากรณ์กลาง (Median P50)" in trace_by_name
+
+        t90 = trace_by_name["ช่วงความเชื่อมั่น 90% (CQR-ACI)"]
+        t50 = trace_by_name["ช่วงความเชื่อมั่น 50%"]
+        tp50 = trace_by_name["พยากรณ์กลาง (Median P50)"]
+
+        assert t90.fillcolor == pal["fan90_fill"]
+        assert t50.fillcolor == pal["fan50_fill"]
+        assert tp50.line.color == pal["p50_line"]
+        assert t90.line.shape == "linear"
+        assert t50.line.shape == "linear"
+        assert tp50.line.shape == "linear"
+        # Stitched anchor from last actual (35.0) ensures continuous fan start
+        assert float(tp50.y[0]) == 35.0
+        assert float(t90.y[0]) == 35.0
+
+        peak_ann = [a for a in fig.layout.annotations if "สูงสุด P50:" in (a.text or "")]
+        assert len(peak_ann) == 1
+        assert pd.Timestamp(peak_ann[0].x) == dts[36]
+        assert "62" in peak_ann[0].text and "90% ถึง 95" in peak_ann[0].text
+        assert float(fig.layout.yaxis.range[1]) >= 95.0 * 1.07
+
+
+def test_render_province_overview_probabilistic_and_tab5_helpers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. render_province_overview v3 risk-tier ranking & badges
+    now = pd.Timestamp("2026-03-15 06:00:00")
+    all_data = pd.DataFrame([
+        {
+            "Datetime": pd.Timestamp("2026-03-15 05:00:00"),
+            "Province": "Chiang Mai",
+            "PM25": 42.0,
+            "predicted": 42.0,
+            "is_predicted": False,
+            "pm25_p50": np.nan,
+            "ci90_upper": np.nan,
+        },
+        {
+            "Datetime": pd.Timestamp("2026-03-15 05:00:00"),
+            "Province": "Nan",
+            "PM25": 25.0,
+            "predicted": 25.0,
+            "is_predicted": False,
+            "pm25_p50": np.nan,
+            "ci90_upper": np.nan,
+        },
+        {
+            "Datetime": pd.Timestamp("2026-03-15 14:00:00"),
+            "Province": "Nan",
+            "PM25": np.nan,
+            "predicted": 30.0,
+            "is_predicted": True,
+            "pm25_p50": 31.2,
+            "ci90_upper": 41.5,
+        },
+        {
+            "Datetime": pd.Timestamp("2026-03-15 14:00:00"),
+            "Province": "Chiang Mai",
+            "PM25": np.nan,
+            "predicted": 62.0,
+            "is_predicted": True,
+            "pm25_p50": 63.0,
+            "ci90_upper": 82.0,
+        },
+    ])
+
+    rendered_html: list[str] = []
+    button_labels: list[str] = []
+
+    class DummyCol:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(components.st, "subheader", lambda *args, **kwargs: None)
+    monkeypatch.setattr(components.st, "columns", lambda n: [DummyCol() for _ in range(n)])
+    monkeypatch.setattr(components.st, "markdown", lambda body, **kwargs: rendered_html.append(str(body)))
+    monkeypatch.setattr(components.st, "button", lambda label, **kwargs: button_labels.append(str(label)) or False)
+
+    components.render_province_overview(all_data, now, dark_mode=False)
+    assert button_labels == ["เลือก Chiang Mai", "เลือก Nan"]  # WATCH_RED ranked before WATCH_ORANGE
+    joined_html = "\n".join(rendered_html)
+    assert "P50 สูงสุด:" in joined_html
+    assert "90% สูงสุด:" in joined_html
+    assert "Watch Red" in joined_html and "Watch Orange" in joined_html
+
+    # 2. _compute_live_metrics_from_joined preserves probabilistic metrics
+    joined = pd.DataFrame([
+        {
+            "target_datetime": pd.Timestamp("2026-03-15 12:00:00"),
+            "horizon_h": 24,
+            "PM25": 40.0,
+            "predicted_pm25": 38.0,
+            "persistence_pred": 35.0,
+            "openmeteo_aq_pred": 39.0,
+            "ci50_lower": 34.0,
+            "ci50_upper": 44.0,
+            "ci90_lower": 28.0,
+            "ci90_upper": 50.0,
+        },
+        {
+            "target_datetime": pd.Timestamp("2026-03-15 13:00:00"),
+            "horizon_h": 24,
+            "PM25": 60.0,
+            "predicted_pm25": 50.0,
+            "persistence_pred": 42.0,
+            "openmeteo_aq_pred": 48.0,
+            "ci50_lower": 45.0,
+            "ci50_upper": 55.0,
+            "ci90_lower": 36.0,
+            "ci90_upper": 58.0,
+        },
+    ])
+    live_df = app_main._compute_live_metrics_from_joined(joined)
+    assert {"picp_90", "picp_50", "mpiw_90", "winkler_90"}.issubset(live_df.columns)
+    assert np.isclose(float(live_df.loc[0, "picp_90"]), 0.5)
+    assert np.isclose(float(live_df.loc[0, "picp_50"]), 0.5)
+    assert np.isclose(float(live_df.loc[0, "mpiw_90"]), 22.0)
+    # Sample 1 inside -> winkler=22.0; Sample 2 miss by 2.0 -> 22.0 + 20*2.0 = 62.0 -> mean 42.0
+    assert np.isclose(float(live_df.loc[0, "winkler_90"]), 42.0)
+
+    # 3. Tab 5 Probabilistic Backtest & ACI builders against live artifacts
+    prob_bt = app_main.load_probabilistic_backtest_metrics()
+    assert prob_bt is not None
+    overall_df = app_main._build_prob_backtest_overall_df(prob_bt)
+    assert len(overall_df) == 5
+    assert "Model" in overall_df.columns
+    assert "Method" not in overall_df.columns
+    assert np.isclose(
+        float(overall_df.loc[overall_df["Model"].str.startswith("M4"), "Winkler 90%"].iloc[0]),
+        float(prob_bt["overall"]["M4"]["winkler_90"]),
+    )
+
+    regime_df = app_main._build_prob_backtest_regime_season_df(prob_bt)
+    assert len(regime_df) == 25  # 5 slices x 5 models
+    assert "Model" in regime_df.columns and "Method" not in regime_df.columns
+
+    cost_df = app_main._build_prob_cost_alerting_df(prob_bt)
+    assert len(cost_df) == 14  # 2 thresholds x 7 triggers
+
+    aci_state = app_main.load_aci_state()
+    assert aci_state is not None
+    aci_df = app_main._build_aci_state_df(aci_state)
+    assert len(aci_df) == 40  # 8 provinces x 5 horizon buckets
