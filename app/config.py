@@ -38,6 +38,25 @@ PROVINCE_COORDS = {
 
 PROVINCES = sorted(list(PROVINCE_COORDS.keys()))
 
+PROVINCE_NAMES_TH = {
+    "Chiang Mai":   "เชียงใหม่",
+    "Chiang Rai":   "เชียงราย",
+    "Lampang":      "ลำปาง",
+    "Lamphun":      "ลำพูน",
+    "Mae Hong Son": "แม่ฮ่องสอน",
+    "Nan":          "น่าน",
+    "Phayao":       "พะเยา",
+    "Phrae":        "แพร่",
+}
+
+
+def get_province_display_name(province: str, include_en: bool = False) -> str:
+    """Return the Thai display name for a canonical English province key."""
+    th = PROVINCE_NAMES_TH.get(province, province)
+    if include_en and th != province:
+        return f"{th} ({province})"
+    return th
+
 PROVINCE_LABELS = {p: i for i, p in enumerate(PROVINCES)}
 
 PROVINCE_MEAN_MAP = {

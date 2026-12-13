@@ -19,7 +19,7 @@ if str(REPO_ROOT / "app") not in sys.path:
 
 import app.components as components
 import app.main as app_main
-from app.config import PROVINCES
+from app.config import PROVINCE_NAMES_TH, PROVINCES, get_province_display_name
 from src.modeling.conformal import PROBABILISTIC_PRED_COLS
 from src.preprocessing.build_features import (
     ALL_FEATURES,
@@ -69,11 +69,11 @@ def test_component_theme_palettes_and_charts_in_dark_mode() -> None:
         "frp": [12.5],
     })
     fig_map = components.plot_hotspot_priority_map(firms_df, "Chiang Mai", dark_mode=True)
-    assert fig_map.layout.mapbox.style == "carto-darkmatter"
+    assert fig_map.layout.map.style == "carto-darkmatter"
     assert fig_map.layout.font.color == dark["text_primary"]
 
     fig_map_empty = components.plot_hotspot_priority_map(pd.DataFrame(), "Chiang Mai", dark_mode=True)
-    assert fig_map_empty.layout.mapbox.style == "carto-darkmatter"
+    assert fig_map_empty.layout.map.style == "carto-darkmatter"
 
     shap_df = pd.DataFrame({
         "Province": ["Chiang Mai", "Chiang Mai"],
@@ -184,11 +184,247 @@ def test_phase2_bundle_feature_importance_labels_and_shap_fallbacks() -> None:
     assert "µg/m³" in summary_live
 
 
+def test_air4thai_levels_and_daily_action_cards() -> None:
+    expected_levels = [
+        (10.0, "ดีมาก", "🔵"),
+        (15.0, "ดีมาก", "🔵"),
+        (20.0, "ดี", "🟢"),
+        (25.0, "ดี", "🟢"),
+        (30.0, "ปานกลาง", "🟡"),
+        (37.5, "ปานกลาง", "🟡"),
+        (50.0, "เริ่มมีผลต่อสุขภาพ", "🟠"),
+        (75.0, "เริ่มมีผลต่อสุขภาพ", "🟠"),
+        (80.0, "มีผลต่อสุขภาพ", "🔴"),
+    ]
+    for val, label, emoji in expected_levels:
+        info = components.pm25_level_info(val)
+        assert info["label"] == label
+        assert info["emoji"] == emoji
+        assert info["advice"]
+
+        cards = components.get_daily_action_cards(val)
+        assert len(cards) == 4
+        assert all(c["title"] and c["badge"] and c["summary"] and c["color"] for c in cards)
+
+    for tier in ("CONFIRMED_RED", "WATCH_RED", "CONFIRMED_ORANGE", "WATCH_ORANGE", "NORMAL"):
+        lbl_simple, col_simple = components.risk_tier_badge(tier, simple_mode=True)
+        assert lbl_simple and col_simple.startswith("#")
+        assert "Watch" not in lbl_simple and "Confirmed" not in lbl_simple
+
+
+def test_thai_province_names_and_wind_compass() -> None:
+    assert set(PROVINCE_NAMES_TH.keys()) == set(PROVINCES)
+    for prov in PROVINCES:
+        th = get_province_display_name(prov)
+        assert th and th != prov
+        assert get_province_display_name(prov, include_en=True) == f"{th} ({prov})"
+
+    expected_wind = {
+        0.0: "ทิศเหนือ",
+        45.0: "ทิศตะวันออกเฉียงเหนือ",
+        90.0: "ทิศตะวันออก",
+        135.0: "ทิศตะวันออกเฉียงใต้",
+        180.0: "ทิศใต้",
+        225.0: "ทิศตะวันตกเฉียงใต้",
+        270.0: "ทิศตะวันตก",
+        315.0: "ทิศตะวันตกเฉียงเหนือ",
+        360.0: "ทิศเหนือ",
+    }
+    for deg, expected_label in expected_wind.items():
+        lbl, arrow = components.wind_deg_to_thai(deg)
+        assert lbl == expected_label
+        assert arrow
+    assert components.wind_deg_to_thai(None)[0] == "ไม่ทราบ"
+    assert components.wind_deg_to_thai(float("nan"))[0] == "ไม่ทราบ"
+
+    empty_sum = components.summarize_nearby_hotspots(pd.DataFrame(), "Chiang Mai")
+    assert empty_sum["total_count"] == 0 and empty_sum["nearby_count"] == 0 and empty_sum["nearest_km"] is None
+
+    firms_df = pd.DataFrame({
+        "latitude": [18.85, 13.75],   # ~7 km from Chiang Mai, ~580 km away (Bangkok)
+        "longitude": [98.95, 100.50],
+        "frp": [12.0, 40.0],
+    })
+    summary = components.summarize_nearby_hotspots(firms_df, "Chiang Mai", radius_km=100.0)
+    assert summary["total_count"] == 2
+    assert summary["nearby_count"] == 1
+    assert summary["nearest_km"] is not None and summary["nearest_km"] < 20.0
+
+
+def test_simple_mode_fan_chart_and_plain_shap_factors(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = pd.Timestamp("2026-03-15 00:00:00")
+    dts = pd.date_range("2026-03-14 00:00:00", periods=48, freq="h")
+    is_pred = np.arange(48) >= 24
+
+    pm25_actual = np.where(~is_pred, 30.0, np.nan)
+    p50_vals = np.where(is_pred, 45.0, np.nan)
+    ci50_lo = np.where(is_pred, 38.0, np.nan)
+    ci50_hi = np.where(is_pred, 52.0, np.nan)
+    ci90_lo = np.where(is_pred, 28.0, np.nan)
+    ci90_hi = np.where(is_pred, 68.0, np.nan)
+    pred_vals = np.where(is_pred, 46.0, np.nan)
+    p50_vals[36] = 62.0
+    ci90_hi[36] = 95.0
+
+    prov_df = pd.DataFrame({
+        "Datetime": dts,
+        "PM25": pm25_actual,
+        "predicted": pred_vals,
+        "is_predicted": is_pred,
+        "pm25_p50": p50_vals,
+        "ci50_lower": ci50_lo,
+        "ci50_upper": ci50_hi,
+        "ci90_lower": ci90_lo,
+        "ci90_upper": ci90_hi,
+    })
+
+    for dark_mode in (False, True):
+        fig = components.plot_7day_forecast(prov_df, "Chiang Mai", now=now, dark_mode=dark_mode, simple_mode=True)
+        trace_names = {t.name for t in fig.data}
+        assert trace_names == {
+            "เผื่อกรณีฝุ่นพุ่งสูง",
+            "ช่วงที่มีโอกาสเกิดมาก",
+            "ค่าฝุ่นที่ผ่านมา",
+            "ค่าที่คาดการณ์",
+        }
+        assert "จ.เชียงใหม่" in fig.layout.title.text
+        assert not any("CQR-ACI" in n or "Median P50" in n for n in trace_names)
+        ann_texts = [a.text or "" for a in fig.layout.annotations]
+        assert any("คาดว่าสูงสุด ~62 (อาจถึง 95)" in t for t in ann_texts)
+
+    # Simple-mode hotspot map uses Thai province label & citizen legend
+    firms_df = pd.DataFrame({
+        "acq_date": pd.to_datetime(["2026-03-14"]),
+        "latitude": [18.85],
+        "longitude": [98.95],
+        "frp": [18.0],
+    })
+    fig_map = components.plot_hotspot_priority_map(firms_df, "Chiang Mai", dark_mode=False, simple_mode=True)
+    assert "จ.เชียงใหม่" in fig_map.layout.title.text
+    assert any("จุดเผาที่ต้องเฝ้าระวังใกล้พื้นที่" in (t.name or "") for t in fig_map.data)
+
+    # All 59 DIRECT_FEATURES and 69 ALL_FEATURES classify cleanly into plain cause groups
+    for feat in list(DIRECT_FEATURES) + list(ALL_FEATURES):
+        grp = components._classify_feature_cause_group(feat)
+        assert grp in components.FEATURE_CAUSE_GROUPS
+
+    shap_df = pd.DataFrame({
+        "Province": ["Chiang Mai", "Chiang Mai", "Chiang Mai"],
+        "target_datetime": ["2026-03-15 12:00:00"] * 3,
+        "base_value": [20.0, 20.0, 20.0],
+        "predicted_pm25": [55.0, 55.0, 55.0],
+        "feature_name": ["origin_pm25", "hotspot_log", "wind_speed_10m"],
+        "shap_value": [25.0, 12.0, -4.0],
+        "feature_value": [40.0, 3.0, 5.0],
+    })
+    plain_html = components.get_plain_shap_factors_html(
+        None, pd.DataFrame(), [], None, precomputed_shap=shap_df, province="Chiang Mai"
+    )
+    assert "ปัจจัยหลักของวันนี้" in plain_html
+    assert "ฝุ่นสะสมเดิมและแนวโน้มล่าสุด" in plain_html
+    assert "ไฟป่าและจุดความร้อน" in plain_html
+    assert "SHAP" not in plain_html and "origin_pm25" not in plain_html
+
+    # Simple-mode province overview shows Thai names and hides P50/Watch labels
+    all_data = pd.DataFrame([
+        {
+            "Datetime": pd.Timestamp("2026-03-15 05:00:00"),
+            "Province": "Chiang Mai",
+            "PM25": 42.0,
+            "predicted": 42.0,
+            "is_predicted": False,
+            "pm25_p50": np.nan,
+            "ci90_upper": np.nan,
+        },
+        {
+            "Datetime": pd.Timestamp("2026-03-15 14:00:00"),
+            "Province": "Chiang Mai",
+            "PM25": np.nan,
+            "predicted": 62.0,
+            "is_predicted": True,
+            "pm25_p50": 63.0,
+            "ci90_upper": 82.0,
+        },
+    ])
+    rendered_html: list[str] = []
+    button_labels: list[str] = []
+
+    class DummyCol:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(components.st, "subheader", lambda *args, **kwargs: None)
+    monkeypatch.setattr(components.st, "columns", lambda n: [DummyCol() for _ in range(n)])
+    monkeypatch.setattr(components.st, "markdown", lambda body, **kwargs: rendered_html.append(str(body)))
+    monkeypatch.setattr(components.st, "button", lambda label, **kwargs: button_labels.append(str(label)) or False)
+
+    components.render_province_overview(all_data, pd.Timestamp("2026-03-15 06:00:00"), dark_mode=False, simple_mode=True)
+    assert button_labels == ["ดูข้อมูล เชียงใหม่"]
+    joined = "\n".join(rendered_html)
+    assert "เชียงใหม่" in joined
+    assert "คาดว่าสูงสุด 24 ชม.:" in joined
+    assert "P50 สูงสุด:" not in joined
+    assert "Watch Red" not in joined
+
+
 def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
     at.run()
     assert not at.exception
     assert not at.error
+
+    # Default launch opens in citizen-friendly Simple Mode
+    assert at.session_state["expert_mode"] is False
+    expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+    assert len(expert_toggles) == 1
+    assert expert_toggles[0].value is False
+
+    simple_html = "\n".join(m.value for m in at.markdown)
+    simple_captions = "\n".join(c.value for c in at.caption)
+    assert "จ.เชียงใหม่" in simple_html
+    assert "หน้ากากป้องกัน" in simple_html
+    assert "กิจกรรมกลางแจ้ง" in simple_html
+    assert "ปัจจัยหลักของวันนี้" in simple_html
+    assert "Winkler 90%" not in simple_html
+    assert "Adaptive Conformal Inference" not in simple_html
+    assert "XGBoost Multi-Horizon" not in simple_captions
+
+    # Switch province using the mobile-friendly quick province selector in Simple Mode
+    at.selectbox("province_selector_main").set_value("Nan").run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["selected_province"] == "Nan"
+    assert at.session_state["province_selector"] == "Nan"
+    assert "จ.น่าน" in "\n".join(m.value for m in at.markdown)
+
+    # Toggle Dark Mode on in sidebar while in Simple Mode
+    dark_toggles = [t for t in at.toggle if "Dark Mode" in t.label]
+    assert len(dark_toggles) == 1
+    assert dark_toggles[0].value is False
+
+    dark_toggles[0].set_value(True).run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["dark_mode"] is True
+
+    # Switch province via sidebar selector while in Dark Mode & Simple Mode
+    at.selectbox("province_selector").set_value("Chiang Rai").run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["dark_mode"] is True
+    assert at.session_state["selected_province"] == "Chiang Rai"
+    assert at.session_state["province_selector_main"] == "Chiang Rai"
+
+    # Toggle Expert Mode ON and verify full v3 research dashboard renders cleanly
+    expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+    expert_toggles[0].set_value(True).run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["expert_mode"] is True
+    assert at.session_state["dark_mode"] is True
 
     captions_text = "\n".join(c.value for c in at.caption)
     assert "XGBoost Multi-Horizon (59 features)" in captions_text
@@ -211,21 +447,20 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert len(prob_bt_tables[0]) == 5
     assert any("Adaptive Conformal Inference" in e.label for e in at.expander)
 
-    # Toggle Dark Mode on in sidebar and verify clean re-render
-    dark_toggles = [t for t in at.toggle if "Dark Mode" in t.label]
-    assert len(dark_toggles) == 1
-    assert dark_toggles[0].value is False
-
-    dark_toggles[0].set_value(True).run()
+    # Switch province via sidebar in Expert Mode & Dark Mode
+    at.selectbox("province_selector").set_value("Chiang Mai").run()
     assert not at.exception
     assert not at.error
     assert at.session_state["dark_mode"] is True
+    assert at.session_state["expert_mode"] is True
 
-    # Switch province while in Dark Mode
-    at.selectbox("province_selector").set_value("Chiang Rai").run()
+    # Toggle Expert Mode back OFF and verify Simple Mode (including Tab 3 wind key) recovers cleanly
+    expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+    expert_toggles[0].set_value(False).run()
     assert not at.exception
     assert not at.error
-    assert at.session_state["dark_mode"] is True
+    assert at.session_state["expert_mode"] is False
+    assert "simple_fire_wind_deg" in at.session_state
 
 
 def test_plot_7day_forecast_probabilistic_fan_chart_light_and_dark() -> None:
@@ -528,6 +763,27 @@ def test_streamlit_apptest_v3_probabilistic_views(
 
     at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
     at.run()
+    assert not at.exception
+    assert not at.error
+
+    # Verify v3 Simple Mode renders plain-Thai forecast bands & daily table without jargon
+    assert at.session_state["expert_mode"] is False
+    simple_html = "\n".join(m.value for m in at.markdown)
+    assert "จ.เชียงใหม่" in simple_html
+    assert "อาจพุ่งได้ถึง" in simple_html
+    assert "P50 สูงสุด:" not in simple_html
+    assert "Watch Red" not in simple_html
+    simple_tables = [
+        d.value for d in at.dataframe
+        if {"คาดว่าสูงสุด (µg/m³)", "อาจพุ่งได้ถึง (µg/m³)", "สถานการณ์"}.issubset(d.value.columns)
+    ]
+    assert len(simple_tables) == 1
+    assert len(simple_tables[0]) >= 3
+
+    # Toggle Expert Mode ON for full v3 probabilistic validation
+    expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+    assert len(expert_toggles) == 1
+    expert_toggles[0].set_value(True).run()
     assert not at.exception
     assert not at.error
 
