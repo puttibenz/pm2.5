@@ -378,39 +378,40 @@ python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/
 
 ### Phase 3 — Offline Ablation Benchmark (`M0`–`M4`) & Regime Audit
 
-**Objective:** Produce the complete, leak-free, reproducible scientific benchmark comparing `M0`–`M4` on `Online Test 2025` and save structured results to `data/processed/probabilistic_backtest_metrics.json`.
+**Objective:** Produce the complete, leak-free, reproducible scientific benchmark comparing `M0`–`M4` on `Online Test 2025` (`358` origins × `8` provinces × `168h` = `481,152` points) and save structured results to `data/processed/probabilistic_backtest_metrics.json`.
 
 **Files to Create:**
 1. `src/modeling/benchmark_probabilistic.py` *(new)*
-2. `data/processed/probabilistic_backtest_metrics.json` *(generated output)*
+2. `tests/test_benchmark_probabilistic.py` *(new)* — Fast deterministic unit tests (`< 2s`) for zero 2024–2025 leakage in `province_mean_map_2023`, `M0`/`M1` monotonicity, Wilcoxon Holm–Bonferroni + zero-diff safety, cost-sensitive alerting, and JSON schema integrity.
+3. `data/processed/probabilistic_backtest_metrics.json` *(generated output, `< 500 KB`, 9 top-level keys)*
 
 #### Exact Simulation Logic in `src/modeling/benchmark_probabilistic.py`
-1. **Strict 2023-Only Encoders & Base Models (Zero 2024-H1 Leakage):**
-   - Compute `province_mean_map_2023` strictly on `df[df["Datetime"] <= "2023-12-31 23:00:00"]`.
-   - Train 5 **Benchmark Point Models** (`reg:absoluteerror`, same hyperparams as Phase 2 `train_xgboost.py`, using 4-fold blocked CV or 2023 split strictly inside `2023`) in memory — used for `M0` and `M1`.
+1. **Strict 2023-Only Encoders & Base Models (Zero 2024-H1 Leakage — Decision P3-1):**
+   - Implement `compute_province_mean_map_2023(df)` strictly on `df[df["Datetime"] <= "2023-12-31 23:00:00"]` (NEVER use `PROVINCE_MEAN_MAP` from `app/config.py` in Phase 3!).
+   - Train 5 **Benchmark Point Models** (`reg:absoluteerror`, `eval_metric="mae"`, `max_depth=5`, `min_child_weight=25`, `cv_cap=500`, `min_n_estimators=40`) in memory using **4-fold Blocked Temporal CV inside 2023 (7-day purge gap via `make_blocked_temporal_folds`, reading `evals_result()["validation_0"]["mae"]`) + full-2023 refit** — apples-to-apples parity with `M2–M4`.
    - Reuse `train_quantile_models(..., province_mean_map=province_mean_map_2023)` from `src/modeling/train_quantile.py` strictly on `Train 2023` — used for `M2`, `M3`, `M4`.
 2. **Calibration on `Cal 2024` (359 daily origins × 8 provinces × 168h):**
    - Reuse `precompute_bucket_arrays(..., province_mean_map=province_mean_map_2023)`, `tune_and_fit_calibration()`, and `simulate_causal_bucket_aci()` from `src/modeling/train_quantile.py`:
-   - `M0`: Per bucket `b`, compute `s_b = float(np.std(y_cal - y_hat_cal, ddof=1))`. 90% PI = `[max(0, y_hat - 1.64485 * s_b), y_hat + 1.64485 * s_b]`, 50% PI = `[max(0, y_hat - 0.67449 * s_b), y_hat + 0.67449 * s_b]`.
-   - `M1`: Per bucket `b`, compute `q90_abs = finite_sample_quantile(|y_cal - y_hat_cal|, 0.90)` and `q50_abs = finite_sample_quantile(|y_cal - y_hat_cal|, 0.50)`. Symmetric conformal PI clipped `>= 0`.
-   - `M2`: Fit `fit_cqr_bucket_calibration(y_cal, q_cal, sigma=ones)` on full `Cal 2024` (`sigma == 1.0`, static `alpha_lo = alpha_hi = 0.05`).
+   - `M0`: Per bucket `b`, compute `s_b = float(np.std(y_cal - y_hat_cal, ddof=1))`. 90% PI = `[max(0, y_hat - 1.6448536 * s_b), y_hat + 1.6448536 * s_b]`, 50% PI = `[max(0, y_hat - 0.6744898 * s_b), y_hat + 0.6744898 * s_b]`.
+   - `M1`: Per bucket `b`, compute `q90_abs = finite_sample_quantile(|y_cal - y_hat_cal|, 0.90)` and `q50_abs = min(q90_abs, finite_sample_quantile(|y_cal - y_hat_cal|, 0.50))`. Symmetric conformal PI clipped `>= 0` and nested.
+   - `M2`: Fit `fit_cqr_bucket_calibration(y_cal, q_cal, sigma=ones)` on full `Cal 2024` (`sigma == 1.0`, static `alpha_lo = alpha_hi = 0.05`, `gamma = 0.0`).
    - `M3`: Tune `gamma_b` (`use_volatility=False`, `lambda_grid=(0.0,)`) using `tune_and_fit_calibration()` (**4-fold OOF blocked temporal CV inside `Cal 2024`**), then run online `Test 2025` via `simulate_causal_bucket_aci(..., use_volatility=False)`.
    - `M4`: Tune `(lambda_b, gamma_b)` using `tune_and_fit_calibration()` (**4-fold OOF blocked temporal CV + Joint 2D Grid inside `Cal 2024`**), then run online `Test 2025` via `simulate_causal_bucket_aci(..., use_volatility=True)`.
-3. **Online Chronological Simulation on `Test 2025` (358 daily 00:00 origins `2025-01-01` .. `2025-12-24` × 8 provinces):**
-   - Precompute all base predictions for all 358 origins × 8 provinces × 168h once (fast vectorized numpy arrays!).
-   - Loop chronologically over `day_idx = 0 .. 357` (`t0 = origins[day_idx]`):
-     - **Step A (Causal ACI Maturity Step for `M3` & `M4`):** Find all previously issued forecasts from earlier days `d_prev < day_idx` whose `target_dt = origins[d_prev] + timedelta(hours=h) <= t0` and have not yet been consumed! Assert `max(target_dt) <= t0` (explicit leakage assertion!). Update the 40 states of `M3` and `M4` (and `v_ema` for `M4`).
-     - **Step B (Issue Forecasts at `t0`):** For each province `p` and bucket `b`, read current `(alpha_lo, alpha_hi)` (and `sigma` for `M4` using `v_ema` + `origin_hotspot_roll_sum_72h` + `origin_frp_roll_sum_72h` at `t0`), construct 90% and 50% bands, store for evaluation and push to pending maturity buffer!
-4. **Metrics & Statistical Tests to Compute and Save in `probabilistic_backtest_metrics.json`:**
-   - Top-level keys: `"metadata"`, `"overall"`, `"by_bucket"`, `"by_day"` (`day_1`, `day_3`, `day_7`), `"by_regime"` (`lt_37_5`, `37_5_to_75_0`, `gt_75_0`), `"by_season"` (`burning_jan_apr`, `non_burning_may_dec`), `"wilcoxon_tests"`, `"cost_sensitive_alerting"`.
-   - **Wilcoxon Test Helper:** Compute daily-origin mean Winkler-90 vector `w_m` of length `358` for each model `m`. For each baseline `b in ["M0", "M1", "M2", "M3"]`, run `scipy.stats.wilcoxon(w_M4, w_b, alternative="less")` (with safe handling if `np.allclose(w_M4 - w_b, 0)` → `p_value = 1.0`). Apply Holm–Bonferroni correction across the 4 comparisons (`p_holm`) and compute rank-biserial correlation & median improvement.
-   - **Cost-Sensitive Alerting:** For each `(origin_day, province)` (2,864 events), evaluate 24h peak true PM2.5 `>= T` vs triggers (`point >= T`, `p50 >= T`, `ci90_upper >= T`) for `T in [37.5, 75.0]` and `cost_ratio in [1, 2, 5, 10]`, logging `tp, fp, fn, tn, recall, precision, f1, expected_cost`.
-   - Print clean Markdown summary tables to stdout.
+3. **Online Chronological Simulation on `Test 2025` (358 daily 00:00 origins `2025-01-01` .. `2025-12-24` × 8 provinces — Decision P3-2):**
+   - Clean Cold-Start at `2025-01-01 00:00` (`alpha_lo = alpha_hi = 0.05`, `v_ema = v_cal_by_prov`), invoking `simulate_causal_bucket_aci(..., origins=test_origins)` directly for `M2`/`M3`/`M4` with explicit causality assertions (`target_dt <= t0`).
+   - Assemble all 5 buckets along `axis=2` into unified `(8, 358, 168)` arrays per model (`M0`–`M4`) and assert finiteness + non-negativity + monotonicity `0 <= ci90_lower <= ci50_lower <= pm25_p50 <= ci50_upper <= ci90_upper` on all `481,152` points.
+4. **Metrics & Statistical Tests to Compute and Save in `probabilistic_backtest_metrics.json` (Decisions P3-3 & P3-4):**
+   - Top-level keys (**9 keys**): `"metadata"`, `"overall"`, `"by_bucket"`, `"by_day"` (`day_1`: `1..24`, `day_3`: `49..72`, `day_7`: `145..168`), `"by_regime"` (`lt_37_5`, `37_5_to_75_0`, `gt_75_0`), `"by_season"` (`burning_jan_apr` & `non_burning_may_dec` classified strictly by **`target_dt = origin + h`** month), `"by_province"` (all 8 provinces), `"wilcoxon_tests"`, `"cost_sensitive_alerting"`.
+   - **Wilcoxon Test Helper (`run_wilcoxon_suite`):** Compute daily-origin mean Winkler-90 vector `w_m` for each model across **3 scopes**: `overall` (358 days), `by_bucket` (358 days per bucket), and `burning_jan_apr` (120 daily origins in Jan–Apr 2025). Run `scipy.stats.wilcoxon(w_M4 - w_b, alternative="less", zero_method="wilcox")` for `b in ["M0", "M1", "M2", "M3"]` (zero-diff safe -> `p_value = 1.0`, `rank_biserial = 0.0`). Apply Holm–Bonferroni step-down correction (`p_holm`) and compute rank-biserial correlation `(W_neg - W_pos) / (W_pos + W_neg)` & median improvement.
+   - **Cost-Sensitive Alerting (`evaluate_cost_sensitive_alerting`):** For all `2,864` `(origin_day, province)` events on 24h peaks (`h ∈ 1..24`), evaluate `y_peak >= T` against triggers `point`, `p50`, and `M0_ci90_upper` .. `M4_ci90_upper` for `T in [37.5, 75.0]` and `cost_ratio in [1, 2, 5, 10]`, logging `tp, fp, fn, tn, recall, precision, f1, expected_cost_by_ratio`.
+   - Never touch `artifacts/` or `predictions/`; print clean Markdown summary tables to stdout.
 
-#### Phase 3 Verification Command
+#### Phase 3 Verification Commands
 ```powershell
+python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/test_benchmark_probabilistic.py -v
 python src/modeling/benchmark_probabilistic.py
-python -c "import json; d=json.load(open('data/processed/probabilistic_backtest_metrics.json')); assert set(d['overall'].keys())=={'M0','M1','M2','M3','M4'}; print('M4 overall:', d['overall']['M4'])"
+python -c "import json; from pathlib import Path; p=Path('data/processed/probabilistic_backtest_metrics.json'); d=json.loads(p.read_text(encoding='utf-8')); assert p.stat().st_size < 500*1024; assert {'metadata','overall','by_bucket','by_day','by_regime','by_season','by_province','wilcoxon_tests','cost_sensitive_alerting'}.issubset(d.keys()); assert set(d['overall'].keys())=={'M0','M1','M2','M3','M4'}; assert d['overall']['M4']['n_samples']==481152; print('Size:', p.stat().st_size, 'bytes | M4:', d['overall']['M4'])"
+python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/test_benchmark_probabilistic.py tests/test_model_and_predict.py tests/test_dashboard_theme.py -v
 ```
 
 ---

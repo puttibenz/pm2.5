@@ -16,6 +16,10 @@
 | D6 | Province Target Encoding Boundary | Production `train_quantile.py` defaults to `PROVINCE_MEAN_MAP` (`app/config.py`) so `app/predict.py` builds 1 shared `X` matrix; Phase 3 passes strict `2023`-only `province_mean_map_2023` | 2026-12-13 |
 | D7 | `Cal 2024` Tuning `(lambda_b, gamma_b)` | 4-fold Quarterly OOF Blocked Temporal CV (7-day purge gap) × Joint 2D Grid (30 combos/bucket) via shared causal simulator; objective `Winkler_90 + 50.0 * |PICP_90 - 0.90|` | 2026-12-13 |
 | D8 | Size Budget & Promotion Safety | `max_depth=4`, CV cap `220`, target `<= 14.0 MiB` (`<= 15.0 MiB` hard gate) with auto-shrink `200->180->160->140` (+ `depth=3` fallback); temp staging + bundle smoke test; `--init-aci-state` refuses overwrite when `n_updates > 0` without `--force-reset-aci` | 2026-12-13 |
+| D9 | Phase 3 Point Baseline Training (`M0`/`M1`) | 4-fold Blocked Temporal CV inside `Train 2023` (7-day purge gap, `eval_metric="mae"`, `max_depth=5`, `cv_cap=500`) + full-2023 refit with strict `province_mean_map_2023` (apples-to-apples with `M2–M4`) | 2026-12-13 |
+| D10 | Phase 3 Online Test 2025 Init | Clean Cold-Start at `2025-01-01` (`alpha=0.05`, `v_ema=v_cal`) via shared `simulate_causal_bucket_aci()` | 2026-12-13 |
+| D11 | Phase 3 Statistical Scope | `by_season` by `target_dt` month; Paired Wilcoxon + Holm–Bonferroni across `overall`, `by_bucket`, and `burning_jan_apr`; Cost-Sensitive Alerting across `point`, `p50`, and `M0–M4` `ci90_upper` | 2026-12-13 |
+| D12 | Phase 3 Province Breakdown & Tests | Include `by_province` (8 provinces) in `probabilistic_backtest_metrics.json` (9 top-level keys, `< 500 KB`) and add fast unit test suite `tests/test_benchmark_probabilistic.py` | 2026-12-13 |
 
 ---
 
@@ -41,10 +45,10 @@
 - [x] Run Phase 2 pytest suites (`29 passed`, `0` Phase 1–2 or dashboard/predict failures; 1 unrelated date-hardcoded baseline failure in `tests/test_notify.py::test_daily_summary_mode_and_threshold_override`, scheduled for Phase 5)
 
 ### Phase 3 — Offline Ablation Benchmark (`M0`–`M4`)
-- [ ] Implement `src/modeling/benchmark_probabilistic.py`
-- [ ] Run strict chronological `M0`–`M4` evaluation on `Online Test 2025` (overall, per-bucket, Thailand PM2.5 regimes `<37.5` / `37.5–75.0` / `>75.0`, seasonal burning vs non-burning)
-- [ ] Run paired Wilcoxon signed-rank tests (Holm–Bonferroni) and cost-sensitive alerting analysis
-- [ ] Save reproducible results to `data/processed/probabilistic_backtest_metrics.json`
+- [x] Implement `src/modeling/benchmark_probabilistic.py` (strict 2023 `province_mean_map_2023`, 4-fold Blocked CV for `M0/M1`, reuse `train_quantile.py` for `M2–M4`, Clean Cold-Start on `Online Test 2025`)
+- [x] Add fast unit test suite `tests/test_benchmark_probabilistic.py` and verify pass before full benchmark (`15 passed, 1 skipped` pre-benchmark; `29 passed` across Phase 1–3, model/predict, and dashboard suites post-benchmark)
+- [x] Run strict chronological `M0`–`M4` evaluation on `Online Test 2025` (`481,152` points: `M4` overall `Winkler_90=35.43 / PICP_90=0.8883` vs `M0` `44.96 / 0.8509`; `>75.0` regime `391.08 / 0.3290` vs `M0` `659.60 / 0.0687`; Burning Jan–Apr `61.72 / 0.8249` vs `M0` `85.55 / 0.6608`; Wilcoxon Holm `p_holm < 0.05` across overall & burning; 24h peak recall at `37.5`/`75.0` jumps from `65.7%/39.2%` to `95.6%/83.8%`)
+- [x] Save reproducible results to `data/processed/probabilistic_backtest_metrics.json` (`79,063` bytes, 9 top-level keys, `artifacts/` & `predictions/` untouched) and create local commit `feat(benchmark): ...`
 
 ### Phase 4 — Production Pipeline Integration
 - [ ] Upgrade `app/evaluate_daily.py` (actuals resolution `openmeteo_all_provinces.csv` `< now_th` with `dashboard_data.csv` fallback, rolling `picp_90`/`mpiw_90`/`winkler_90`, idempotent `predictions/aci_state.json` update)
@@ -72,8 +76,9 @@
 | Point Forecast Parity (`Predicted_PM25`) | `max_abs_diff < 1e-5` vs Phase 2 `.json` | Verified `< 1e-5` across all 5 `.json` → `.ubj` conversions | Phase 2 Passed |
 | TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` | Phase 2 Verified (Phase 4 pending) |
 | Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Verified in `tests/test_conformal_aci.py` & `tests/test_train_quantile.py` | Phase 2 Passed |
-| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | 4-fold blocked CV (Train 2023 & Cal 2024 w/ 7d purge) verified in `tests/test_train_quantile.py` | Phase 2 Passed (`Test 2025` Phase 3) |
-| Full `pytest -v` Suite | 100% Pass | `29 passed, 1 failed` (`test_daily_summary_mode_and_threshold_override` hardcoded `2026-12-09`; `test_geo_and_sanity.py` needs `geopandas`) | Partial (Phase 5/6) |
+| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified across `Train 2023` CV, `Cal 2024` OOF CV, and `Test 2025` (`358` cold-start origins, `481,152` pts) | Phase 3 Passed |
+| Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | Phase 3 Passed |
+| Full `pytest -v` Suite | 100% Pass | Phase 3 run: `29 passed` (`conformal_aci`, `train_quantile`, `benchmark_probabilistic`, `model_and_predict`, `dashboard_theme`); pre-existing date-sensitive `test_notify.py` case & `geopandas` env pending | Partial (Phase 5/6) |
 
 ---
 
