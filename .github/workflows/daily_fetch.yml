@@ -46,14 +46,18 @@ jobs:
       - name: Fetch 7-day forecast
         run: python src/data_collection/fetch_forecast.py
 
-      # 5. รัน predict script
+      # 5. ประเมินผลพยากรณ์ที่ครบกำหนดและอัปเดต ACI state แบบ Causal ก่อนพยากรณ์รอบใหม่
+      - name: Evaluate realized predictions & update ACI
+        run: python app/evaluate_daily.py
+
+      # 6. รัน predict script (ใช้ ACI state ล่าสุด) และตรวจ sanity check
       - name: Run predictions
         run: python app/predict.py
 
-      - name: Sanity check predictions & SHAP
+      - name: Sanity check predictions, SHAP & ACI
         run: python app/sanity_check.py
 
-      # 6. ส่งแจ้งเตือน / สรุปรายเช้า (Telegram / LINE Messaging API) และรันประเมินผลประสิทธิภาพรายวัน
+      # 7. ส่งแจ้งเตือน / สรุปรายเช้า (Telegram / LINE Messaging API)
       - name: Send notifications
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -64,10 +68,7 @@ jobs:
           NOTIFY_DAILY_SUMMARY: "true"
         run: python app/notify.py --daily-summary
 
-      - name: Evaluate realized predictions
-        run: python app/evaluate_daily.py
-
-      # 7. Commit และ push ไฟล์ CSV ใหม่กลับเข้า repo
+      # 8. Commit และ push ไฟล์ CSV และ aci_state.json กลับเข้า repo
       - name: Commit updated data
         run: |
           git config user.name  "github-actions[bot]"

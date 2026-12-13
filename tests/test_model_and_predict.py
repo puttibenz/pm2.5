@@ -24,8 +24,10 @@ from app.config import (  # noqa: E402
     PROVINCE_MEAN_MAP,
     PROVINCES,
 )
+from app.evaluate_daily import evaluate_predictions  # noqa: E402
 from app.predict import (  # noqa: E402
     HISTORY_COLUMNS,
+    LEGACY_HISTORY_COLUMNS,
     SHAP_COLUMNS,
     compute_shap_values,
     load_artifacts,
@@ -37,6 +39,10 @@ from app.predict import (  # noqa: E402
     save_predictions,
 )
 from app.sanity_check import run_sanity_checks  # noqa: E402
+from src.modeling.conformal import (  # noqa: E402
+    PROBABILISTIC_PRED_COLS,
+    DelayedFeedbackACI,
+)
 from src.preprocessing.build_features import (  # noqa: E402
     ALL_FEATURES,
     DIRECT_FEATURES,
@@ -385,7 +391,7 @@ def test_direct_predict_produces_finite_positive_values_and_parity(
     results = synthetic_pipeline_bundle["results"]
     df_final = synthetic_pipeline_bundle["df_final"]
 
-    assert list(results.columns) == ["Province", "Datetime", "Predicted_PM25"]
+    assert list(results.columns) == ["Province", "Datetime", "Predicted_PM25", *PROBABILISTIC_PRED_COLS]
     assert set(results["Province"].unique()) == set(PROVINCES)
     assert len(results) == 8 * 168
 
@@ -393,6 +399,20 @@ def test_direct_predict_produces_finite_positive_values_and_parity(
     assert np.isfinite(preds).all()
     assert (preds > 0.0).all()
     assert results["Predicted_PM25"].nunique() > 10
+
+    # Probabilistic bands: finite, non-negative, strictly monotonic, and valid exceedance probs
+    for col in PROBABILISTIC_PRED_COLS:
+        col_vals = results[col].to_numpy(dtype=float)
+        assert np.isfinite(col_vals).all(), f"Non-finite values in {col}"
+
+    assert (results["ci90_lower"] >= 0.0).all()
+    assert (results["ci90_lower"] <= results["ci50_lower"] + 1e-9).all()
+    assert (results["ci50_lower"] <= results["pm25_p50"] + 1e-9).all()
+    assert (results["pm25_p50"] <= results["ci50_upper"] + 1e-9).all()
+    assert (results["ci50_upper"] <= results["ci90_upper"] + 1e-9).all()
+    assert ((results["prob_gt_37_5"] >= 0.05) & (results["prob_gt_37_5"] <= 0.95)).all()
+    assert ((results["prob_gt_75_0"] >= 0.05) & (results["prob_gt_75_0"] <= 0.95)).all()
+    assert (results["prob_gt_75_0"] <= results["prob_gt_37_5"] + 1e-9).all()
 
     fore_mask = df_final["is_predicted"] == True  # noqa: E712
     assert fore_mask.sum() == 8 * 168
@@ -404,6 +424,20 @@ def test_direct_predict_produces_finite_positive_values_and_parity(
     assert np.allclose(
         results["Predicted_PM25"].to_numpy(dtype=float),
         results_direct["Predicted_PM25"].to_numpy(dtype=float),
+    )
+
+    # Legacy v2 bundle fallback (without quantile_models/calibration) keeps exact 3 columns & point parity
+    v2_bundle = {
+        "model_type": bundle["model_type"],
+        "models": bundle["models"],
+        "horizon_buckets": bundle["horizon_buckets"],
+        "feature_list": bundle["feature_list"],
+    }
+    res_v2, _ = run_direct_predict(df_loaded, v2_bundle, feature_list)
+    assert list(res_v2.columns) == ["Province", "Datetime", "Predicted_PM25"]
+    assert np.allclose(
+        res_v2["Predicted_PM25"].to_numpy(dtype=float),
+        results["Predicted_PM25"].to_numpy(dtype=float),
     )
 
     cm = df_loaded[df_loaded["Province"] == "Chiang Mai"].sort_values("Datetime").reset_index(drop=True)
@@ -481,6 +515,10 @@ def test_save_predictions_does_not_mutate_df_final(
     assert saved_fore["predicted"].notna().all()
     assert saved_act["PM25"].notna().all()
     assert set(DIRECT_FEATURES).issubset(saved_dash.columns)
+    assert set(PROBABILISTIC_PRED_COLS).issubset(saved_dash.columns)
+    assert saved_fore[PROBABILISTIC_PRED_COLS].notna().all().all()
+    assert saved_act[PROBABILISTIC_PRED_COLS].isna().all().all()
+    assert list(saved_pred.columns) == ["Province", "Datetime", "Predicted_PM25", *PROBABILISTIC_PRED_COLS]
 
 
 def test_compute_shap_values_pre_nan_peak_and_additivity(
@@ -563,9 +601,36 @@ def test_save_prediction_history_long_format_and_idempotency(
         )
         assert np.allclose(p_hist["persistence_pred"].to_numpy(), origin_actual)
 
-    # Second run must deduplicate idempotently
+    # Second run must deduplicate idempotently and retain valid probabilistic history columns
+    assert (hist_df["sigma_used"] > 0.0).all()
+    assert ((hist_df["alpha_lo_used"] > 0.0) & (hist_df["alpha_lo_used"] < 0.5)).all()
     hist_df_2 = save_prediction_history(df_final, history_path=history_path)
     assert len(hist_df_2) == len(hist_df)
+
+    # Legacy 7-column predictions_history.csv backfill must preserve older rows without dropping them
+    backfill_hist = tmp_path / "legacy_backfill_history.csv"
+    legacy_seed = pd.DataFrame(
+        [
+            {
+                "origin_datetime": origin_dt - pd.Timedelta(days=1),
+                "target_datetime": origin_dt - pd.Timedelta(days=1) + pd.Timedelta(hours=24),
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 31.5,
+                "openmeteo_aq_pred": 30.0,
+                "persistence_pred": 29.0,
+            }
+        ],
+        columns=LEGACY_HISTORY_COLUMNS,
+    )
+    legacy_seed.to_csv(backfill_hist, index=False)
+    merged_hist = save_prediction_history(df_final, history_path=backfill_hist)
+    assert len(merged_hist) == len(hist_df) + 1
+    assert list(merged_hist.columns) == HISTORY_COLUMNS
+    older_rows = merged_hist[pd.to_datetime(merged_hist["origin_datetime"]) < origin_dt]
+    assert len(older_rows) == 1
+    assert older_rows.iloc[0]["predicted_pm25"] == pytest.approx(31.5)
+    assert pd.isna(older_rows.iloc[0]["pm25_p50"])
 
     # Full end-to-end artifacts pass app/sanity_check.py
     pred_out = tmp_path / "e2e_predictions_7d.csv"
@@ -589,4 +654,77 @@ def test_save_prediction_history_long_format_and_idempotency(
         shap_path=shap_out,
         history_path=history_path,
         dashboard_path=dash_out,
+    ) is True
+
+
+def test_causal_e2e_evaluate_then_predict_then_sanity_check(
+    synthetic_pipeline_bundle: dict, tmp_path: Path
+) -> None:
+    bundle = synthetic_pipeline_bundle["bundle"]
+    feature_list = synthetic_pipeline_bundle["feature_list"]
+    df_loaded = synthetic_pipeline_bundle["df_loaded"]
+    origin_dt = synthetic_pipeline_bundle["origin_dt"]
+
+    aci_path = tmp_path / "aci_state.json"
+    hist_path = tmp_path / "predictions_history.csv"
+    raw_day2_path = tmp_path / "openmeteo_all_provinces.csv"
+    metrics_path = tmp_path / "model_metrics.csv"
+
+    # Day 1: clean ACI state -> predict -> save 16-col history
+    DelayedFeedbackACI.from_calibration(bundle["calibration"]).save(aci_path)
+    _, df_day1 = run_predict(df_loaded, bundle, feature_list, aci_state_path=aci_path)
+    save_prediction_history(df_day1, history_path=hist_path)
+
+    # Day 2 (cutoff +24h): provide extreme realized PM2.5 spike so h <= 24 matures as upper misses
+    cutoff_day2 = origin_dt + pd.Timedelta(hours=25)
+    matured_targets = [origin_dt + pd.Timedelta(hours=h) for h in (1, 6, 12, 24)]
+    raw_rows = [
+        {"Datetime": dt, "Province": prov, "PM25": 250.0}
+        for prov in PROVINCES
+        for dt in matured_targets
+    ]
+    # Also add an immature future row at +48h (>= cutoff_day2) that MUST be ignored
+    raw_rows.append(
+        {"Datetime": origin_dt + pd.Timedelta(hours=48), "Province": "Chiang Mai", "PM25": 999.0}
+    )
+    pd.DataFrame(raw_rows).to_csv(raw_day2_path, index=False)
+
+    met_df = evaluate_predictions(
+        history_path=hist_path,
+        raw_data_path=raw_day2_path,
+        metrics_path=metrics_path,
+        aci_state_path=aci_path,
+        now_th=cutoff_day2,
+    )
+    assert sorted(met_df["horizon_h"].tolist()) == [1, 6, 12, 24]
+    assert met_df["picp_90"].notna().all()
+    assert met_df["winkler_90"].notna().all()
+
+    aci_after = json.loads(aci_path.read_text(encoding="utf-8"))
+    assert aci_after["provinces"]["Chiang Mai"]["h1_6"]["n_updates"] > 0
+    assert aci_after["provinces"]["Chiang Mai"]["h7_24"]["n_updates"] > 0
+    assert aci_after["provinces"]["Chiang Mai"]["h25_48"]["n_updates"] == 0
+    adapted_alpha_hi = aci_after["provinces"]["Chiang Mai"]["h7_24"]["alpha_hi"]
+    assert adapted_alpha_hi < 0.05
+
+    # Day 2: re-run predict reading adapted aci_state.json -> verify alpha_hi_used propagated & sanity passes
+    res_day2, df_day2 = run_predict(df_loaded, bundle, feature_list, aci_state_path=aci_path)
+    cm_h724 = df_day2[
+        (df_day2["Province"] == "Chiang Mai")
+        & (df_day2["is_predicted"] == True)  # noqa: E712
+        & (df_day2["horizon_bucket"] == "h7_24")
+    ]
+    assert np.allclose(cm_h724["alpha_hi_used"].to_numpy(dtype=float), adapted_alpha_hi)
+
+    pred_out = tmp_path / "day2_pred.csv"
+    dash_out = tmp_path / "day2_dash.csv"
+    shap_out = tmp_path / "day2_shap.csv"
+    save_predictions(res_day2, df_day2, feature_list, out_path=pred_out, dashboard_path=dash_out)
+    compute_shap_values(bundle, df_day2, feature_list, out_path=shap_out)
+    assert run_sanity_checks(
+        pred_path=pred_out,
+        shap_path=shap_out,
+        history_path=hist_path,
+        dashboard_path=dash_out,
+        aci_state_path=aci_path,
     ) is True

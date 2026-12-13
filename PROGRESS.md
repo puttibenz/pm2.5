@@ -20,6 +20,11 @@
 | D10 | Phase 3 Online Test 2025 Init | Clean Cold-Start at `2025-01-01` (`alpha=0.05`, `v_ema=v_cal`) via shared `simulate_causal_bucket_aci()` | 2026-12-13 |
 | D11 | Phase 3 Statistical Scope | `by_season` by `target_dt` month; Paired Wilcoxon + Holm–Bonferroni across `overall`, `by_bucket`, and `burning_jan_apr`; Cost-Sensitive Alerting across `point`, `p50`, and `M0–M4` `ci90_upper` | 2026-12-13 |
 | D12 | Phase 3 Province Breakdown & Tests | Include `by_province` (8 provinces) in `probabilistic_backtest_metrics.json` (9 top-level keys, `< 500 KB`) and add fast unit test suite `tests/test_benchmark_probabilistic.py` | 2026-12-13 |
+| D13 | Phase 4 Actuals Resolution (`evaluate_daily.py`) | **Union + Raw Override:** default mode unions `dashboard_data.csv` (`is_predicted=False`) with `openmeteo_all_provinces.csv` (`Datetime < cutoff_now`, `keep="last"`); explicit `--raw-data-path` reads raw only; explicit custom `--data-path` reads dashboard only | 2026-12-13 |
+| D14 | Phase 4 ACI State Save Guard | Persist `predictions/aci_state.json` ONLY when `updates_applied > 0` or the target file does not yet exist (zero noisy diffs on Day-1 legacy rows or idempotent re-runs) | 2026-12-13 |
+| D15 | Phase 4 Sanity Check Scope | 3-point backward-compatible validation in `app/sanity_check.py`: `predictions_7d.csv` (7 prob cols), `predictions_history.csv` latest origin (bands + `sigma_used > 0` + `alpha`), and `predictions/aci_state.json` (40 states + bounds + EMA > 0) | 2026-12-13 |
+| D16 | Phase 4 Local Test Suite Layout | Add non-`geopandas` `tests/test_sanity_check_probabilistic.py` + expand `tests/test_evaluate_daily.py` & `tests/test_model_and_predict.py` (including E2E `evaluate_daily -> predict -> sanity_check`), keeping `tests/test_geo_and_sanity.py` intact for CI | 2026-12-13 |
+| D17 | Phase 4 Live Repo CSV Policy | Do NOT overwrite committed live CSVs (`predictions/*.csv`, `dashboard_data.csv`, `aci_state.json`) during Phase 4; verify `python app/sanity_check.py` backward compatibility on live files + full v3 E2E in `tmp_path` via `pytest` | 2026-12-13 |
 
 ---
 
@@ -51,10 +56,11 @@
 - [x] Save reproducible results to `data/processed/probabilistic_backtest_metrics.json` (`79,063` bytes, 9 top-level keys, `artifacts/` & `predictions/` untouched) and create local commit `feat(benchmark): ...`
 
 ### Phase 4 — Production Pipeline Integration
-- [ ] Upgrade `app/evaluate_daily.py` (actuals resolution `openmeteo_all_provinces.csv` `< now_th` with `dashboard_data.csv` fallback, rolling `picp_90`/`mpiw_90`/`winkler_90`, idempotent `predictions/aci_state.json` update)
-- [ ] Upgrade `app/predict.py` (backward-compatible probabilistic columns in `predictions_7d.csv`, `dashboard_data.csv`, `predictions_history.csv`; preserve `Predicted_PM25` & `TreeSHAP`)
-- [ ] Upgrade `app/sanity_check.py` (probabilistic finiteness, non-negativity, monotonicity checks)
-- [ ] Reorder `.github/workflows/daily_fetch.yml` (`evaluate_daily.py` before `predict.py`)
+- [x] Upgrade `app/evaluate_daily.py` (Union + Raw Override actuals `< cutoff_now`, rolling `picp_90`/`picp_50`/`mpiw_90`/`winkler_90`, causal `predictions/aci_state.json` update saved only when `updates_applied > 0` or missing)
+- [x] Upgrade `app/predict.py` (backward-compatible probabilistic columns in `predictions_7d.csv`, `dashboard_data.csv`, `predictions_history.csv` with 7-col legacy backfill; preserve `Predicted_PM25` & `TreeSHAP`)
+- [x] Upgrade `app/sanity_check.py` (3-point backward-compatible validation: `predictions_7d.csv`, `predictions_history.csv` latest origin, and `predictions/aci_state.json`)
+- [x] Reorder `.github/workflows/daily_fetch.yml` (`evaluate_daily.py` before `predict.py`)
+- [x] Add `tests/test_sanity_check_probabilistic.py`, expand `tests/test_evaluate_daily.py` & `tests/test_model_and_predict.py` (including E2E `evaluate_daily -> predict -> sanity_check`), verify `python app/sanity_check.py`, and create local commit `feat(pipeline): ...`
 
 ### Phase 5 — Dashboard Fan Charts & Risk-Based Alerts
 - [ ] Upgrade `app/components.py` (`plot_7day_forecast()` 50%/90% Fan Chart centered on `pm25_p50`, Light/Dark theme parity)
@@ -74,11 +80,11 @@
 |---|---|---|---|
 | `artifacts/` Total Size | `<= 15.00 MiB` (`15,728,640 B`) | `11.33 MiB` (`11,875,434 B`, 13 files v3 `.ubj` bundle) | Phase 2 Passed |
 | Point Forecast Parity (`Predicted_PM25`) | `max_abs_diff < 1e-5` vs Phase 2 `.json` | Verified `< 1e-5` across all 5 `.json` → `.ubj` conversions | Phase 2 Passed |
-| TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` | Phase 2 Verified (Phase 4 pending) |
-| Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Verified in `tests/test_conformal_aci.py` & `tests/test_train_quantile.py` | Phase 2 Passed |
-| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified across `Train 2023` CV, `Cal 2024` OOF CV, and `Test 2025` (`358` cold-start origins, `481,152` pts) | Phase 3 Passed |
+| TreeSHAP Additivity | `|base + sum(shap) - pred| <= 0.5` | Verified in `test_compute_shap_values_pre_nan_peak_and_additivity` & live `sanity_check.py` (`max_shap_diff=9.15e-06`) | Phase 4 Passed |
+| Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–4 pytest suites | Phase 4 Passed |
+| Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order | Phase 4 Passed |
 | Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | Phase 3 Passed |
-| Full `pytest -v` Suite | 100% Pass | Phase 3 run: `29 passed` (`conformal_aci`, `train_quantile`, `benchmark_probabilistic`, `model_and_predict`, `dashboard_theme`); pre-existing date-sensitive `test_notify.py` case & `geopandas` env pending | Partial (Phase 5/6) |
+| Full `pytest -v` Suite | 100% Pass | Phase 4 run: `43 passed` across 7 suites (`conformal_aci`, `train_quantile`, `benchmark_probabilistic`, `evaluate_daily`, `model_and_predict`, `sanity_check_probabilistic`, `dashboard_theme`); `test_notify.py` & `geopandas` env pending Phase 5/6 | Partial (Phase 5/6) |
 
 ---
 

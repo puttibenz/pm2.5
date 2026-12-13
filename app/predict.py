@@ -20,6 +20,23 @@ try:
 except ImportError:  # pragma: no cover - fallback when app/ is directly on sys.path
     from config import HISTORY_HORIZONS, PROVINCES, TIMEZONE
 
+from src.modeling.conformal import (
+    DEFAULT_ALPHA_MIN,
+    DEFAULT_ALPHA_TARGET,
+    DEFAULT_EPS_V,
+    DEFAULT_FIRE_CLIP_MAX,
+    DEFAULT_SIGMA_MAX,
+    DEFAULT_SIGMA_MIN,
+    DEFAULT_W_VOL,
+    PROBABILISTIC_HISTORY_COLS,
+    PROBABILISTIC_PRED_COLS,
+    DelayedFeedbackACI,
+    compute_exceedance_prob,
+    compute_fire_intensity,
+    compute_local_sigma,
+    construct_conformal_bands,
+    rearrange_quantiles,
+)
 from src.preprocessing.build_features import (
     DIRECT_FEATURES,
     HORIZON_BUCKETS,
@@ -36,6 +53,7 @@ from src.preprocessing.build_features import (
 DATA_DIR = REPO_ROOT / "data"
 OUTPUT_DIR = REPO_ROOT / "predictions"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+DEFAULT_ACI_STATE_PATH = OUTPUT_DIR / "aci_state.json"
 
 SHAP_COLUMNS = [
     "Province",
@@ -47,7 +65,7 @@ SHAP_COLUMNS = [
     "predicted_pm25",
 ]
 
-HISTORY_COLUMNS = [
+LEGACY_HISTORY_COLUMNS = [
     "origin_datetime",
     "target_datetime",
     "Province",
@@ -56,6 +74,7 @@ HISTORY_COLUMNS = [
     "openmeteo_aq_pred",
     "persistence_pred",
 ]
+HISTORY_COLUMNS = LEGACY_HISTORY_COLUMNS + list(PROBABILISTIC_HISTORY_COLS)
 
 
 def _now_bangkok_naive() -> pd.Timestamp:
@@ -305,13 +324,30 @@ def run_recursive_predict(df: pd.DataFrame, model, feature_list: list[str]):
     return results_df, df_final
 
 
+def _resolve_aci_state(
+    aci_state: DelayedFeedbackACI | Mapping[str, Any] | None,
+    aci_state_path: Path | str | None,
+    calibration: Mapping[str, Any],
+) -> DelayedFeedbackACI:
+    """Resolve active 40-state DelayedFeedbackACI instance from memory, file, or calibration."""
+    if isinstance(aci_state, DelayedFeedbackACI):
+        return aci_state
+    if isinstance(aci_state, Mapping):
+        return DelayedFeedbackACI(dict(aci_state))
+    target_path = Path(aci_state_path) if aci_state_path is not None else DEFAULT_ACI_STATE_PATH
+    return DelayedFeedbackACI.load(target_path, calibration=calibration)
+
+
 def run_direct_predict(
     df: pd.DataFrame,
     bundle: Mapping[str, Any],
     feature_list: list[str] | None = None,
+    *,
+    aci_state: DelayedFeedbackACI | Mapping[str, Any] | None = None,
+    aci_state_path: Path | str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    ทำนายแบบ Direct Multi-Horizon Residual สำหรับทุกจังหวัด (ไม่สะสม Error แบบ Recursive)
+    ทำนายแบบ Direct Multi-Horizon Residual สำหรับทุกจังหวัด (พร้อมแถบ CQR + ACI เมื่อมี quantile bundle)
     """
     if not _is_bundle(bundle):
         raise ValueError("run_direct_predict expects a model bundle dict with 'models'.")
@@ -319,6 +355,20 @@ def run_direct_predict(
     cols = list(feature_list) if feature_list is not None else list(bundle.get("feature_list", DIRECT_FEATURES))
     models = bundle["models"]
     horizon_buckets = _normalize_buckets(bundle.get("horizon_buckets"))
+
+    q_models = bundle.get("quantile_models") or {}
+    cal = bundle.get("calibration")
+    has_prob = bool(q_models) and isinstance(cal, Mapping) and bool(cal.get("buckets"))
+
+    resolved_aci: DelayedFeedbackACI | None = None
+    vol_cfg: Mapping[str, Any] = {}
+    aci_cfg: Mapping[str, Any] = {}
+    cal_buckets: Mapping[str, Any] = {}
+    if has_prob and isinstance(cal, Mapping):
+        resolved_aci = _resolve_aci_state(aci_state, aci_state_path, cal)
+        vol_cfg = cal.get("volatility", {})
+        aci_cfg = cal.get("aci", {})
+        cal_buckets = cal.get("buckets", {})
 
     results_list = []
     df_final_list = []
@@ -335,6 +385,15 @@ def run_direct_predict(
 
         p["is_predicted"] = False
         p["predicted"] = p["PM25"].astype(float)
+        if has_prob:
+            for prob_col in (
+                *PROBABILISTIC_PRED_COLS,
+                "horizon_bucket",
+                "alpha_lo_used",
+                "alpha_hi_used",
+                "sigma_used",
+            ):
+                p[prob_col] = np.nan
 
         actual_indices = p[p["PM25"].notna()].index
         if len(actual_indices) == 0:
@@ -373,26 +432,128 @@ def run_direct_predict(
             h_vals = horizons_pos
 
         diurnal_base = X_prov["diurnal_baseline_pm25"].to_numpy(dtype=float)
-        preds = np.empty(len(future_indices), dtype=float)
-        assigned = np.zeros(len(future_indices), dtype=bool)
+        n_fut = len(future_indices)
+        preds = np.empty(n_fut, dtype=float)
+        bucket_arr = np.array(
+            [_resolve_horizon_bucket(int(h), horizon_buckets) for h in h_vals],
+            dtype=object,
+        )
 
-        for b_name, h_lo, h_hi in horizon_buckets:
-            mask = (h_vals >= int(h_lo)) & (h_vals <= int(h_hi))
+        if has_prob:
+            p50_arr = np.full(n_fut, np.nan, dtype=float)
+            c50_lo_arr = np.full(n_fut, np.nan, dtype=float)
+            c50_hi_arr = np.full(n_fut, np.nan, dtype=float)
+            c90_lo_arr = np.full(n_fut, np.nan, dtype=float)
+            c90_hi_arr = np.full(n_fut, np.nan, dtype=float)
+            p37_arr = np.full(n_fut, np.nan, dtype=float)
+            p75_arr = np.full(n_fut, np.nan, dtype=float)
+            a_lo_arr = np.full(n_fut, np.nan, dtype=float)
+            a_hi_arr = np.full(n_fut, np.nan, dtype=float)
+            sig_arr = np.full(n_fut, np.nan, dtype=float)
+
+            hs_72h = (
+                float(X_prov["origin_hotspot_roll_sum_72h"].iloc[0])
+                if "origin_hotspot_roll_sum_72h" in X_prov.columns
+                else 0.0
+            )
+            frp_72h = (
+                float(X_prov["origin_frp_roll_sum_72h"].iloc[0])
+                if "origin_frp_roll_sum_72h" in X_prov.columns
+                else 0.0
+            )
+            s_hs_cal = float(vol_cfg.get("s_hs_cal", 1.0))
+            s_frp_cal = float(vol_cfg.get("s_frp_cal", 1.0))
+            fire_clip = float(vol_cfg.get("fire_clip_max", DEFAULT_FIRE_CLIP_MAX))
+            fire_i = float(
+                compute_fire_intensity(hs_72h, frp_72h, s_hs_cal, s_frp_cal, clip_max=fire_clip)
+            )
+            alpha_target = float(cal.get("alpha_target", DEFAULT_ALPHA_TARGET))
+            alpha_min = float(aci_cfg.get("alpha_min", DEFAULT_ALPHA_MIN))
+            w_vol = float(vol_cfg.get("w_vol", DEFAULT_W_VOL))
+            eps_v = float(vol_cfg.get("eps_v", DEFAULT_EPS_V))
+            sig_min = float(vol_cfg.get("sigma_min", DEFAULT_SIGMA_MIN))
+            sig_max = float(vol_cfg.get("sigma_max", DEFAULT_SIGMA_MAX))
+
+        ordered_buckets = list(dict.fromkeys([b[0] for b in horizon_buckets] + bucket_arr.tolist()))
+        for b_name in ordered_buckets:
+            mask = bucket_arr == b_name
             if not mask.any():
                 continue
+
             res_pred = np.asarray(models[b_name].predict(X_prov.iloc[mask]), dtype=float)
             preds[mask] = np.clip(diurnal_base[mask] + res_pred, 0.0, None)
-            assigned[mask] = True
 
-        if not assigned.all():
-            for pos_i in np.where(~assigned)[0]:
-                b_name = _resolve_horizon_bucket(int(h_vals[pos_i]), horizon_buckets)
-                res_pred = float(models[b_name].predict(X_prov.iloc[[pos_i]])[0])
-                preds[pos_i] = max(0.0, float(diurnal_base[pos_i] + res_pred))
+            if has_prob and resolved_aci is not None and b_name in q_models and b_name in cal_buckets:
+                q_res = np.asarray(q_models[b_name].predict(X_prov.iloc[mask]), dtype=float)
+                q_rearr = rearrange_quantiles(diurnal_base[mask, None] + q_res)
+                st = resolved_aci.get_state(prov, b_name)
+                alpha_lo = float(st["alpha_lo"])
+                alpha_hi = float(st["alpha_hi"])
+                v_ema = float(st["rolling_abs_residual_ema"])
+                v_cal = float(
+                    vol_cfg.get("v_cal_by_province_bucket", {})
+                    .get(prov, {})
+                    .get(b_name, v_ema)
+                )
+                lam_b = float(vol_cfg.get("lambda_by_bucket", {}).get(b_name, 0.0))
+                sigma_val = float(
+                    compute_local_sigma(
+                        v_ema,
+                        v_cal,
+                        fire_i,
+                        lam_b,
+                        w_vol=w_vol,
+                        eps_v=eps_v,
+                        sigma_min=sig_min,
+                        sigma_max=sig_max,
+                    )
+                )
+                bands = construct_conformal_bands(
+                    q_rearr,
+                    cal_buckets[b_name],
+                    sigma=sigma_val,
+                    alpha_lo=alpha_lo,
+                    alpha_hi=alpha_hi,
+                    alpha_target=alpha_target,
+                    alpha_min=alpha_min,
+                )
+                bands_mat = np.column_stack(
+                    [
+                        bands["ci90_lower"],
+                        bands["ci50_lower"],
+                        bands["pm25_p50"],
+                        bands["ci50_upper"],
+                        bands["ci90_upper"],
+                    ]
+                )
+                p50_arr[mask] = bands["pm25_p50"]
+                c50_lo_arr[mask] = bands["ci50_lower"]
+                c50_hi_arr[mask] = bands["ci50_upper"]
+                c90_lo_arr[mask] = bands["ci90_lower"]
+                c90_hi_arr[mask] = bands["ci90_upper"]
+                p37_arr[mask] = compute_exceedance_prob(bands_mat, 37.5)
+                p75_arr[mask] = compute_exceedance_prob(bands_mat, 75.0)
+                a_lo_arr[mask] = alpha_lo
+                a_hi_arr[mask] = alpha_hi
+                sig_arr[mask] = sigma_val
 
         p.loc[future_indices, "PM25"] = preds
         p.loc[future_indices, "predicted"] = preds
         p.loc[future_indices, "is_predicted"] = True
+
+        if has_prob:
+            p.loc[future_indices, "pm25_p50"] = p50_arr
+            p.loc[future_indices, "ci50_lower"] = c50_lo_arr
+            p.loc[future_indices, "ci50_upper"] = c50_hi_arr
+            p.loc[future_indices, "ci90_lower"] = c90_lo_arr
+            p.loc[future_indices, "ci90_upper"] = c90_hi_arr
+            p.loc[future_indices, "prob_gt_37_5"] = p37_arr
+            p.loc[future_indices, "prob_gt_75_0"] = p75_arr
+            p["horizon_bucket"] = p["horizon_bucket"].astype(object)
+            p.loc[future_indices, "horizon_bucket"] = bucket_arr
+            p.loc[future_indices, "alpha_lo_used"] = a_lo_arr
+            p.loc[future_indices, "alpha_hi_used"] = a_hi_arr
+            p.loc[future_indices, "sigma_used"] = sig_arr
 
         for col in X_prov.columns:
             if col not in p.columns:
@@ -401,15 +562,31 @@ def run_direct_predict(
                 p[col] = p[col].astype(float)
             p.loc[future_indices, col] = X_prov[col].to_numpy(dtype=float)
 
-        for row_idx, pred_val in zip(future_indices, preds):
-            results_list.append({
+        for local_i, row_idx in enumerate(future_indices):
+            rec: dict[str, Any] = {
                 "Province": prov,
                 "Datetime": p.at[int(row_idx), "Datetime"],
-                "Predicted_PM25": float(pred_val),
-            })
+                "Predicted_PM25": float(preds[local_i]),
+            }
+            if has_prob:
+                rec.update(
+                    {
+                        "pm25_p50": float(p50_arr[local_i]),
+                        "ci50_lower": float(c50_lo_arr[local_i]),
+                        "ci50_upper": float(c50_hi_arr[local_i]),
+                        "ci90_lower": float(c90_lo_arr[local_i]),
+                        "ci90_upper": float(c90_hi_arr[local_i]),
+                        "prob_gt_37_5": float(p37_arr[local_i]),
+                        "prob_gt_75_0": float(p75_arr[local_i]),
+                    }
+                )
+            results_list.append(rec)
         df_final_list.append(p)
 
-    results_df = pd.DataFrame(results_list, columns=["Province", "Datetime", "Predicted_PM25"])
+    pred_cols = ["Province", "Datetime", "Predicted_PM25"]
+    if has_prob:
+        pred_cols = pred_cols + list(PROBABILISTIC_PRED_COLS)
+    results_df = pd.DataFrame(results_list, columns=pred_cols)
     df_final = pd.concat(df_final_list, ignore_index=True) if df_final_list else pd.DataFrame()
     return results_df, df_final
 
@@ -418,6 +595,9 @@ def run_predict(
     df: pd.DataFrame,
     model_or_bundle: Any,
     feature_list: list[str] | None = None,
+    *,
+    aci_state: DelayedFeedbackACI | Mapping[str, Any] | None = None,
+    aci_state_path: Path | str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Dispatch forecast generation to direct_residual or recursive predictor."""
     if _is_bundle(model_or_bundle):
@@ -428,7 +608,13 @@ def run_predict(
         )
         model_type = str(model_or_bundle.get("model_type", "recursive"))
         if model_type == "direct_residual":
-            return run_direct_predict(df, model_or_bundle, cols)
+            return run_direct_predict(
+                df,
+                model_or_bundle,
+                cols,
+                aci_state=aci_state,
+                aci_state_path=aci_state_path,
+            )
         if model_type in {"recursive", "residual_recursive"}:
             return run_recursive_predict(df, model_or_bundle, cols)
         raise ValueError(f"Unsupported model_type in bundle: {model_type}")
@@ -477,9 +663,22 @@ def save_predictions(
     forecast_mask = df_out["is_predicted"] == True
     df_out.loc[forecast_mask, "PM25"] = np.nan
 
+    # Sync probabilistic columns from results if present and force NaN on historical actual rows
+    for pcol in PROBABILISTIC_PRED_COLS:
+        if pcol in results.columns and pcol not in df_out.columns and not results.empty:
+            p_map = results.set_index(["Province", "Datetime"])[pcol].to_dict()
+            df_out[pcol] = [
+                p_map.get((prov, dt), np.nan)
+                for prov, dt in zip(df_out["Province"], df_out["Datetime"])
+            ]
+    present_prob_cols = [c for c in PROBABILISTIC_PRED_COLS if c in df_out.columns]
+    if present_prob_cols:
+        df_out.loc[~forecast_mask, present_prob_cols] = np.nan
+
     # กรองคอลัมน์ที่จำเป็นสำหรับ Dashboard และ SHAP
     base_cols = [
         "Datetime", "Province", "PM25", "predicted", "is_predicted",
+        *present_prob_cols,
         "temperature_2m", "relative_humidity_2m", "precipitation",
         "surface_pressure", "wind_speed_10m", "wind_direction_10m",
         "hotspot_count", "frp_sum", "frp_mean",
@@ -644,6 +843,10 @@ def compute_shap_values(
     return shap_df
 
 
+def _opt_float(val: Any) -> float:
+    return float(val) if pd.notna(val) else np.nan
+
+
 def save_prediction_history(
     df_final: pd.DataFrame,
     history_path: Path | str | None = None,
@@ -685,8 +888,8 @@ def save_prediction_history(
             if pd.isna(pred_val):
                 continue
 
-            aq_val = row.get("openmeteo_aq_pred", np.nan)
-            openmeteo_aq_pred = float(aq_val) if pd.notna(aq_val) else np.nan
+            hb_raw = row.get("horizon_bucket", np.nan)
+            horizon_bucket = str(hb_raw) if pd.notna(hb_raw) else np.nan
 
             records.append({
                 "origin_datetime": origin_dt,
@@ -694,15 +897,27 @@ def save_prediction_history(
                 "Province": prov,
                 "horizon_h": horizon_h,
                 "predicted_pm25": float(pred_val),
-                "openmeteo_aq_pred": openmeteo_aq_pred,
+                "openmeteo_aq_pred": _opt_float(row.get("openmeteo_aq_pred", np.nan)),
                 "persistence_pred": persistence_pred,
+                "horizon_bucket": horizon_bucket,
+                "pm25_p50": _opt_float(row.get("pm25_p50", np.nan)),
+                "ci50_lower": _opt_float(row.get("ci50_lower", np.nan)),
+                "ci50_upper": _opt_float(row.get("ci50_upper", np.nan)),
+                "ci90_lower": _opt_float(row.get("ci90_lower", np.nan)),
+                "ci90_upper": _opt_float(row.get("ci90_upper", np.nan)),
+                "alpha_lo_used": _opt_float(row.get("alpha_lo_used", np.nan)),
+                "alpha_hi_used": _opt_float(row.get("alpha_hi_used", np.nan)),
+                "sigma_used": _opt_float(row.get("sigma_used", np.nan)),
             })
 
     new_df = pd.DataFrame(records, columns=HISTORY_COLUMNS)
 
     if target_path.exists() and target_path.stat().st_size > 0:
         existing = pd.read_csv(target_path)
-        if not existing.empty and set(HISTORY_COLUMNS).issubset(existing.columns):
+        if not existing.empty and set(LEGACY_HISTORY_COLUMNS).issubset(existing.columns):
+            for col in HISTORY_COLUMNS:
+                if col not in existing.columns:
+                    existing[col] = np.nan
             existing = existing[HISTORY_COLUMNS].copy()
             existing["origin_datetime"] = pd.to_datetime(existing["origin_datetime"])
             existing["target_datetime"] = pd.to_datetime(existing["target_datetime"])

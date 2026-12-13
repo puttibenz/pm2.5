@@ -19,12 +19,24 @@ try:
 except ImportError:  # pragma: no cover - fallback when app/ is directly on sys.path
     from config import PROVINCES
 
+from src.modeling.conformal import PROBABILISTIC_PRED_COLS  # noqa: E402
+from src.preprocessing.build_features import HORIZON_BUCKETS  # noqa: E402
+
 DEFAULT_PRED_PATH = REPO_ROOT / "predictions" / "predictions_7d.csv"
 DEFAULT_SHAP_PATH = REPO_ROOT / "data" / "processed" / "shap_latest.csv"
 DEFAULT_HISTORY_PATH = REPO_ROOT / "predictions" / "predictions_history.csv"
 DEFAULT_DASHBOARD_PATH = REPO_ROOT / "data" / "processed" / "dashboard_data.csv"
 DEFAULT_FEATURE_LIST_PATH = REPO_ROOT / "artifacts" / "feature_list.json"
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "artifacts" / "model_manifest.json"
+DEFAULT_ACI_STATE_PATH = REPO_ROOT / "predictions" / "aci_state.json"
+
+MONOTONIC_BAND_COLS: tuple[str, ...] = (
+    "ci90_lower",
+    "ci50_lower",
+    "pm25_p50",
+    "ci50_upper",
+    "ci90_upper",
+)
 
 
 def _resolve_feature_path_from_manifest(manifest_path: Path) -> Path | None:
@@ -143,6 +155,44 @@ def _get_recent_actual_flags(
     return recent_gt2
 
 
+def _validate_monotonic_bands(
+    df: pd.DataFrame,
+    file_label: str,
+    errors: list[str],
+    *,
+    tol: float = 1e-9,
+) -> bool:
+    """Verify finiteness, non-negativity, and monotonic nesting of the 5 calibrated bands."""
+    arrays: dict[str, np.ndarray] = {}
+    ok = True
+    for col in MONOTONIC_BAND_COLS:
+        arr = pd.to_numeric(df[col], errors="coerce").to_numpy(dtype=float)
+        if not np.isfinite(arr).all():
+            n_bad = int((~np.isfinite(arr)).sum())
+            errors.append(f"{file_label} column '{col}' has {n_bad} non-finite values")
+            ok = False
+        arrays[col] = arr
+    if not ok:
+        return False
+
+    if (arrays["ci90_lower"] < 0.0).any():
+        n_neg = int((arrays["ci90_lower"] < 0.0).sum())
+        errors.append(
+            f"{file_label} has {n_neg} negative ci90_lower values (min={arrays['ci90_lower'].min():.4f})"
+        )
+        ok = False
+
+    for lo_col, hi_col in zip(MONOTONIC_BAND_COLS[:-1], MONOTONIC_BAND_COLS[1:]):
+        crossed = arrays[lo_col] > arrays[hi_col] + tol
+        if crossed.any():
+            n_cross = int(crossed.sum())
+            errors.append(
+                f"{file_label} violated monotonicity ({lo_col} > {hi_col}) on {n_cross} row(s)"
+            )
+            ok = False
+    return ok
+
+
 def _check_predictions_7d(
     pred_path: Path,
     recent_gt2: dict[str, bool],
@@ -215,7 +265,27 @@ def _check_predictions_7d(
                     f"predictions_7d.csv collapsed to all 0.0 for {prov} despite recent actual PM2.5 > 2.0"
                 )
 
-    return f"predictions_7d: {len(pred_df)} rows, mean={overall_mean:.2f}"
+    prob_suffix = ""
+    present_prob = [c for c in PROBABILISTIC_PRED_COLS if c in pred_df.columns]
+    if present_prob:
+        missing_prob = [c for c in PROBABILISTIC_PRED_COLS if c not in pred_df.columns]
+        if missing_prob:
+            errors.append(f"predictions_7d.csv missing probabilistic columns: {missing_prob}")
+        else:
+            bands_ok = _validate_monotonic_bands(pred_df, "predictions_7d.csv", errors)
+            p37 = pd.to_numeric(pred_df["prob_gt_37_5"], errors="coerce").to_numpy(dtype=float)
+            p75 = pd.to_numeric(pred_df["prob_gt_75_0"], errors="coerce").to_numpy(dtype=float)
+            for pname, parr in (("prob_gt_37_5", p37), ("prob_gt_75_0", p75)):
+                if not np.isfinite(parr).all():
+                    errors.append(f"predictions_7d.csv column '{pname}' has non-finite values")
+                elif ((parr < 0.0) | (parr > 1.0)).any():
+                    errors.append(f"predictions_7d.csv column '{pname}' has values outside [0.0, 1.0]")
+            if np.isfinite(p37).all() and np.isfinite(p75).all() and (p75 > p37 + 1e-9).any():
+                errors.append("predictions_7d.csv violated prob_gt_75_0 <= prob_gt_37_5")
+            if bands_ok:
+                prob_suffix = ", probabilistic=v3"
+
+    return f"predictions_7d: {len(pred_df)} rows, mean={overall_mean:.2f}{prob_suffix}"
 
 
 def _check_shap_latest(
@@ -445,10 +515,132 @@ def _check_predictions_history(
                 f"predictions_history.csv latest origin ({latest_origin}) has identical predicted_pm25 across horizons for: {collapsed_provs}"
             )
 
+    hist_prob_num_cols = [*MONOTONIC_BAND_COLS, "alpha_lo_used", "alpha_hi_used", "sigma_used"]
+    present_hist_prob = [c for c in hist_prob_num_cols if c in latest.columns]
+    if present_hist_prob and latest[present_hist_prob].notna().any().any():
+        req_hist_prob = ["horizon_bucket", *hist_prob_num_cols]
+        missing_hp = [c for c in req_hist_prob if c not in latest.columns]
+        if missing_hp:
+            errors.append(
+                f"predictions_history.csv latest origin ({latest_origin}) missing probabilistic columns: {missing_hp}"
+            )
+        else:
+            if latest["horizon_bucket"].isna().any() or (latest["horizon_bucket"].astype(str).str.strip() == "").any():
+                errors.append(
+                    f"predictions_history.csv latest origin ({latest_origin}) has empty/null horizon_bucket"
+                )
+            _validate_monotonic_bands(
+                latest, f"predictions_history.csv latest origin ({latest_origin})", errors
+            )
+            for a_col in ("alpha_lo_used", "alpha_hi_used"):
+                a_arr = pd.to_numeric(latest[a_col], errors="coerce").to_numpy(dtype=float)
+                if not np.isfinite(a_arr).all() or ((a_arr <= 0.0) | (a_arr >= 0.5)).any():
+                    errors.append(
+                        f"predictions_history.csv latest origin ({latest_origin}) has invalid '{a_col}' outside (0, 0.5)"
+                    )
+            sig_arr = pd.to_numeric(latest["sigma_used"], errors="coerce").to_numpy(dtype=float)
+            if not np.isfinite(sig_arr).all() or (sig_arr <= 0.0).any():
+                errors.append(
+                    f"predictions_history.csv latest origin ({latest_origin}) has non-positive or non-finite 'sigma_used'"
+                )
+
     return (
         f"predictions_history: {len(hist_df)} rows, latest_origin={latest_origin}, "
         f"horizons={n_horizons}"
     )
+
+
+def _check_aci_state(
+    aci_path: Path,
+    errors: list[str],
+    *,
+    require_exists: bool = False,
+) -> str | None:
+    if not aci_path.exists():
+        if require_exists:
+            errors.append(f"aci_state.json not found: {aci_path}")
+        return None
+
+    try:
+        state = json.loads(aci_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"Failed to read aci_state.json ({aci_path}): {exc}")
+        return None
+
+    if not isinstance(state, dict) or not isinstance(state.get("provinces"), dict):
+        errors.append(f"aci_state.json ({aci_path}) missing dict 'provinces'")
+        return None
+
+    try:
+        alpha_min = float(state["alpha_min"])
+        alpha_max = float(state["alpha_max"])
+    except (KeyError, TypeError, ValueError):
+        errors.append(f"aci_state.json ({aci_path}) missing valid alpha_min/alpha_max")
+        return None
+
+    if not (np.isfinite(alpha_min) and np.isfinite(alpha_max) and 0.0 < alpha_min < alpha_max < 0.5):
+        errors.append(
+            f"aci_state.json ({aci_path}) invalid alpha bounds: alpha_min={alpha_min}, alpha_max={alpha_max}"
+        )
+        return None
+
+    provs_map = state["provinces"]
+    bucket_names = [b_name for b_name, _, _ in HORIZON_BUCKETS]
+    total_updates = 0
+    checked_states = 0
+
+    for prov in PROVINCES:
+        b_map = provs_map.get(prov)
+        if not isinstance(b_map, dict):
+            errors.append(f"aci_state.json missing province '{prov}'")
+            continue
+        for b_name in bucket_names:
+            entry = b_map.get(b_name)
+            if not isinstance(entry, dict):
+                errors.append(f"aci_state.json missing bucket '{b_name}' for '{prov}'")
+                continue
+            checked_states += 1
+
+            for a_key in ("alpha_lo", "alpha_hi"):
+                try:
+                    a_val = float(entry[a_key])
+                except (KeyError, TypeError, ValueError):
+                    errors.append(f"aci_state.json invalid {a_key} for {prov}/{b_name}")
+                    continue
+                if not np.isfinite(a_val) or not (alpha_min - 1e-9 <= a_val <= alpha_max + 1e-9):
+                    errors.append(
+                        f"aci_state.json {prov}/{b_name} {a_key}={a_val} outside [{alpha_min}, {alpha_max}]"
+                    )
+
+            try:
+                v_ema = float(entry["rolling_abs_residual_ema"])
+            except (KeyError, TypeError, ValueError):
+                errors.append(f"aci_state.json invalid rolling_abs_residual_ema for {prov}/{b_name}")
+            else:
+                if not np.isfinite(v_ema) or v_ema <= 0.0:
+                    errors.append(
+                        f"aci_state.json {prov}/{b_name} rolling_abs_residual_ema={v_ema} <= 0"
+                    )
+
+            n_upd = entry.get("n_updates")
+            if isinstance(n_upd, bool) or not isinstance(n_upd, int) or n_upd < 0:
+                errors.append(f"aci_state.json {prov}/{b_name} invalid n_updates={n_upd!r}")
+            else:
+                total_updates += n_upd
+
+            r_picp = entry.get("rolling_picp_90")
+            if r_picp is not None:
+                try:
+                    picp_val = float(r_picp)
+                except (TypeError, ValueError):
+                    errors.append(f"aci_state.json invalid rolling_picp_90 for {prov}/{b_name}")
+                else:
+                    if not np.isfinite(picp_val) or not (0.0 <= picp_val <= 1.0):
+                        errors.append(
+                            f"aci_state.json {prov}/{b_name} rolling_picp_90={picp_val} outside [0, 1]"
+                        )
+
+    return f"aci_state: {checked_states} states (total_updates={total_updates})"
 
 
 def run_sanity_checks(
@@ -460,9 +652,11 @@ def run_sanity_checks(
     expected_n_features: int | None = None,
     feature_list_path: Path | str | None = None,
     manifest_path: Path | str | None = None,
+    aci_state_path: Path | str | None = None,
 ) -> bool:
     """
-    Validate predictions_7d.csv, shap_latest.csv, predictions_history.csv, and dashboard_data.csv.
+    Validate predictions_7d.csv, shap_latest.csv, predictions_history.csv, dashboard_data.csv,
+    and (when present or explicitly provided) predictions/aci_state.json.
     Returns True if all checks pass, False otherwise (printing diagnostics).
     """
     pred_p = Path(pred_path) if pred_path is not None else DEFAULT_PRED_PATH
@@ -492,6 +686,12 @@ def run_sanity_checks(
     )
     hist_summary = _check_predictions_history(history_p, errors)
 
+    aci_summary: str | None = None
+    if aci_state_path is not None:
+        aci_summary = _check_aci_state(Path(aci_state_path), errors, require_exists=True)
+    elif pred_path is None and history_path is None and DEFAULT_ACI_STATE_PATH.exists():
+        aci_summary = _check_aci_state(DEFAULT_ACI_STATE_PATH, errors, require_exists=False)
+
     if errors:
         print(f"Sanity check FAILED ({len(errors)} issue(s)):")
         for err in errors:
@@ -499,7 +699,7 @@ def run_sanity_checks(
         return False
 
     print("Sanity check PASSED:")
-    for item in (pred_summary, shap_summary, hist_summary):
+    for item in (pred_summary, shap_summary, hist_summary, aci_summary):
         if item:
             print(f"  [PASS] {item}")
     return True
@@ -515,6 +715,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dashboard-path", type=Path, default=None)
     parser.add_argument("--feature-list-path", type=Path, default=None)
     parser.add_argument("--manifest-path", type=Path, default=None)
+    parser.add_argument("--aci-state-path", type=Path, default=None)
     args = parser.parse_args(argv)
 
     passed = run_sanity_checks(
@@ -524,6 +725,7 @@ def main(argv: list[str] | None = None) -> int:
         dashboard_path=args.dashboard_path,
         feature_list_path=args.feature_list_path,
         manifest_path=args.manifest_path,
+        aci_state_path=args.aci_state_path,
     )
     return 0 if passed else 1
 

@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -13,10 +16,23 @@ import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from src.modeling.conformal import (  # noqa: E402
+    DEFAULT_ETA,
+    PROBABILISTIC_METRICS_COLS,
+    DelayedFeedbackACI,
+    winkler_score,
+)
+
 PREDICTIONS_DIR = ROOT / "predictions"
 DEFAULT_HISTORY_PATH = PREDICTIONS_DIR / "predictions_history.csv"
 DEFAULT_DATA_PATH = ROOT / "data" / "processed" / "dashboard_data.csv"
+DEFAULT_RAW_DATA_PATH = ROOT / "data" / "raw" / "openmeteo_all_provinces.csv"
 DEFAULT_METRICS_PATH = PREDICTIONS_DIR / "model_metrics.csv"
+DEFAULT_ACI_STATE_PATH = PREDICTIONS_DIR / "aci_state.json"
+DEFAULT_CALIBRATION_PATH = ROOT / "artifacts" / "conformal_calibration.json"
 METRICS_PATH = DEFAULT_METRICS_PATH
 TIMEZONE = "Asia/Bangkok"
 
@@ -31,6 +47,7 @@ METRICS_COLUMNS = [
     "rmse_persistence",
     "mae_openmeteo",
     "rmse_openmeteo",
+    *PROBABILISTIC_METRICS_COLS,
 ]
 
 
@@ -50,18 +67,113 @@ def _parse_naive_bangkok_datetime(series: pd.Series) -> pd.Series:
     return dt
 
 
+def _paths_equal(path_a: Path, path_b: Path) -> bool:
+    return path_a.expanduser().resolve() == path_b.expanduser().resolve()
+
+
+def _resolve_cutoff_now(now_th: pd.Timestamp | datetime | str | None = None) -> pd.Timestamp:
+    if now_th is None:
+        ts = pd.Timestamp(datetime.now(ZoneInfo(TIMEZONE)).replace(tzinfo=None))
+    else:
+        ts = pd.Timestamp(now_th)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert(ZoneInfo(TIMEZONE)).tz_localize(None)
+    return ts.floor("h")
+
+
+def _load_dashboard_actuals(data_p: Path) -> pd.DataFrame:
+    if not data_p.exists():
+        print(f"No actual data found at {data_p}. Skipping evaluation.")
+        return pd.DataFrame()
+    raw = _read_csv_safe(data_p)
+    if raw.empty:
+        print(f"Actual data file is empty ({data_p}). Skipping evaluation.")
+        return pd.DataFrame()
+    required = {"Province", "Datetime", "PM25", "is_predicted"}
+    if not required.issubset(raw.columns):
+        missing = sorted(required - set(raw.columns))
+        print(f"Actual data missing required columns {missing}. Skipping evaluation.")
+        return pd.DataFrame()
+    df = raw.copy()
+    is_actual = df["is_predicted"].astype(str).str.strip().str.lower().isin(["false", "0", "0.0"])
+    df["Datetime"] = _parse_naive_bangkok_datetime(df["Datetime"])
+    df["PM25"] = pd.to_numeric(df["PM25"], errors="coerce")
+    df = df[is_actual & df["PM25"].notna() & df["Datetime"].notna()].copy()
+    df = df.drop_duplicates(subset=["Province", "Datetime"], keep="last")
+    return df[["Province", "Datetime", "PM25"]].reset_index(drop=True)
+
+
+def _load_raw_actuals(raw_p: Path, cutoff_now: pd.Timestamp) -> pd.DataFrame:
+    if not raw_p.exists():
+        print(f"No raw actual data found at {raw_p}. Skipping raw actuals load.")
+        return pd.DataFrame()
+    raw = _read_csv_safe(raw_p)
+    if raw.empty:
+        print(f"Raw actual data file is empty ({raw_p}).")
+        return pd.DataFrame()
+    required = {"Province", "Datetime", "PM25"}
+    if not required.issubset(raw.columns):
+        missing = sorted(required - set(raw.columns))
+        print(f"Raw actual data missing required columns {missing}.")
+        return pd.DataFrame()
+    df = raw.copy()
+    df["Datetime"] = _parse_naive_bangkok_datetime(df["Datetime"])
+    df["PM25"] = pd.to_numeric(df["PM25"], errors="coerce")
+    df = df[df["PM25"].notna() & df["Datetime"].notna() & (df["Datetime"] < cutoff_now)].copy()
+    df = df.drop_duplicates(subset=["Province", "Datetime"], keep="last")
+    return df[["Province", "Datetime", "PM25"]].reset_index(drop=True)
+
+
+def _load_actuals(
+    data_p: Path,
+    raw_data_path: Path | str | None,
+    cutoff_now: pd.Timestamp,
+) -> pd.DataFrame:
+    """Load realized PM2.5 observations using Union + Raw Override (Decision P4-1)."""
+    if raw_data_path is not None:
+        return _load_raw_actuals(Path(raw_data_path), cutoff_now)
+
+    if _paths_equal(data_p, DEFAULT_DATA_PATH) and DEFAULT_RAW_DATA_PATH.exists():
+        dash_act = _load_dashboard_actuals(data_p) if data_p.exists() else pd.DataFrame()
+        raw_act = _load_raw_actuals(DEFAULT_RAW_DATA_PATH, cutoff_now)
+        frames = [df for df in (dash_act, raw_act) if not df.empty]
+        if not frames:
+            return pd.DataFrame()
+        combined = pd.concat(frames, ignore_index=True)
+        return combined.drop_duplicates(subset=["Province", "Datetime"], keep="last").reset_index(
+            drop=True
+        )
+
+    return _load_dashboard_actuals(data_p)
+
+
+def _load_calibration_dict(calibration_path: Path | str | None) -> dict[str, Any] | None:
+    cal_p = Path(calibration_path) if calibration_path is not None else DEFAULT_CALIBRATION_PATH
+    if not cal_p.exists():
+        return None
+    try:
+        loaded = json.loads(cal_p.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else None
+    except Exception as exc:
+        print(f"WARN: Failed to read calibration file {cal_p}: {exc}")
+        return None
+
+
 def evaluate_predictions(
     history_path: Path | str = DEFAULT_HISTORY_PATH,
     data_path: Path | str = DEFAULT_DATA_PATH,
     metrics_path: Path | str = DEFAULT_METRICS_PATH,
+    *,
+    raw_data_path: Path | str | None = None,
+    aci_state_path: Path | str | None = None,
+    calibration_path: Path | str | None = None,
+    now_th: pd.Timestamp | datetime | str | None = None,
 ) -> pd.DataFrame:
-    """
-    Evaluate long-format predictions against observed actuals and upsert daily
-    per-horizon metrics idempotently into `predictions/model_metrics.csv`.
-    """
+    """Evaluate predictions against observed actuals, upsert metrics, and update causal ACI."""
     hist_p = Path(history_path)
     data_p = Path(data_path)
     metrics_p = Path(metrics_path)
+    cutoff_now = _resolve_cutoff_now(now_th)
 
     if not hist_p.exists():
         print(f"No prediction history found at {hist_p}. Skipping evaluation.")
@@ -78,28 +190,7 @@ def evaluate_predictions(
         print(f"Prediction history missing required columns {missing}. Skipping evaluation.")
         return pd.DataFrame(columns=METRICS_COLUMNS)
 
-    if not data_p.exists():
-        print(f"No actual data found at {data_p}. Skipping evaluation.")
-        return pd.DataFrame(columns=METRICS_COLUMNS)
-
-    actual = _read_csv_safe(data_p)
-    if actual.empty:
-        print(f"Actual data file is empty ({data_p}). Skipping evaluation.")
-        return pd.DataFrame(columns=METRICS_COLUMNS)
-
-    required_actual_cols = {"Province", "Datetime", "PM25", "is_predicted"}
-    if not required_actual_cols.issubset(actual.columns):
-        missing = sorted(required_actual_cols - set(actual.columns))
-        print(f"Actual data missing required columns {missing}. Skipping evaluation.")
-        return pd.DataFrame(columns=METRICS_COLUMNS)
-
-    actual = actual.copy()
-    is_actual = actual["is_predicted"].astype(str).str.strip().str.lower().isin(["false", "0"])
-    actual["Datetime"] = _parse_naive_bangkok_datetime(actual["Datetime"])
-    actual["PM25"] = pd.to_numeric(actual["PM25"], errors="coerce")
-    actual = actual[is_actual & actual["PM25"].notna() & actual["Datetime"].notna()].copy()
-    actual = actual.drop_duplicates(subset=["Province", "Datetime"], keep="last")
-
+    actual = _load_actuals(data_p, raw_data_path, cutoff_now)
     if actual.empty:
         print("No valid actual PM2.5 observations found yet. Skipping evaluation.")
         return pd.DataFrame(columns=METRICS_COLUMNS)
@@ -108,11 +199,19 @@ def evaluate_predictions(
     hist["target_datetime"] = _parse_naive_bangkok_datetime(hist["target_datetime"])
     hist["horizon_h"] = pd.to_numeric(hist["horizon_h"], errors="coerce")
     hist["predicted_pm25"] = pd.to_numeric(hist["predicted_pm25"], errors="coerce")
-    for baseline_col in ("openmeteo_aq_pred", "persistence_pred"):
-        if baseline_col in hist.columns:
-            hist[baseline_col] = pd.to_numeric(hist[baseline_col], errors="coerce")
-        else:
-            hist[baseline_col] = np.nan
+    for opt_col in (
+        "openmeteo_aq_pred",
+        "persistence_pred",
+        "pm25_p50",
+        "ci50_lower",
+        "ci50_upper",
+        "ci90_lower",
+        "ci90_upper",
+    ):
+        if opt_col in hist.columns:
+            hist[opt_col] = pd.to_numeric(hist[opt_col], errors="coerce")
+        elif opt_col in ("openmeteo_aq_pred", "persistence_pred"):
+            hist[opt_col] = np.nan
 
     hist = hist[
         hist["Province"].notna()
@@ -168,6 +267,34 @@ def evaluate_predictions(
             mae_openmeteo = np.nan
             rmse_openmeteo = np.nan
 
+        if {"ci90_lower", "ci90_upper"}.issubset(grp.columns):
+            valid_90 = grp[grp["ci90_lower"].notna() & grp["ci90_upper"].notna()]
+        else:
+            valid_90 = grp.iloc[0:0]
+        if not valid_90.empty:
+            y90 = valid_90["PM25"].to_numpy(dtype=float)
+            lo90 = valid_90["ci90_lower"].to_numpy(dtype=float)
+            hi90 = valid_90["ci90_upper"].to_numpy(dtype=float)
+            picp_90 = float(np.mean((y90 >= lo90) & (y90 <= hi90)))
+            mpiw_90 = float(np.mean(hi90 - lo90))
+            winkler_90 = float(np.mean(winkler_score(y90, lo90, hi90, alpha=0.10)))
+        else:
+            picp_90 = np.nan
+            mpiw_90 = np.nan
+            winkler_90 = np.nan
+
+        if {"ci50_lower", "ci50_upper"}.issubset(grp.columns):
+            valid_50 = grp[grp["ci50_lower"].notna() & grp["ci50_upper"].notna()]
+        else:
+            valid_50 = grp.iloc[0:0]
+        if not valid_50.empty:
+            y50 = valid_50["PM25"].to_numpy(dtype=float)
+            lo50 = valid_50["ci50_lower"].to_numpy(dtype=float)
+            hi50 = valid_50["ci50_upper"].to_numpy(dtype=float)
+            picp_50 = float(np.mean((y50 >= lo50) & (y50 <= hi50)))
+        else:
+            picp_50 = np.nan
+
         records.append(
             {
                 "date": str(date_str),
@@ -180,6 +307,10 @@ def evaluate_predictions(
                 "rmse_persistence": rmse_persistence,
                 "mae_openmeteo": mae_openmeteo,
                 "rmse_openmeteo": rmse_openmeteo,
+                "picp_90": picp_90,
+                "picp_50": picp_50,
+                "mpiw_90": mpiw_90,
+                "winkler_90": winkler_90,
             }
         )
 
@@ -210,34 +341,61 @@ def evaluate_predictions(
     )
     combined[METRICS_COLUMNS].to_csv(metrics_p, index=False)
 
-    now_th = datetime.now(ZoneInfo(TIMEZONE))
-    print(f"\n📊 Model Performance Summary (evaluated at {now_th.strftime('%Y-%m-%d %H:%M %Z')}):")
+    # Causal Delayed-Feedback ACI update strictly for matured target_datetime <= cutoff_now
+    target_aci_path: Path | None = (
+        Path(aci_state_path)
+        if aci_state_path is not None
+        else (DEFAULT_ACI_STATE_PATH if _paths_equal(metrics_p, DEFAULT_METRICS_PATH) else None)
+    )
+    if (
+        target_aci_path is not None
+        and {"pm25_p50", "ci90_lower", "ci90_upper"}.issubset(merged.columns)
+    ):
+        cal_dict = _load_calibration_dict(calibration_path)
+        eta = float((cal_dict or {}).get("volatility", {}).get("eta", DEFAULT_ETA))
+        aci = DelayedFeedbackACI.load(target_aci_path, calibration=cal_dict)
+        updates_applied = aci.update_from_matured_df(merged, now_dt=cutoff_now, eta=eta)
+        if updates_applied > 0 or not target_aci_path.exists():
+            aci.save(target_aci_path)
+            print(f"   Updated ACI state -> {target_aci_path} ({updates_applied} batch update(s))")
+        else:
+            print(f"   ACI state unchanged -> {target_aci_path} (0 matured probabilistic updates)")
+
+    eval_log_ts = datetime.now(ZoneInfo(TIMEZONE))
+    print(f"\n📊 Model Performance Summary (evaluated at {eval_log_ts.strftime('%Y-%m-%d %H:%M %Z')}):")
     for _, row in new_metrics.iterrows():
         pers_txt = f" | Pers MAE={row['mae_persistence']:.2f}" if pd.notna(row["mae_persistence"]) else ""
         om_txt = f" | OpenMeteo MAE={row['mae_openmeteo']:.2f}" if pd.notna(row["mae_openmeteo"]) else ""
+        cov_txt = f" | PICP90={row['picp_90']:.2f}" if pd.notna(row.get("picp_90")) else ""
         print(
             f"   {row['date']} [h={int(row['horizon_h']):>3}h, n={int(row['n_samples']):>3}]: "
             f"MAE={row['mae_xgb']:.2f}, RMSE={row['rmse_xgb']:.2f}, Bias={row['bias_xgb']:+.2f}"
-            f"{pers_txt}{om_txt}"
+            f"{pers_txt}{om_txt}{cov_txt}"
         )
     print(f"   Saved -> {metrics_p} ({len(combined)} total rows)")
 
     return new_metrics
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate PM2.5 forecast predictions against actuals.")
     parser.add_argument("--history-path", type=Path, default=DEFAULT_HISTORY_PATH)
     parser.add_argument("--data-path", type=Path, default=DEFAULT_DATA_PATH)
     parser.add_argument("--metrics-path", type=Path, default=DEFAULT_METRICS_PATH)
-    args = parser.parse_args()
+    parser.add_argument("--raw-data-path", type=Path, default=None)
+    parser.add_argument("--aci-state-path", type=Path, default=None)
+    parser.add_argument("--calibration-path", type=Path, default=None)
+    args = parser.parse_args(argv)
 
-    now_th = datetime.now(ZoneInfo(TIMEZONE))
-    print(f"[{now_th.strftime('%Y-%m-%d %H:%M %Z')}] Starting daily prediction evaluation...")
+    start_ts = datetime.now(ZoneInfo(TIMEZONE))
+    print(f"[{start_ts.strftime('%Y-%m-%d %H:%M %Z')}] Starting daily prediction evaluation...")
     evaluate_predictions(
         history_path=args.history_path,
         data_path=args.data_path,
         metrics_path=args.metrics_path,
+        raw_data_path=args.raw_data_path,
+        aci_state_path=args.aci_state_path,
+        calibration_path=args.calibration_path,
     )
 
 

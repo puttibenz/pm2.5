@@ -356,3 +356,276 @@ def test_idempotent_upsert_to_model_metrics(
     assert list(third_df["date"]) == ["2026-03-15", "2026-03-16"]
     assert third_df.iloc[0]["mae_xgb"] == pytest.approx(1.5)
     assert third_df.iloc[1]["mae_xgb"] == pytest.approx(3.0)
+
+
+def test_raw_actuals_strict_cutoff_and_union_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hist_path = tmp_path / "predictions_history.csv"
+    dash_path = tmp_path / "dashboard_data.csv"
+    raw_path = tmp_path / "openmeteo_all_provinces.csv"
+    metrics_path = tmp_path / "model_metrics.csv"
+
+    _write_history(
+        hist_path,
+        [
+            # Old dashboard-only hour (08:00)
+            {
+                "origin_datetime": "2026-03-14 08:00:00",
+                "target_datetime": "2026-03-15 08:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 30.0,
+                "openmeteo_aq_pred": np.nan,
+                "persistence_pred": 25.0,
+            },
+            # Overlapped hour (10:00) where raw overrides dashboard
+            {
+                "origin_datetime": "2026-03-14 10:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 40.0,
+                "openmeteo_aq_pred": np.nan,
+                "persistence_pred": 35.0,
+            },
+            # Future/cutoff row (>= 12:00) in raw must NEVER be treated as observed
+            {
+                "origin_datetime": "2026-03-14 12:00:00",
+                "target_datetime": "2026-03-15 12:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 20.0,
+                "openmeteo_aq_pred": np.nan,
+                "persistence_pred": 20.0,
+            },
+        ],
+    )
+
+    _write_actuals(
+        dash_path,
+        [
+            {"Datetime": "2026-03-15 08:00:00", "Province": "Chiang Mai", "PM25": 28.0, "is_predicted": False},
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Mai", "PM25": 50.0, "is_predicted": False},
+        ],
+    )
+    pd.DataFrame(
+        [
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Mai", "PM25": 42.0},
+            {"Datetime": "2026-03-15 12:00:00", "Province": "Chiang Mai", "PM25": 999.0},
+        ]
+    ).to_csv(raw_path, index=False)
+
+    cutoff = pd.Timestamp("2026-03-15 12:00:00")
+    monkeypatch.setattr(evaluate_daily, "DEFAULT_DATA_PATH", dash_path)
+    monkeypatch.setattr(evaluate_daily, "DEFAULT_RAW_DATA_PATH", raw_path)
+
+    # 1. Union + Raw Override mode (data_path == DEFAULT_DATA_PATH, raw_data_path=None)
+    res_union = evaluate_predictions(
+        history_path=hist_path,
+        data_path=dash_path,
+        metrics_path=metrics_path,
+        now_th=cutoff,
+    )
+    assert len(res_union) == 1
+    # Only 08:00 (|30-28|=2) and overridden 10:00 (|40-42|=2) included; 12:00 (999) excluded
+    assert res_union.iloc[0]["n_samples"] == 2
+    assert res_union.iloc[0]["mae_xgb"] == pytest.approx(2.0)
+
+    # 2. Explicit raw_data_path works even when dashboard_data.csv does NOT exist
+    res_raw_only = evaluate_predictions(
+        history_path=hist_path,
+        data_path=tmp_path / "missing_dash.csv",
+        metrics_path=tmp_path / "raw_metrics.csv",
+        raw_data_path=raw_path,
+        now_th=cutoff,
+    )
+    assert len(res_raw_only) == 1
+    assert res_raw_only.iloc[0]["n_samples"] == 1
+    assert res_raw_only.iloc[0]["mae_xgb"] == pytest.approx(2.0)
+
+
+def test_probabilistic_metrics_and_legacy_10col_upsert(tmp_path: Path) -> None:
+    hist_path = tmp_path / "predictions_history.csv"
+    data_path = tmp_path / "dashboard_data.csv"
+    metrics_path = tmp_path / "model_metrics.csv"
+
+    legacy_cols = METRICS_COLUMNS[:10]
+    pd.DataFrame(
+        [
+            {
+                "date": "2026-03-14",
+                "horizon_h": 24,
+                "n_samples": 8,
+                "mae_xgb": 4.2,
+                "rmse_xgb": 5.1,
+                "bias_xgb": -0.3,
+                "mae_persistence": 6.0,
+                "rmse_persistence": 7.5,
+                "mae_openmeteo": 5.0,
+                "rmse_openmeteo": 6.2,
+            }
+        ],
+        columns=legacy_cols,
+    ).to_csv(metrics_path, index=False)
+
+    pd.DataFrame(
+        [
+            # Covered inside both 90% and 50%: y=30 in [25, 35] and [20, 40] -> width90=20, winkler=20
+            {
+                "origin_datetime": "2026-03-14 10:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 30.0,
+                "openmeteo_aq_pred": 31.0,
+                "persistence_pred": 29.0,
+                "horizon_bucket": "h7_24",
+                "pm25_p50": 30.0,
+                "ci50_lower": 25.0,
+                "ci50_upper": 35.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 40.0,
+                "alpha_lo_used": 0.05,
+                "alpha_hi_used": 0.05,
+                "sigma_used": 1.0,
+            },
+            # Missed above 90% upper: y=50 > 40 -> width90=20, penalty=(2/0.1)*(50-40)=200 -> winkler=220
+            {
+                "origin_datetime": "2026-03-14 10:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Chiang Rai",
+                "horizon_h": 24,
+                "predicted_pm25": 30.0,
+                "openmeteo_aq_pred": 31.0,
+                "persistence_pred": 29.0,
+                "horizon_bucket": "h7_24",
+                "pm25_p50": 30.0,
+                "ci50_lower": 25.0,
+                "ci50_upper": 35.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 40.0,
+                "alpha_lo_used": 0.05,
+                "alpha_hi_used": 0.05,
+                "sigma_used": 1.0,
+            },
+        ]
+    ).to_csv(hist_path, index=False)
+
+    _write_actuals(
+        data_path,
+        [
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Mai", "PM25": 30.0, "is_predicted": False},
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Rai", "PM25": 50.0, "is_predicted": False},
+        ],
+    )
+
+    res = evaluate_predictions(
+        history_path=hist_path,
+        data_path=data_path,
+        metrics_path=metrics_path,
+        now_th="2026-03-15 12:00:00",
+    )
+    assert len(res) == 1
+    assert res.iloc[0]["picp_90"] == pytest.approx(0.5)
+    assert res.iloc[0]["picp_50"] == pytest.approx(0.5)
+    assert res.iloc[0]["mpiw_90"] == pytest.approx(20.0)
+    assert res.iloc[0]["winkler_90"] == pytest.approx(120.0)
+
+    saved = pd.read_csv(metrics_path)
+    assert list(saved.columns) == METRICS_COLUMNS
+    assert len(saved) == 2
+    old_row = saved[saved["date"] == "2026-03-14"].iloc[0]
+    assert old_row["mae_xgb"] == pytest.approx(4.2)
+    assert pd.isna(old_row["picp_90"])
+
+
+def test_causal_aci_state_update_and_zero_update_no_rewrite(tmp_path: Path) -> None:
+    import json
+    from src.modeling.conformal import DelayedFeedbackACI
+
+    hist_path = tmp_path / "predictions_history.csv"
+    data_path = tmp_path / "dashboard_data.csv"
+    metrics_path = tmp_path / "model_metrics.csv"
+    aci_path = tmp_path / "aci_state.json"
+
+    DelayedFeedbackACI.from_calibration(None).save(aci_path)
+    cutoff = pd.Timestamp("2026-03-15 12:00:00")
+
+    pd.DataFrame(
+        [
+            # Matured row (target_datetime <= cutoff, Chiang Mai h7_24): y=60 > ci90_upper=40 -> upper miss
+            {
+                "origin_datetime": "2026-03-14 10:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 30.0,
+                "openmeteo_aq_pred": 31.0,
+                "persistence_pred": 29.0,
+                "horizon_bucket": "h7_24",
+                "pm25_p50": 30.0,
+                "ci50_lower": 25.0,
+                "ci50_upper": 35.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 40.0,
+                "alpha_lo_used": 0.05,
+                "alpha_hi_used": 0.05,
+                "sigma_used": 1.0,
+            },
+            # Future immature row (target_datetime > cutoff, Nan h49_72): must NOT update ACI
+            {
+                "origin_datetime": "2026-03-14 10:00:00",
+                "target_datetime": "2026-03-16 10:00:00",
+                "Province": "Nan",
+                "horizon_h": 48,
+                "predicted_pm25": 30.0,
+                "openmeteo_aq_pred": 31.0,
+                "persistence_pred": 29.0,
+                "horizon_bucket": "h25_48",
+                "pm25_p50": 30.0,
+                "ci50_lower": 25.0,
+                "ci50_upper": 35.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 40.0,
+                "alpha_lo_used": 0.05,
+                "alpha_hi_used": 0.05,
+                "sigma_used": 1.0,
+            },
+        ]
+    ).to_csv(hist_path, index=False)
+
+    _write_actuals(
+        data_path,
+        [
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Mai", "PM25": 60.0, "is_predicted": False},
+            {"Datetime": "2026-03-16 10:00:00", "Province": "Nan", "PM25": 80.0, "is_predicted": False},
+        ],
+    )
+
+    evaluate_predictions(
+        history_path=hist_path,
+        data_path=data_path,
+        metrics_path=metrics_path,
+        aci_state_path=aci_path,
+        now_th=cutoff,
+    )
+    after_first = json.loads(aci_path.read_text(encoding="utf-8"))
+    cm_h24 = after_first["provinces"]["Chiang Mai"]["h7_24"]
+    nan_h48 = after_first["provinces"]["Nan"]["h25_48"]
+    assert cm_h24["n_updates"] == 1
+    assert cm_h24["alpha_hi"] < 0.05  # tightened upward after upper miss
+    assert nan_h48["n_updates"] == 0
+    first_ts = after_first["updated_at_utc"]
+
+    # Re-run identically -> updates_applied == 0 -> file must NOT be rewritten
+    evaluate_predictions(
+        history_path=hist_path,
+        data_path=data_path,
+        metrics_path=metrics_path,
+        aci_state_path=aci_path,
+        now_th=cutoff,
+    )
+    after_second = json.loads(aci_path.read_text(encoding="utf-8"))
+    assert after_second["updated_at_utc"] == first_ts
+    assert after_second["provinces"]["Chiang Mai"]["h7_24"]["n_updates"] == 1

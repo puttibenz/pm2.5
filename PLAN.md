@@ -444,42 +444,45 @@ python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/
       now_th: pd.Timestamp | None = None,
   ) -> pd.DataFrame:
   ```
-- **Actuals Resolution Rule (CRITICAL — DO NOT BREAK TESTS):**
-  - Determine `use_raw = (raw_data_path is not None) or (Path(data_path).resolve() == DEFAULT_DATA_PATH.resolve() and DEFAULT_RAW_DATA_PATH.exists())`.
-  - If `use_raw`: load raw CSV (`raw_data_path or DEFAULT_RAW_DATA_PATH`), parse `Datetime` as naive Asia/Bangkok, keep strictly `Datetime < cutoff_now` (where `cutoff_now = (now_th or current Bangkok time).floor("h")`) and `PM25.notna()`.
-  - Else: load `data_path` exactly as before (`is_predicted` false/0 and `PM25.notna()`).
+- **Actuals Resolution Rule (CRITICAL — Decision P4-1 Union + Raw Override):**
+  - Compute `cutoff_now` as naive Asia/Bangkok `(now_th or current Bangkok time).floor("h")`.
+  - Case 1 (`raw_data_path is not None`): read ONLY `raw_data_path`, requiring `{"Province", "Datetime", "PM25"}`, filtering strictly `Datetime < cutoff_now` and `PM25.notna()` (do NOT require `data_path` to exist).
+  - Case 2 (`raw_data_path is None` AND `Path(data_path).resolve() == DEFAULT_DATA_PATH.resolve()` AND `DEFAULT_RAW_DATA_PATH.exists()`): read `dashboard_data.csv` (`is_predicted` false/0, if present) as historical base and union with `DEFAULT_RAW_DATA_PATH` (`Datetime < cutoff_now`), deduplicating `(Province, Datetime)` with `keep="last"` so fresh raw actuals always override.
+  - Case 3 (explicit custom `data_path` or default mode when `DEFAULT_RAW_DATA_PATH` is absent): read ONLY `data_path` (`is_predicted` false/0 and `PM25.notna()`) — 100% backward-compatible with existing tests and local environments without `data/raw/`.
 - **Probabilistic Metrics in `model_metrics.csv`:**
+  - Parse optional probabilistic columns in `hist` via `pd.to_numeric(..., errors="coerce")` without dropping legacy 7-column rows.
   - When `{"ci90_lower", "ci90_upper"}` exist and are non-null in a `(date, horizon_h)` group, compute `picp_90`, `mpiw_90`, `winkler_90` (and `picp_50` when `ci50_lower`/`ci50_upper` exist); otherwise store `np.nan`.
-- **Causal ACI State Update:**
-  - Trigger only if probabilistic columns (`pm25_p50`, `ci90_lower`, `ci90_upper`) exist in `merged` AND (`aci_state_path is not None` OR running with default `metrics_path == DEFAULT_METRICS_PATH` and `DEFAULT_CALIBRATION_PATH.exists()`).
-  - Resolve `horizon_bucket` via `get_horizon_bucket(h)` if missing from row.
-  - Load `DelayedFeedbackACI.load(target_aci_path, calibration=cal_dict)`, call `aci.update_from_matured_df(merged, now_dt=cutoff_now)`, and `aci.save(target_aci_path)`.
+- **Causal ACI State Update (Decision P4-2):**
+  - Target `aci_state_path` explicitly if passed, or `DEFAULT_ACI_STATE_PATH` ONLY when `metrics_p.resolve() == DEFAULT_METRICS_PATH.resolve()` (isolating `tmp_path` tests from live repo state).
+  - Trigger only if probabilistic columns (`pm25_p50`, `ci90_lower`, `ci90_upper`) exist in `merged` and `target_aci_path is not None`.
+  - Load `DelayedFeedbackACI.load(target_aci_path, calibration=cal_dict)`, call `updates_applied = aci.update_from_matured_df(merged, now_dt=cutoff_now, eta=eta)`, and call `aci.save(target_aci_path)` **ONLY when `updates_applied > 0 or not target_aci_path.exists()`** (prevents empty `updated_at_utc` diffs on Day 1 legacy rows or idempotent re-runs).
+  - Avoid shadowing parameter `now_th` with a local log variable (use `eval_log_ts`).
 - Add optional CLI args `--raw-data-path`, `--aci-state-path`, `--calibration-path` to `main()`.
 
 ##### 4.2 `app/predict.py`
-- Update `HISTORY_COLUMNS` to append `PROBABILISTIC_HISTORY_COLS` (`horizon_bucket, pm25_p50, ci50_lower, ci50_upper, ci90_lower, ci90_upper, alpha_lo_used, alpha_hi_used, sigma_used`).
-- Keep `run_direct_predict(df, bundle, feature_list=None, *, aci_state=None)` backward-compatible:
+- Keep `LEGACY_HISTORY_COLUMNS` (original 7 cols) and define `HISTORY_COLUMNS = LEGACY_HISTORY_COLUMNS + list(PROBABILISTIC_HISTORY_COLS)` (`horizon_bucket, pm25_p50, ci50_lower, ci50_upper, ci90_lower, ci90_upper, alpha_lo_used, alpha_hi_used, sigma_used`).
+- Keep `run_direct_predict(df, bundle, feature_list=None, *, aci_state=None, aci_state_path=None)` and `run_predict(..., *, aci_state=None, aci_state_path=None)` backward-compatible:
   - Always compute `Predicted_PM25` from `bundle["models"][b_name]` (exact Phase 2 point model!).
   - If `bundle.get("quantile_models")` and `bundle.get("calibration")` are present:
-    - Load `aci_state` (passed in or from `OUTPUT_DIR / "aci_state.json"`, fallback `DelayedFeedbackACI.from_calibration(calibration)`).
-    - For each province `p` and bucket `b`:
+    - Load `aci_state` (passed in or from `aci_state_path or DEFAULT_ACI_STATE_PATH`, fallback `DelayedFeedbackACI.from_calibration(calibration)`).
+    - For each province `p` and bucket `b` (unified via `_resolve_horizon_bucket`):
       - Predict raw residual quantiles `(n_rows, 5)` from `bundle["quantile_models"][b]`, add `diurnal_base[:, None]`, run `rearrange_quantiles()`.
       - Read `(alpha_lo, alpha_hi, v_ema)` from `aci_state.get_state(prov, b)`.
-      - Compute causal `fire_intensity` from `X_prov["origin_hotspot_roll_sum_72h"]` and `X_prov["origin_frp_roll_sum_72h"]` (strictly observed `<= t0`!) and compute `sigma = compute_local_sigma(...)`.
+      - Compute causal `fire_intensity` from `X_prov["origin_hotspot_roll_sum_72h"].iloc[0]` and `X_prov["origin_frp_roll_sum_72h"].iloc[0]` (strictly observed `<= t0` and matching `s_hs_cal`/`s_frp_cal` scale) and compute `sigma = compute_local_sigma(...)`.
       - Call `construct_conformal_bands(...)` → assign `pm25_p50`, `ci50_lower`, `ci50_upper`, `ci90_lower`, `ci90_upper`.
       - Compute `prob_gt_37_5` and `prob_gt_75_0` via `compute_exceedance_prob(...)`.
       - Also store `horizon_bucket`, `alpha_lo_used`, `alpha_hi_used`, `sigma_used` on forecast rows of `p` (for `save_prediction_history()`).
-    - Append `PROBABILISTIC_PRED_COLS` to `results_df` (`predictions_7d.csv`).
+    - Append `PROBABILISTIC_PRED_COLS` to `results_df` (`predictions_7d.csv`, 10 columns).
   - If `bundle` has no `quantile_models` (legacy v2/unit test bundle): keep exact 3-column `results_df` (`Province, Datetime, Predicted_PM25`).
 - In `save_predictions()`:
   - **DO NOT mutate `df_final`!** Work on `df_out = df_final.copy()`.
-  - Include `[c for c in PROBABILISTIC_PRED_COLS if c in df_out.columns]` in `save_cols` for `dashboard_data.csv` (ensure historical rows `is_predicted == False` have `NaN` in `PROBABILISTIC_PRED_COLS`).
+  - Include `[c for c in PROBABILISTIC_PRED_COLS if c in df_out.columns]` in `save_cols` for `dashboard_data.csv` and explicitly force historical rows (`is_predicted == False`) to `NaN` in `PROBABILISTIC_PRED_COLS`.
 - In `compute_shap_values()`:
   - Keep computing TreeSHAP strictly on `bundle["models"][bucket_name]` (the point `.ubj` model) — zero change to TreeSHAP additivity!
 - In `save_prediction_history()`:
-  - When reading an older `predictions_history.csv` that has only the original 7 columns, backfill missing `PROBABILISTIC_HISTORY_COLS` with `np.nan` before `pd.concat()` so history rows are never dropped!
+  - **CRITICAL:** Check `set(LEGACY_HISTORY_COLUMNS).issubset(existing.columns)` (NOT `HISTORY_COLUMNS`), backfill any missing columns from `HISTORY_COLUMNS` with `np.nan` on `existing` before `pd.concat()`, so existing 7-column history rows (392 rows) are NEVER dropped!
 
-##### 4.3 `app/sanity_check.py`
+##### 4.3 `app/sanity_check.py` (Decision P4-3 — 3-Point Backward-Compatible Validation)
 - Inside `_check_predictions_7d(pred_path, recent_gt2, errors)`:
   - If any column of `PROBABILISTIC_PRED_COLS` is present in `pred_df.columns`:
     - Require ALL 7 columns of `PROBABILISTIC_PRED_COLS` to be present and finite (no `NaN`/`inf`).
@@ -487,7 +490,12 @@ python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/
     - Assert strict monotonicity (within `1e-9` float tolerance):
       `ci90_lower <= ci50_lower + 1e-9`, `ci50_lower <= pm25_p50 + 1e-9`, `pm25_p50 <= ci50_upper + 1e-9`, `ci50_upper <= ci90_upper + 1e-9`.
     - Assert `(prob_gt_37_5 >= 0.0) & (prob_gt_37_5 <= 1.0)` and `(prob_gt_75_0 >= 0.0) & (prob_gt_75_0 <= 1.0)` and `(prob_gt_75_0 <= prob_gt_37_5 + 1e-9)`.
-- Keep all existing checks (TreeSHAP additivity `<= 0.5`, non-zero collapse, history checks) untouched.
+- Inside `_check_predictions_history(history_path, errors)`:
+  - On `latest` origin slice, if probabilistic band columns are present and non-null, require all 5 bands + `alpha_lo_used`, `alpha_hi_used`, `sigma_used` to be finite, `ci90_lower >= 0.0`, monotonic (`1e-9` tol), `sigma_used > 0.0`, and `0.0 < alpha_lo_used/alpha_hi_used < 0.5`. Skip cleanly on legacy 7-col files.
+- Add `_check_aci_state(aci_path, errors, *, require_exists=False)` and optional `aci_state_path` parameter / `--aci-state-path` CLI flag:
+  - Auto-check `DEFAULT_ACI_STATE_PATH` ONLY when `aci_state_path is None and pred_path is None and DEFAULT_ACI_STATE_PATH.exists()` (isolating custom `tmp_path` tests) or when `aci_state_path` is passed explicitly (`require_exists=True`).
+  - Validate JSON structure, `0 < alpha_min < alpha_max < 0.5`, all 40 states (`8 provinces × 5 buckets`), finite `alpha_lo`/`alpha_hi` within `[alpha_min - 1e-9, alpha_max + 1e-9]`, `rolling_abs_residual_ema > 0`, and `n_updates >= 0`.
+- Keep all existing checks (TreeSHAP additivity `<= 0.5`, non-zero collapse, legacy history checks) untouched.
 
 ##### 4.4 `.github/workflows/daily_fetch.yml`
 - Reorder steps 5–6 so `evaluate_daily.py` runs **BEFORE** `predict.py`:
@@ -499,10 +507,17 @@ python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/
   6. `python app/notify.py --daily-summary`
   7. `git add data/ predictions/` & push *(automatically commits `predictions/aci_state.json`)*
 
+##### 4.5 Phase 4 Tests & Live CSV Isolation (Decisions P4-4 & P4-5)
+- Expand `tests/test_evaluate_daily.py` (raw actuals strict cutoff + Union override, probabilistic metrics & 10-col upsert, causal ACI updates & zero-update no-rewrite).
+- Update & expand `tests/test_model_and_predict.py` (v3 10-col vs v2 3-col output, `dashboard_data.csv` `NaN` on actuals, 7-col `predictions_history.csv` backfill, and causal E2E `evaluate_daily -> predict -> sanity_check` test in `tmp_path`).
+- Add `tests/test_sanity_check_probabilistic.py` *(new, zero `geopandas` dependency)* so every probabilistic failure mode of `sanity_check.py` runs locally and in CI.
+- Do **NOT** overwrite live repo CSVs (`predictions/*.csv`, `data/processed/dashboard_data.csv`, `predictions/aci_state.json`) during Phase 4; verify `python app/sanity_check.py` passes cleanly on existing live files and create local commit `feat(pipeline): wire CQR/ACI probabilistic forecasting into daily workflow` (do not `git push`).
+
 #### Phase 4 Verification Commands
 ```powershell
-python -m pytest tests/test_model_and_predict.py tests/test_evaluate_daily.py tests/test_conformal_aci.py -v
+python -m pytest tests/test_conformal_aci.py tests/test_train_quantile.py tests/test_benchmark_probabilistic.py tests/test_evaluate_daily.py tests/test_model_and_predict.py tests/test_sanity_check_probabilistic.py tests/test_dashboard_theme.py -v
 python app/sanity_check.py
+python -c "import yaml; from pathlib import Path; d=yaml.safe_load(Path('.github/workflows/daily_fetch.yml').read_text(encoding='utf-8')); cmds=[s.get('run','') for s in d['jobs']['fetch']['steps']]; i_eval=next(i for i,c in enumerate(cmds) if 'evaluate_daily.py' in c); i_pred=next(i for i,c in enumerate(cmds) if 'predict.py' in c); i_san=next(i for i,c in enumerate(cmds) if 'sanity_check.py' in c); assert i_eval < i_pred < i_san; print('Order OK:', i_eval, '<', i_pred, '<', i_san)"
 ```
 
 ---
