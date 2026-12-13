@@ -548,8 +548,7 @@ def compute_exceedance_prob(bands_matrix: np.ndarray, threshold: float) -> np.nd
     cumulative probabilities ``[0.05, 0.25, 0.50, 0.75, 0.95]``.
     """
     arr = np.asarray(bands_matrix, dtype=float)
-    single = arr.ndim == 1
-    if single:
+    if arr.ndim == 1:
         arr = arr[None, :]
     if arr.ndim != 2 or arr.shape[1] != 5:
         raise ValueError(f"bands_matrix must have shape (N, 5) or (5,), got {arr.shape}")
@@ -591,7 +590,7 @@ def compute_exceedance_prob(bands_matrix: np.ndarray, threshold: float) -> np.nd
         cdf[mid_mask] = cdf_mid
 
     probs = np.clip(1.0 - cdf, 0.05, 0.95)
-    return probs if not single else probs
+    return probs
 
 
 def winkler_score(

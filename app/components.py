@@ -343,10 +343,10 @@ def plot_7day_forecast(
     dark_mode: bool = False,
 ) -> go.Figure:
     """
-    Ultra-polished 7-Day Forecast Chart:
-      - Smooth spline curves
+    7-Day Forecast Chart:
+      - Calibrated 50% / 90% linear CQR-ACI fan bands centered on pm25_p50 (with legacy ±15% fallback)
       - Clean annotations and 'Now' indicator
-      - Subtle confidence bands and grid
+      - Danger threshold zones and grid
       - Theme-aware colors for light & dark mode
     """
     pal = get_theme_palette(dark_mode)
