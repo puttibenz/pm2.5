@@ -1289,6 +1289,18 @@ def _resolve_shap_explain_context(
     return explained_dt, pm25_latest_pred, X_latest_full, explained_horizon_h
 
 
+SIMPLE_TAB_TODAY = "🌤️  วันนี้ & ล่วงหน้า 7 วัน"
+SIMPLE_TAB_COMPARE = "🗺️  เปรียบเทียบ 8 จังหวัด"
+SIMPLE_TAB_FIRE = "🔥  แผนที่ไฟป่า & ทิศลม"
+
+EXPERT_TAB_OVERVIEW = "📊  ภาพรวม 8 จังหวัด"
+EXPERT_TAB_FORECAST = "🔮  พยากรณ์ 7 วัน"
+EXPERT_TAB_ALERT = "🚨  ระบบแจ้งเตือน"
+EXPERT_TAB_MAP = "🗺️  แผนที่จุดเสี่ยง"
+EXPERT_TAB_SHAP = "🧠  อธิบายโมเดล (SHAP)"
+EXPERT_TAB_PERF = "📈  Model Performance"
+
+
 def _render_simple_dashboard(
     *,
     all_data: pd.DataFrame,
@@ -1341,11 +1353,11 @@ def _render_simple_dashboard(
             args=("province_selector_main",),
         )
 
-    tab_today, tab_compare, tab_fire = st.tabs([
-        "🌤️  วันนี้ & ล่วงหน้า 7 วัน",
-        "🗺️  เปรียบเทียบ 8 จังหวัด",
-        "🔥  แผนที่ไฟป่า & ทิศลม",
-    ])
+    tab_today, tab_compare, tab_fire = st.tabs(
+        [SIMPLE_TAB_TODAY, SIMPLE_TAB_COMPARE, SIMPLE_TAB_FIRE],
+        key="simple_active_tab",
+        on_change="rerun",
+    )
 
     with tab_today:
         render_simple_air_summary(
@@ -1503,8 +1515,15 @@ def _render_simple_dashboard(
                     )
 
     with tab_compare:
-        render_province_overview(all_data, now, dark_mode=dark_mode, simple_mode=True)
-        st.caption("เรียงลำดับจากจังหวัดที่มีแนวโน้มฝุ่นสูงที่สุดใน 24 ชั่วโมงข้างหน้า (กดปุ่มใต้การ์ดเพื่อสลับดูจังหวัดนั้น)")
+        render_province_overview(
+            all_data,
+            now,
+            dark_mode=dark_mode,
+            simple_mode=True,
+            target_tab_key="simple_active_tab",
+            target_tab_label=SIMPLE_TAB_TODAY,
+        )
+        st.caption("เรียงลำดับจากจังหวัดที่มีแนวโน้มฝุ่นสูงที่สุดใน 24 ชั่วโมงข้างหน้า (กดปุ่มใต้การ์ดเพื่อสลับไปดูหน้าพยากรณ์ของจังหวัดนั้น)")
 
     with tab_fire:
         st.session_state.setdefault("simple_fire_days_back", 7)
@@ -1867,12 +1886,27 @@ else:
 
     st.divider()
 
-    tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        "📊  ภาพรวม 8 จังหวัด", "🔮  พยากรณ์ 7 วัน", "🚨  ระบบแจ้งเตือน", "🗺️  แผนที่จุดเสี่ยง", "🧠  อธิบายโมเดล (SHAP)", "📈  Model Performance"
-    ])
+    tab0, tab1, tab2, tab3, tab4, tab5 = st.tabs(
+        [
+            EXPERT_TAB_OVERVIEW,
+            EXPERT_TAB_FORECAST,
+            EXPERT_TAB_ALERT,
+            EXPERT_TAB_MAP,
+            EXPERT_TAB_SHAP,
+            EXPERT_TAB_PERF,
+        ],
+        key="expert_active_tab",
+        on_change="rerun",
+    )
 
     with tab0:
-        render_province_overview(all_data, now, dark_mode=dark_mode)
+        render_province_overview(
+            all_data,
+            now,
+            dark_mode=dark_mode,
+            target_tab_key="expert_active_tab",
+            target_tab_label=EXPERT_TAB_FORECAST,
+        )
 
     with tab1:
         st.plotly_chart(plot_7day_forecast(prov_data, province, now=now, dark_mode=dark_mode), width="stretch")

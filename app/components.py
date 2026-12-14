@@ -1863,11 +1863,17 @@ def get_plain_shap_factors_html(
     )
 
 
-def _select_province_callback(province: str) -> None:
-    """Update province selection state cleanly inside Streamlit widget callback."""
+def _select_province_callback(
+    province: str,
+    target_tab_key: str | None = None,
+    target_tab_label: str | None = None,
+) -> None:
+    """Update province selection state and switch to detail tab inside widget callback."""
     st.session_state["selected_province"] = province
     st.session_state["province_selector"] = province
     st.session_state["province_selector_main"] = province
+    if target_tab_key and target_tab_label:
+        st.session_state[target_tab_key] = target_tab_label
 
 
 def render_province_overview(
@@ -1875,6 +1881,8 @@ def render_province_overview(
     now: pd.Timestamp,
     dark_mode: bool = False,
     simple_mode: bool = False,
+    target_tab_key: str | None = None,
+    target_tab_label: str | None = None,
 ):
     """
     Render 8-province ranking cards based on max predicted PM2.5 in next 24h.
@@ -2033,11 +2041,16 @@ def render_province_overview(
 
             # Select province button styled cleanly under the card (on_click runs before widget instantiation)
             btn_label = f"ดูข้อมูล {prov_display}" if simple_mode else f"เลือก {prov}"
+            callback_args = (
+                (prov, target_tab_key, target_tab_label)
+                if target_tab_key and target_tab_label
+                else (prov,)
+            )
             st.button(
                 btn_label,
                 key=f"btn_{prov}",
                 width="stretch",
                 help=f"ดูรายละเอียดจังหวัด{prov_display}" if simple_mode else f"ดูรายละเอียดจังหวัด {prov}",
                 on_click=_select_province_callback,
-                args=(prov,),
+                args=callback_args,
             )

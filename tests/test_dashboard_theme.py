@@ -435,13 +435,18 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert at.session_state["province_selector"] == "Nan"
     assert "จ.น่าน" in "\n".join(m.value for m in at.markdown)
 
-    # Click province overview button in Simple Mode without triggering StreamlitAPIException
+    # Switch to Compare tab, then click province card button in Simple Mode -> returns to Today tab
+    at.session_state["simple_active_tab"] = app_main.SIMPLE_TAB_COMPARE
+    at.run()
+    assert at.session_state["simple_active_tab"] == app_main.SIMPLE_TAB_COMPARE
+
     at.button("btn_Lampang").click().run()
     assert not at.exception
     assert not at.error
     assert at.session_state["selected_province"] == "Lampang"
     assert at.session_state["province_selector"] == "Lampang"
     assert at.session_state["province_selector_main"] == "Lampang"
+    assert at.session_state["simple_active_tab"] == app_main.SIMPLE_TAB_TODAY
     assert "จ.ลำปาง" in "\n".join(m.value for m in at.markdown)
 
     # Toggle Dark Mode on in sidebar while in Simple Mode
@@ -498,12 +503,14 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert at.session_state["dark_mode"] is True
     assert at.session_state["expert_mode"] is True
 
-    # Click province overview button in Expert Mode without triggering StreamlitAPIException
+    # Click province overview button in Expert Mode -> updates province & switches to 7-day Forecast tab
+    assert at.session_state["expert_active_tab"] == app_main.EXPERT_TAB_OVERVIEW
     at.button("btn_Phrae").click().run()
     assert not at.exception
     assert not at.error
     assert at.session_state["selected_province"] == "Phrae"
     assert at.session_state["province_selector"] == "Phrae"
+    assert at.session_state["expert_active_tab"] == app_main.EXPERT_TAB_FORECAST
     assert "จ.แพร่ (Phrae)" in "\n".join(m.value for m in at.markdown)
 
     # Toggle Expert Mode back OFF and verify Simple Mode (including Tab 3 wind key) recovers cleanly
