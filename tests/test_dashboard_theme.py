@@ -186,25 +186,38 @@ def test_phase2_bundle_feature_importance_labels_and_shap_fallbacks() -> None:
 
 def test_air4thai_levels_and_daily_action_cards() -> None:
     expected_levels = [
-        (10.0, "ดีมาก", "🔵"),
-        (15.0, "ดีมาก", "🔵"),
-        (20.0, "ดี", "🟢"),
-        (25.0, "ดี", "🟢"),
-        (30.0, "ปานกลาง", "🟡"),
-        (37.5, "ปานกลาง", "🟡"),
-        (50.0, "เริ่มมีผลต่อสุขภาพ", "🟠"),
-        (75.0, "เริ่มมีผลต่อสุขภาพ", "🟠"),
-        (80.0, "มีผลต่อสุขภาพ", "🔴"),
+        (10.0, "ดีมาก", "🔵", "#00B0F0", 17),
+        (15.0, "ดีมาก", "🔵", "#00B0F0", 25),
+        (15.05, "ดี", "🟢", "#92D050", 26),
+        (20.0, "ดี", "🟢", "#92D050", 38),
+        (25.0, "ดี", "🟢", "#92D050", 50),
+        (30.0, "ปานกลาง", "🟡", "#FFFF00", 70),
+        (37.5, "ปานกลาง", "🟡", "#FFFF00", 100),
+        (50.0, "เริ่มมีผลกระทบต่อสุขภาพ", "🟠", "#FF9900", 133),
+        (75.0, "เริ่มมีผลกระทบต่อสุขภาพ", "🟠", "#FF9900", 200),
+        (80.0, "มีผลกระทบต่อสุขภาพ", "🔴", "#FF0000", 207),
     ]
-    for val, label, emoji in expected_levels:
+    for val, label, emoji, hex_color, expected_aqi in expected_levels:
         info = components.pm25_level_info(val)
         assert info["label"] == label
+        assert info["level_th"] == label
         assert info["emoji"] == emoji
+        assert info["color"] == hex_color
+        assert info["hex_color"] == hex_color
+        assert info["thai_aqi"] == expected_aqi
         assert info["advice"]
+        assert info["advice_th"]
 
         cards = components.get_daily_action_cards(val)
         assert len(cards) == 4
-        assert all(c["title"] and c["badge"] and c["summary"] and c["color"] for c in cards)
+        assert all(c["title"] and c["badge"] and c["summary"] and c["color"] == hex_color for c in cards)
+
+    yellow_light = components.pcd_badge_style("#FFFF00", dark_mode=False)
+    yellow_dark = components.pcd_badge_style("#FFFF00", dark_mode=True)
+    assert yellow_light["bg"] == "#FFFF00"
+    assert yellow_light["fg"] == "#0f172a"
+    assert yellow_light["text_accent"] != "#FFFF00"
+    assert yellow_dark["text_accent"] == "#fde047"
 
     for tier in ("CONFIRMED_RED", "WATCH_RED", "CONFIRMED_ORANGE", "WATCH_ORANGE", "NORMAL"):
         lbl_simple, col_simple = components.risk_tier_badge(tier, simple_mode=True)
@@ -650,10 +663,12 @@ def test_render_province_overview_probabilistic_and_tab5_helpers(
         def __exit__(self, *args):
             return False
 
+    captions_text: list[str] = []
     monkeypatch.setattr(components.st, "subheader", lambda *args, **kwargs: None)
     monkeypatch.setattr(components.st, "columns", lambda n: [DummyCol() for _ in range(n)])
     monkeypatch.setattr(components.st, "markdown", lambda body, **kwargs: rendered_html.append(str(body)))
     monkeypatch.setattr(components.st, "button", lambda label, **kwargs: button_labels.append(str(label)) or False)
+    monkeypatch.setattr(components.st, "caption", lambda body, **kwargs: captions_text.append(str(body)))
 
     components.render_province_overview(all_data, now, dark_mode=False)
     assert button_labels == ["เลือก Chiang Mai", "เลือก Nan"]  # WATCH_RED ranked before WATCH_ORANGE
@@ -661,6 +676,10 @@ def test_render_province_overview_probabilistic_and_tab5_helpers(
     assert "P50 สูงสุด:" in joined_html
     assert "90% สูงสุด:" in joined_html
     assert "Watch Red" in joined_html and "Watch Orange" in joined_html
+    assert "Thai AQI 168" in joined_html  # 63.0 -> 168
+    assert "Thai AQI 75" in joined_html   # 31.2 -> 75
+    assert "#FF9900" in joined_html and "#FFFF00" in joined_html
+    assert any("เทียบเท่ารายชั่วโมง" in c for c in captions_text)
 
     # 2. _compute_live_metrics_from_joined preserves probabilistic metrics
     joined = pd.DataFrame([
@@ -819,6 +838,7 @@ def test_streamlit_apptest_v3_probabilistic_views(
 
     monkeypatch.setenv("PM25_DASHBOARD_DATA_PATH", str(dash_path))
     monkeypatch.setenv("PM25_MODEL_METRICS_PATH", str(metrics_path))
+    monkeypatch.setenv("PM25_PREDICTIONS_HISTORY_PATH", str(tmp_path / "empty_history.csv"))
 
     at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
     at.run()
@@ -838,6 +858,9 @@ def test_streamlit_apptest_v3_probabilistic_views(
     ]
     assert len(simple_tables) == 1
     assert len(simple_tables[0]) >= 3
+    assert {"Thai AQI (เทียบเท่ารายชั่วโมง)", "คำแนะนำสุขภาพ"}.issubset(simple_tables[0].columns)
+    assert "Thai AQI" in simple_html
+    assert "เทียบเท่ารายชั่วโมง" in simple_html
 
     # Toggle Expert Mode ON for full v3 probabilistic validation
     expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
@@ -861,6 +884,9 @@ def test_streamlit_apptest_v3_probabilistic_views(
     ]
     assert len(tab1_tables) == 1
     assert len(tab1_tables[0]) >= 3
+    assert {"Thai AQI (เทียบเท่ารายชั่วโมง)", "คำแนะนำสุขภาพ"}.issubset(tab1_tables[0].columns)
+    assert "Thai AQI" in markdown_html
+    assert "เทียบเท่ารายชั่วโมง" in captions_text
 
     metrics_by_label = {m.label: m.value for m in at.metric}
     assert metrics_by_label["PICP 90% (24h)"] == "91.5%"
