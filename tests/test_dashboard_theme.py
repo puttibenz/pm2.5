@@ -679,7 +679,18 @@ def test_render_province_overview_probabilistic_and_tab5_helpers(
     assert "Thai AQI 168" in joined_html  # 63.0 -> 168
     assert "Thai AQI 75" in joined_html   # 31.2 -> 75
     assert "#FF9900" in joined_html and "#FFFF00" in joined_html
+    assert "\n\n" not in joined_html
     assert any("เทียบเท่ารายชั่วโมง" in c for c in captions_text)
+
+    cal_html_simple = components.build_calendar_day_card_html(
+        "จ. 14 ธ.ค.", 17.0, components.get_theme_palette(dark_mode=True), dark_mode=True, value_prefix="~", upper_val=21.0
+    )
+    cal_html_bare = components.build_calendar_day_card_html(
+        "14 Dec", 17.0, components.get_theme_palette(dark_mode=False), dark_mode=False
+    )
+    assert "\n\n" not in cal_html_simple
+    assert "\n\n" not in cal_html_bare
+    assert "Thai AQI 30" in cal_html_simple
 
     # 2. _compute_live_metrics_from_joined preserves probabilistic metrics
     joined = pd.DataFrame([

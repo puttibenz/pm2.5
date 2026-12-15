@@ -82,8 +82,8 @@ def risk_tier_badge(tier_code: str, simple_mode: bool = False) -> tuple[str, str
 
 
 def clean_html(html_str: str) -> str:
-    """Helper to strip all leading/trailing whitespace from each line of HTML to prevent Markdown code blocks."""
-    return "\n".join(line.strip() for line in html_str.splitlines())
+    """Strip indentation and blank lines so CommonMark never terminates raw HTML blocks."""
+    return "\n".join(stripped for line in html_str.splitlines() if (stripped := line.strip()))
 
 
 # ─── Constants ────────────────────────────────────────────────────────────────
@@ -335,7 +335,7 @@ def build_calendar_day_card_html(
     """Build a theme-aware 7-day forecast card with Thai PCD badge and hourly-equivalent Thai AQI."""
     info = classify_pm25(pm25_val)
     sty = pcd_badge_style(info["hex_color"], dark_mode=dark_mode)
-    min_w_style = f"min-width: {min_width_px}px;" if min_width_px is not None else ""
+    min_w_part = f" min-width: {min_width_px}px;" if min_width_px is not None else ""
     if upper_val is not None and pd.notna(upper_val) and float(upper_val) > float(pm25_val) + 1.0:
         upper_note = (
             f"<div style=\"font-size: 11px; color: {pal['text_muted']}; margin-bottom: 6px;\">"
@@ -348,15 +348,7 @@ def build_calendar_day_card_html(
         upper_note = ""
 
     return clean_html(f"""
-        <div class="cal-item" style="background: {pal['bg_card']};
-                     border: 1px solid {pal['border_card']};
-                     border-top: 4px solid {info['hex_color']};
-                     text-align: center;
-                     padding: 14px 10px;
-                     border-radius: 16px;
-                     box-shadow: {pal['shadow_card']};
-                     {min_w_style}
-                     font-family: 'Prompt', sans-serif;">
+        <div class="cal-item" style="background: {pal['bg_card']}; border: 1px solid {pal['border_card']}; border-top: 4px solid {info['hex_color']}; text-align: center; padding: 14px 10px; border-radius: 16px; box-shadow: {pal['shadow_card']};{min_w_part} font-family: 'Prompt', sans-serif;">
           <div style="font-size: 26px; margin-bottom: 6px; line-height: 1;">{info['emoji']}</div>
           <div style="font-size: 12px; font-weight: 700; color: {pal['text_muted']};">{date_label}</div>
           <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 20px; margin: 5px 0 2px; font-family: 'Plus Jakarta Sans', sans-serif;">{value_prefix}{float(pm25_val):.0f}</div>
