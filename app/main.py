@@ -400,8 +400,8 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
             -webkit-overflow-scrolling: touch;
         }}
         .cal-item {{
-            min-width: 118px;
-            flex: 0 0 auto;
+            min-width: 132px;
+            flex: 1 1 0;
             scroll-snap-align: start;
             transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
         }}

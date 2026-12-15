@@ -351,7 +351,7 @@ def build_calendar_day_card_html(
         <div class="cal-item" style="background: {pal['bg_card']}; border: 1px solid {pal['border_card']}; border-top: 4px solid {info['hex_color']}; text-align: center; padding: 14px 10px; border-radius: 16px; box-shadow: {pal['shadow_card']};{min_w_part} font-family: 'Prompt', sans-serif;">
           <div style="font-size: 26px; margin-bottom: 6px; line-height: 1;">{info['emoji']}</div>
           <div style="font-size: 12px; font-weight: 700; color: {pal['text_muted']};">{date_label}</div>
-          <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 20px; margin: 5px 0 2px; font-family: 'Plus Jakarta Sans', sans-serif;">{value_prefix}{float(pm25_val):.0f}</div>
+          <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 21px; margin: 5px 0 2px; font-family: 'Plus Jakarta Sans', sans-serif;">{value_prefix}{float(pm25_val):.0f} <span style="font-size: 11px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif;">µg/m³</span></div>
           {upper_note}
           <div style="font-size: 11px; font-weight: 700; color: {sty['text_accent']}; margin-bottom: 6px; font-family: 'Plus Jakarta Sans', 'Prompt', sans-serif;">
             {format_thai_aqi_short(info)}
