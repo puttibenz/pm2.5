@@ -15,6 +15,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
+    from app.aqi import (
+        HOURLY_AQI_DISCLAIMER_TH,
+        THAI_PCD_TIERS,
+        classify_pm25,
+        format_thai_aqi_short,
+    )
     from app.config import (
         IS_HAZE_MONTHS,
         MODEL_HAZE_MONTHS,
@@ -25,6 +31,12 @@ try:
         get_province_display_name,
     )
 except ImportError:
+    from aqi import (
+        HOURLY_AQI_DISCLAIMER_TH,
+        THAI_PCD_TIERS,
+        classify_pm25,
+        format_thai_aqi_short,
+    )
     from config import (
         IS_HAZE_MONTHS,
         MODEL_HAZE_MONTHS,
@@ -70,19 +82,73 @@ def risk_tier_badge(tier_code: str, simple_mode: bool = False) -> tuple[str, str
 
 
 def clean_html(html_str: str) -> str:
-    """Helper to strip all leading/trailing whitespace from each line of HTML to prevent Markdown code blocks."""
-    return "\n".join(line.strip() for line in html_str.splitlines())
+    """Strip indentation and blank lines so CommonMark never terminates raw HTML blocks."""
+    return "\n".join(stripped for line in html_str.splitlines() if (stripped := line.strip()))
 
 
 # ─── Constants ────────────────────────────────────────────────────────────────
-# Official Thailand PCD Air4Thai PM2.5 standards (µg/m³)
+# Official Thailand PCD (2023) PM2.5 standards (µg/m³)
 LEVELS = [
-    (15.0,        "ดีมาก",              "#0ea5e9", "🔵", "อากาศดีมาก เหมาะกับทุกกิจกรรมกลางแจ้ง"),
-    (25.0,        "ดี",                 "#10b981", "🟢", "อากาศดี ทำกิจกรรมกลางแจ้งได้ตามปกติ"),
-    (37.5,        "ปานกลาง",            "#d97706", "🟡", "ทำกิจกรรมได้ปกติ กลุ่มเสี่ยงควรสังเกตอาการ"),
-    (75.0,        "เริ่มมีผลต่อสุขภาพ", "#f97316", "🟠", "ลดกิจกรรมกลางแจ้งหนัก และสวมหน้ากากป้องกันฝุ่น"),
-    (float("inf"),"มีผลต่อสุขภาพ",      "#ef4444", "🔴", "งดกิจกรรมกลางแจ้ง สวมหน้ากาก N95 และอยู่ในห้องปิด"),
+    (c_hi, level_th, hex_color, emoji, advice_th)
+    for _, c_hi, _, _, _, level_th, _, _, hex_color, emoji, advice_th in THAI_PCD_TIERS
 ]
+
+_PCD_STYLE_MAP: dict[str, dict[str, str]] = {
+    "#00B0F0": {
+        "bg": "#00B0F0",
+        "fg": "#0f172a",
+        "border": "#0284c7",
+        "text_light": "#0369a1",
+        "text_dark": "#38bdf8",
+        "tint_light": "rgba(0, 176, 240, 0.12)",
+        "tint_dark": "rgba(0, 176, 240, 0.16)",
+    },
+    "#92D050": {
+        "bg": "#92D050",
+        "fg": "#0f172a",
+        "border": "#65a30d",
+        "text_light": "#3f6212",
+        "text_dark": "#a3e635",
+        "tint_light": "rgba(146, 208, 80, 0.18)",
+        "tint_dark": "rgba(146, 208, 80, 0.16)",
+    },
+    "#FFFF00": {
+        "bg": "#FFFF00",
+        "fg": "#0f172a",
+        "border": "#ca8a04",
+        "text_light": "#a16207",
+        "text_dark": "#fde047",
+        "tint_light": "rgba(250, 204, 21, 0.20)",
+        "tint_dark": "rgba(255, 255, 0, 0.14)",
+    },
+    "#FF9900": {
+        "bg": "#FF9900",
+        "fg": "#0f172a",
+        "border": "#d97706",
+        "text_light": "#c2410c",
+        "text_dark": "#fb923c",
+        "tint_light": "rgba(255, 153, 0, 0.14)",
+        "tint_dark": "rgba(255, 153, 0, 0.16)",
+    },
+    "#FF0000": {
+        "bg": "#FF0000",
+        "fg": "#ffffff",
+        "border": "#dc2626",
+        "text_light": "#dc2626",
+        "text_dark": "#f87171",
+        "tint_light": "rgba(255, 0, 0, 0.10)",
+        "tint_dark": "rgba(255, 0, 0, 0.16)",
+    },
+    "#94A3B8": {
+        "bg": "#94A3B8",
+        "fg": "#0f172a",
+        "border": "#64748b",
+        "text_light": "#475569",
+        "text_dark": "#cbd5e1",
+        "tint_light": "rgba(148, 163, 184, 0.14)",
+        "tint_dark": "rgba(148, 163, 184, 0.16)",
+    },
+}
 
 FEATURE_DISPLAY_NAMES = {
     # ── Direct Multi-Horizon (59 DIRECT_FEATURES) ────────────────────────────
@@ -202,17 +268,110 @@ FEATURE_DISPLAY_NAMES = {
 
 # ─── Utility ──────────────────────────────────────────────────────────────────
 
-def pm25_level_info(value: float) -> dict:
-    """Return AQI level metadata dict for a given PM2.5 value."""
-    for threshold, label, color, emoji, advice in LEVELS:
-        if value <= threshold:
-            return dict(label=label, color=color, emoji=emoji, advice=advice)
-    return dict(
-        label="มีผลต่อสุขภาพ",
-        color="#ef4444",
-        emoji="🔴",
-        advice="งดกิจกรรมกลางแจ้ง สวมหน้ากาก N95 และอยู่ในห้องปิด",
+def pcd_badge_style(hex_color: str, dark_mode: bool = False) -> dict[str, str]:
+    """Return high-contrast pill and text accent tokens for an official Thai PCD color."""
+    key = str(hex_color or "").strip().upper()
+    entry = _PCD_STYLE_MAP.get(key, _PCD_STYLE_MAP["#94A3B8"])
+    return {
+        "bg": entry["bg"],
+        "fg": entry["fg"],
+        "border": entry["border"],
+        "text_accent": entry["text_dark"] if dark_mode else entry["text_light"],
+        "tint_bg": entry["tint_dark"] if dark_mode else entry["tint_light"],
+    }
+
+
+def render_pcd_pill_html(
+    info: dict,
+    dark_mode: bool = False,
+    include_aqi: bool = True,
+    font_size_px: int = 11,
+) -> str:
+    """Render an inline high-contrast Thai PCD color badge with optional Thai AQI sub-index."""
+    sty = pcd_badge_style(info.get("hex_color") or info.get("color", "#94A3B8"), dark_mode=dark_mode)
+    label_th = info.get("level_th") or info.get("label", "ไม่มีข้อมูล")
+    emoji = info.get("emoji", "⚪")
+    aqi_suffix = f" · {format_thai_aqi_short(info)}" if include_aqi else ""
+    return (
+        f"<span style=\"background: {sty['bg']}; color: {sty['fg']}; border: 1px solid {sty['border']}; "
+        f"font-size: {font_size_px}px; font-weight: 800; padding: 3px 10px; border-radius: 9999px; "
+        f"display: inline-block; font-family: 'Prompt', sans-serif; white-space: nowrap;\">"
+        f"{emoji} {label_th}{aqi_suffix}</span>"
     )
+
+
+def append_thai_aqi_columns(df: pd.DataFrame, value_col: str, level_col: str) -> pd.DataFrame:
+    """Populate Thai PCD level, hourly-equivalent Thai AQI, and short health advice columns."""
+    out = df.copy()
+    levels: list[str] = []
+    aqis: list[int | None] = []
+    advices: list[str] = []
+    for raw in out[value_col]:
+        if pd.isna(raw):
+            levels.append("-")
+            aqis.append(None)
+            advices.append("-")
+            continue
+        info = classify_pm25(float(raw))
+        levels.append(f"{info['emoji']} {info['level_th']}")
+        aqis.append(info["thai_aqi"])
+        advices.append(info["advice_th"])
+    out[level_col] = levels
+    out["Thai AQI (เทียบเท่ารายชั่วโมง)"] = pd.array(aqis, dtype="Int64")
+    out["คำแนะนำสุขภาพ"] = advices
+    return out
+
+
+def build_calendar_day_card_html(
+    date_label: str,
+    pm25_val: float,
+    pal: dict,
+    dark_mode: bool = False,
+    *,
+    value_prefix: str = "",
+    upper_val: float | None = None,
+    min_width_px: int | None = None,
+) -> str:
+    """Build a theme-aware 7-day forecast card with Thai PCD badge and hourly-equivalent Thai AQI."""
+    info = classify_pm25(pm25_val)
+    sty = pcd_badge_style(info["hex_color"], dark_mode=dark_mode)
+    min_w_part = f" min-width: {min_width_px}px;" if min_width_px is not None else ""
+    if upper_val is not None and pd.notna(upper_val) and float(upper_val) > float(pm25_val) + 1.0:
+        upper_note = (
+            f"<div style=\"font-size: 11px; color: {pal['text_muted']}; margin-bottom: 6px;\">"
+            f"อาจถึง {float(upper_val):.0f}"
+            f"</div>"
+        )
+    elif value_prefix:
+        upper_note = "<div style=\"font-size: 11px; margin-bottom: 6px;\">&nbsp;</div>"
+    else:
+        upper_note = ""
+
+    return clean_html(f"""
+        <div class="cal-item" style="background: {pal['bg_card']}; border: 1px solid {pal['border_card']}; border-top: 4px solid {info['hex_color']}; text-align: center; padding: 14px 10px; border-radius: 16px; box-shadow: {pal['shadow_card']};{min_w_part} font-family: 'Prompt', sans-serif;">
+          <div style="font-size: 26px; margin-bottom: 6px; line-height: 1;">{info['emoji']}</div>
+          <div style="font-size: 12px; font-weight: 700; color: {pal['text_muted']};">{date_label}</div>
+          <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 21px; margin: 5px 0 2px; font-family: 'Plus Jakarta Sans', sans-serif;">{value_prefix}{float(pm25_val):.0f} <span style="font-size: 11px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif;">µg/m³</span></div>
+          {upper_note}
+          <div style="font-size: 11px; font-weight: 700; color: {sty['text_accent']}; margin-bottom: 6px; font-family: 'Plus Jakarta Sans', 'Prompt', sans-serif;">
+            {format_thai_aqi_short(info)}
+          </div>
+          <div>
+            {render_pcd_pill_html(info, dark_mode=dark_mode, include_aqi=False, font_size_px=10)}
+          </div>
+        </div>
+    """)
+
+
+def pm25_level_info(value: float) -> dict:
+    """Return Thai PCD 2023 severity & AQI metadata dict (with legacy keys preserved)."""
+    info = classify_pm25(value)
+    return {
+        **info,
+        "label": info["level_th"],
+        "color": info["hex_color"],
+        "advice": info["advice_th"],
+    }
 
 
 def pm25_level_indicator(pm25_value):
@@ -285,7 +444,7 @@ def wind_deg_to_thai(deg: float | None) -> tuple[str, str]:
 
 
 def get_daily_action_cards(pm25_val: float) -> list[dict]:
-    """Return 4 everyday citizen health action cards aligned to Air4Thai PM2.5 thresholds."""
+    """Return 4 everyday citizen health action cards aligned to Thai PCD 2023 thresholds."""
     try:
         val = float(pm25_val)
     except (TypeError, ValueError):
@@ -293,8 +452,8 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
     if not np.isfinite(val):
         val = 0.0
 
+    color = classify_pm25(val)["hex_color"]
     if val <= 15.0:
-        color = "#0ea5e9"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "ไม่ต้องสวม", "summary": "อากาศสะอาด หายใจได้สะดวกโดยไม่ต้องสวมหน้ากาก", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ทำได้เต็มที่", "summary": "ออกกำลังกายและทำกิจกรรมกลางแจ้งได้ตามปกติ", "color": color},
@@ -302,7 +461,6 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "เปิดรับลม", "summary": "เปิดประตูหน้าต่างรับลมและระบายอากาศได้เต็มที่", "color": color},
         ]
     if val <= 25.0:
-        color = "#10b981"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "พกเผื่อไว้", "summary": "ไม่ต้องสวมตลอดเวลา กลุ่มเสี่ยงพกติดตัวเผื่อจุดที่ฝุ่นหนา", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ทำได้ปกติ", "summary": "ออกกำลังกายกลางแจ้งได้ตามปกติ", "color": color},
@@ -310,7 +468,6 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "ระบายอากาศ", "summary": "เปิดหน้าต่างระบายอากาศได้ตามปกติ", "color": color},
         ]
     if val <= 37.5:
-        color = "#d97706"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "แนะนำกลุ่มเสี่ยง", "summary": "กลุ่มเสี่ยงควรสวมหน้ากากอนามัยหรือ N95 เมื่ออยู่นอกบ้านนาน", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ลดหนักเกินไป", "summary": "คนทั่วไปทำได้ปกติ แต่ควรลดการออกกำลังกายหนักต่อเนื่อง", "color": color},
@@ -318,14 +475,12 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "ปิดช่วงเช้า-ค่ำ", "summary": "ปิดหน้าต่างช่วงที่ฝุ่นสะสมสูงตอนเช้าตรู่และหัวค่ำ", "color": color},
         ]
     if val <= 75.0:
-        color = "#f97316"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "สวม N95", "summary": "สวมหน้ากาก N95 หรือหน้ากากกันฝุ่น PM2.5 ทุกครั้งที่ออกนอกบ้าน", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ลดเวลา", "summary": "ลดระยะเวลาและงดออกกำลังกายหนักกลางแจ้ง", "color": color},
             {"icon": "👶", "title": "กลุ่มเสี่ยง (เด็ก/ผู้สูงอายุ)", "badge": "อยู่ในอาคาร", "summary": "เด็กเล็ก ผู้สูงอายุ และผู้ป่วยควรหลีกเลี่ยงการออกนอกบ้าน", "color": color},
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "ปิดหน้าต่าง", "summary": "ปิดประตูหน้าต่างและเปิดเครื่องฟอกอากาศช่วยลดฝุ่น", "color": color},
         ]
-    color = "#ef4444"
     return [
         {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "ต้องสวม N95", "summary": "สวมหน้ากาก N95 ให้กระชับใบหน้าตลอดเวลาเมื่ออยู่นอกอาคาร", "color": color},
         {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "งดกลางแจ้ง", "summary": "งดออกกำลังกายและกิจกรรมกลางแจ้งทุกประเภท", "color": color},
@@ -931,7 +1086,11 @@ def render_simple_air_summary(
     worst_pm25 = max(float(pm25_now), fore_peak)
 
     info_now = pm25_level_info(float(pm25_now))
+    info_fore = pm25_level_info(fore_peak)
     info_worst = pm25_level_info(worst_pm25)
+    sty_now = pcd_badge_style(info_now["hex_color"], dark_mode=dark_mode)
+    sty_fore = pcd_badge_style(info_fore["hex_color"], dark_mode=dark_mode)
+    sty_worst = pcd_badge_style(info_worst["hex_color"], dark_mode=dark_mode)
 
     if abs(diff_24h) < 0.5:
         diff_color = pal["text_muted"]
@@ -946,18 +1105,23 @@ def render_simple_air_summary(
     if has_fore:
         peak_html = (
             f"คาดว่าสูงสุด 24 ชม. ข้างหน้า "
-            f"<b style=\"color: {info_worst['color']}; font-family: 'Plus Jakarta Sans', sans-serif; font-size: 16px;\">~{fore_peak:.0f}</b> µg/m³"
+            f"<b style=\"color: {sty_fore['text_accent']}; font-family: 'Plus Jakarta Sans', sans-serif; font-size: 16px;\">~{fore_peak:.0f}</b> µg/m³"
+            f" · <span style=\"color: {sty_fore['text_accent']}; font-weight: 700;\">{format_thai_aqi_short(info_fore)}</span>"
         )
         if (
             ci90_upper_max_24h is not None
             and np.isfinite(float(ci90_upper_max_24h))
             and float(ci90_upper_max_24h) > fore_peak + 1.0
         ):
+            u90_val = float(ci90_upper_max_24h)
+            info_u90 = pm25_level_info(u90_val)
+            sty_u90 = pcd_badge_style(info_u90["hex_color"], dark_mode=dark_mode)
             peak_html += (
-                f" <span style=\"background: {info_worst['color']}18; color: {info_worst['color']}; "
-                f"font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 9999px; margin-left: 6px; "
+                f" <span style=\"background: {sty_u90['bg']}; color: {sty_u90['fg']}; "
+                f"border: 1px solid {sty_u90['border']}; font-size: 11.5px; font-weight: 800; "
+                f"padding: 2px 9px; border-radius: 9999px; margin-left: 6px; "
                 f"display: inline-block; white-space: nowrap;\">"
-                f"อาจพุ่งได้ถึง {float(ci90_upper_max_24h):.0f}</span>"
+                f"อาจพุ่งได้ถึง {u90_val:.0f} ({format_thai_aqi_short(info_u90)})</span>"
             )
     else:
         peak_html = "กำลังประมวลผลค่าคาดการณ์ล่วงหน้า 24 ชม."
@@ -970,7 +1134,7 @@ def render_simple_air_summary(
         clean_html(f"""
         <div class="simple-verdict-card" style="background: {pal['bg_card']};
                     border: 1px solid {pal['border_card']};
-                    border-left: 7px solid {info_now['color']};
+                    border-left: 7px solid {info_now['hex_color']};
                     box-shadow: {pal['shadow_card']};
                     padding: 24px 28px;
                     border-radius: 18px;
@@ -978,12 +1142,9 @@ def render_simple_air_summary(
                     font-family: 'Prompt', sans-serif;">
           <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 18px;">
             <div style="flex: 1 1 320px;">
-              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 8px;">
+              <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']};">ค่าฝุ่น PM2.5 ตอนนี้ · จ.{prov_th}{updated_txt}</span>
-                <span style="background: {info_now['color']}20; color: {info_now['color']}; border: 1px solid {info_now['color']}40;
-                             font-size: 12px; font-weight: 800; padding: 3px 12px; border-radius: 9999px;">
-                  {info_now['emoji']} {info_now['label']}
-                </span>
+                {render_pcd_pill_html(info_now, dark_mode=dark_mode, include_aqi=True, font_size_px=12)}
               </div>
               <div style="display: flex; flex-wrap: wrap; align-items: baseline; gap: 14px; margin: 6px 0 10px;">
                 <div>
@@ -995,22 +1156,26 @@ def render_simple_air_summary(
               <div style="font-size: 14px; color: {pal['text_body']}; font-weight: 500; margin-bottom: 8px;">
                 {peak_html}
               </div>
-              <div style="font-size: 14px; color: {pal['text_primary']}; font-weight: 600; background: {info_worst['color']}12;
-                          border: 1px solid {info_worst['color']}28; padding: 9px 14px; border-radius: 10px; display: inline-block;">
-                💡 <b>คำแนะนำวันนี้:</b> {info_worst['advice']}
+              <div style="font-size: 14px; color: {pal['text_primary']}; font-weight: 600; background: {sty_worst['tint_bg']};
+                          border: 1px solid {sty_worst['border']}; padding: 9px 14px; border-radius: 10px; display: inline-block;">
+                💡 <b>คำแนะนำวันนี้:</b> {info_worst['advice_th']}
               </div>
             </div>
-            <div style="text-align: center; min-width: 110px;">
-              <div style="font-size: 54px; background: {info_now['color']}16; width: 92px; height: 92px; margin: 0 auto 8px;
-                          display: flex; align-items: center; justify-content: center; border-radius: 50%; border: 2px solid {info_now['color']}30;">
+            <div style="text-align: center; min-width: 120px;">
+              <div style="font-size: 54px; background: {sty_now['tint_bg']}; width: 92px; height: 92px; margin: 0 auto 8px;
+                          display: flex; align-items: center; justify-content: center; border-radius: 50%; border: 2px solid {sty_now['border']};">
                 {info_now['emoji']}
               </div>
-              <div style="font-size: 12px; color: {pal['text_muted']}; font-weight: 600;">เกณฑ์ Air4Thai</div>
+              <div style="font-size: 12px; color: {sty_now['text_accent']}; font-weight: 800;">{format_thai_aqi_short(info_now)}</div>
+              <div style="font-size: 11px; color: {pal['text_muted']}; font-weight: 600;">เกณฑ์ คพ. (Thai PCD)</div>
             </div>
           </div>
           <div style="margin-top: 14px; padding-top: 12px; border-top: 1px solid {pal['border_subtle']};
                       font-size: 13px; color: {pal['text_muted']}; font-weight: 500;">
             {weather_strip}
+          </div>
+          <div style="margin-top: 6px; font-size: 11.5px; color: {pal['text_muted']};">
+            {HOURLY_AQI_DISCLAIMER_TH}
           </div>
         </div>
         """),
@@ -1021,6 +1186,7 @@ def render_simple_air_summary(
     cols = st.columns(4)
     for col, card in zip(cols, action_cards):
         c_col = card["color"]
+        badge_sty = pcd_badge_style(c_col, dark_mode=dark_mode)
         with col:
             st.markdown(
                 clean_html(f"""
@@ -1034,7 +1200,7 @@ def render_simple_air_summary(
                             font-family: 'Prompt', sans-serif;">
                   <div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 8px;">
                     <span style="font-size: 22px; line-height: 1;">{card['icon']}</span>
-                    <span style="background: {c_col}18; color: {c_col}; font-size: 11px; font-weight: 800;
+                    <span style="background: {badge_sty['bg']}; color: {badge_sty['fg']}; border: 1px solid {badge_sty['border']}; font-size: 11px; font-weight: 800;
                                  padding: 3px 10px; border-radius: 9999px; white-space: nowrap;">{card['badge']}</span>
                   </div>
                   <div style="font-size: 14px; font-weight: 700; color: {pal['text_primary']}; margin-bottom: 6px;">{card['title']}</div>
@@ -1057,6 +1223,7 @@ def render_alert_section(
     """Overall alert banner + 3 risk-group cards + 7-day calendar."""
     pal        = get_theme_palette(dark_mode)
     info       = pm25_level_info(pm25_max)
+    sty        = pcd_badge_style(info["hex_color"], dark_mode=dark_mode)
     trend_icon = "📈" if pm25_trend > 2 else "📉" if pm25_trend < -2 else "➡️"
     trend_txt  = (
         f"{trend_icon} แนวโน้ม "
@@ -1068,7 +1235,7 @@ def render_alert_section(
         clean_html(f"""
         <div style="background: {pal['bg_card']};
                     border: 1px solid {pal['border_card']};
-                    border-left: 6px solid {info['color']};
+                    border-left: 6px solid {info['hex_color']};
                     box-shadow: {pal['shadow_card']};
                     padding: 24px 28px;
                     border-radius: 16px;
@@ -1079,20 +1246,26 @@ def render_alert_section(
                     backdrop-filter: blur(10px);
                     font-family: 'Prompt', sans-serif;">
           <div>
-            <h2 style="margin: 0; color: {info['color']}; font-family: 'Prompt', sans-serif; font-size: 20px; font-weight: 800; display: flex; align-items: center; gap: 8px;">
-               {info['emoji']} {info['label']}
-            </h2>
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+              <h2 style="margin: 0; color: {sty['text_accent']}; font-family: 'Prompt', sans-serif; font-size: 20px; font-weight: 800; display: flex; align-items: center; gap: 8px;">
+                 {info['emoji']} {info['level_th']}
+              </h2>
+              {render_pcd_pill_html(info, dark_mode=dark_mode, include_aqi=True, font_size_px=12)}
+            </div>
             <p style="margin: 10px 0 0; color: {pal['text_body']}; font-size: 14px; font-weight: 500; line-height: 1.5;">
               ความเสี่ยงสูงสุดในอีก 7 วันข้างหน้า: 
-              <b style="color: {info['color']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {info['color']}18; padding: 2px 8px; border-radius: 6px;">{pm25_max:.1f} µg/m³</b>
+              <b style="color: {sty['text_accent']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {sty['tint_bg']}; padding: 2px 8px; border-radius: 6px; border: 1px solid {sty['border']};">{pm25_max:.1f} µg/m³</b>
               &nbsp;|&nbsp; <span style="font-weight: 600; color: {pal['text_secondary']}; font-size: 13px;">{trend_txt}</span>
             </p>
             <div style="margin: 12px 0 0; color: {pal['text_muted']}; font-size: 13px; display: flex; align-items: center; gap: 10px;">
-              <span style="background: {info['color']}18; padding: 3px 10px; border-radius: 6px; font-weight: 700; color: {info['color']}; font-size: 11px; text-transform: uppercase;">คำแนะนำ</span>
-              <span style="color: {pal['text_body']}; font-weight: 500;">{info['advice']}</span>
+              <span style="background: {sty['bg']}; border: 1px solid {sty['border']}; padding: 3px 10px; border-radius: 6px; font-weight: 800; color: {sty['fg']}; font-size: 11px; text-transform: uppercase;">คำแนะนำ</span>
+              <span style="color: {pal['text_body']}; font-weight: 500;">{info['advice_th']}</span>
+            </div>
+            <div style="margin-top: 8px; font-size: 11.5px; color: {pal['text_muted']};">
+              {HOURLY_AQI_DISCLAIMER_TH}
             </div>
           </div>
-          <div style="font-size: 52px; background: {info['color']}14; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; border-radius: 50%; opacity: 0.9; margin-left: 20px;">
+          <div style="font-size: 52px; background: {sty['tint_bg']}; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; border-radius: 50%; border: 2px solid {sty['border']}; margin-left: 20px;">
             {info['emoji']}
           </div>
         </div>
@@ -1979,12 +2152,13 @@ def render_province_overview(
             tier = str(row["tier"])
             prio = int(row["priority_rank"])
             info = pm25_level_info(p50_max)
+            sty = pcd_badge_style(info["hex_color"], dark_mode=dark_mode)
             badge_label, badge_color = risk_tier_badge(tier, simple_mode=simple_mode)
-            border_color = badge_color if prio >= 1 else info["color"]
+            border_color = badge_color if prio >= 1 else info["hex_color"]
             if simple_mode:
                 val_block = (
                     f"<div style=\"font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 4px; font-family: 'Prompt', sans-serif;\">"
-                    f"คาดว่าสูงสุด 24 ชม.: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 16px;\">{p50_max:.0f}</span> µg/m³"
+                    f"คาดว่าสูงสุด 24 ชม.: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {sty['text_accent']}; font-size: 16px;\">{p50_max:.0f}</span> µg/m³"
                     f"</div>"
                     f"<div style=\"font-size: 11px; color: {pal['text_muted']}; margin-bottom: 8px; font-family: 'Prompt', sans-serif;\">"
                     f"(อาจพุ่งถึง <b style=\"font-family: 'Plus Jakarta Sans', sans-serif; color: {pal['text_secondary']};\">{u90_max:.0f}</b> µg/m³)"
@@ -1993,45 +2167,57 @@ def render_province_overview(
             else:
                 val_block = (
                     f"<div style=\"font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 4px; font-family: 'Prompt', sans-serif;\">"
-                    f"P50 สูงสุด: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 15px;\">{p50_max:.1f}</span> µg/m³"
+                    f"P50 สูงสุด: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {sty['text_accent']}; font-size: 15px;\">{p50_max:.1f}</span> µg/m³"
                     f"</div>"
                     f"<div style=\"font-size: 11px; color: {pal['text_muted']}; margin-bottom: 8px; font-family: 'Prompt', sans-serif;\">"
                     f"90% สูงสุด: <b style=\"font-family: 'Plus Jakarta Sans', sans-serif; color: {pal['text_secondary']};\">{u90_max:.1f}</b> µg/m³"
                     f"</div>"
                 )
+            risk_pill_html = (
+                f"<div style=\"margin-top: 6px; font-size: 10px; color: {badge_color}; font-weight: 800; "
+                f"background: {badge_color}18; padding: 2px 9px; border-radius: 9999px; display: inline-block; "
+                f"font-family: 'Prompt', sans-serif; border: 1px solid {badge_color}28;\">{badge_label}</div>"
+                if prio >= 1
+                else ""
+            )
         else:
             pred_max = float(row["predicted"]) if pd.notna(row["predicted"]) else 0.0
             info = pm25_level_info(pred_max)
-            border_color = info["color"]
-            badge_label, badge_color = info["label"], info["color"]
+            sty = pcd_badge_style(info["hex_color"], dark_mode=dark_mode)
+            border_color = info["hex_color"]
+            risk_pill_html = ""
             if simple_mode:
                 val_block = (
                     f"<div style=\"font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 8px; font-family: 'Prompt', sans-serif;\">"
-                    f"คาดว่าสูงสุด 24 ชม.: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 16px;\">{pred_max:.0f}</span> µg/m³"
+                    f"คาดว่าสูงสุด 24 ชม.: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {sty['text_accent']}; font-size: 16px;\">{pred_max:.0f}</span> µg/m³"
                     f"</div>"
                 )
             else:
                 val_block = (
                     f"<div style=\"font-size: 13px; color: {pal['text_body']}; font-weight: 600; margin-bottom: 8px; font-family: 'Prompt', sans-serif;\">"
-                    f"พยากรณ์สูงสุด: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {info['color']}; font-size: 15px;\">{pred_max:.1f}</span>"
+                    f"พยากรณ์สูงสุด: <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; color: {sty['text_accent']}; font-size: 15px;\">{pred_max:.1f}</span> µg/m³"
                     f"</div>"
                 )
+
+        pcd_pill_html = render_pcd_pill_html(info, dark_mode=dark_mode, include_aqi=True, font_size_px=10)
 
         with cols[i % 4]:
             st.markdown(
                 clean_html(f"""
-                <div class="premium-card" style="border-top: 4px solid {border_color}; text-align: center; margin-bottom: 12px; min-height: 215px; display: flex; flex-direction: column; justify-content: space-between; padding: 20px 16px; backdrop-filter: blur(10px); background: {pal['bg_card']};">
+                <div class="premium-card" style="border-top: 4px solid {border_color}; text-align: center; margin-bottom: 12px; min-height: 265px; display: flex; flex-direction: column; justify-content: space-between; padding: 18px 14px; backdrop-filter: blur(10px); background: {pal['bg_card']};">
                   <div>
                     <h4 style="margin: 0 0 4px; color: {pal['text_primary']}; font-size: 16px; font-weight: 750; font-family: 'Prompt', sans-serif;">📍 {prov_display}</h4>
-                    <div style="font-size: 30px; margin: 8px 0; line-height: 1;">{info["emoji"]}</div>
+                    <div style="font-size: 30px; margin: 6px 0; line-height: 1;">{info["emoji"]}</div>
                     <div style="font-size: 12px; color: {pal['text_muted']}; margin-bottom: 6px; font-family: 'Prompt', sans-serif;">
                       ปัจจุบัน: <b style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: {pal['text_secondary']};">{curr_val:.1f}</b> µg/m³
                     </div>
                     {val_block}
                   </div>
                   <div>
-                    <div style="font-size: 10px; color: {badge_color}; font-weight: 800; background: {badge_color}18; padding: 3px 10px; border-radius: 9999px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {badge_color}28;">
-                      {badge_label}
+                    <div>{pcd_pill_html}</div>
+                    {risk_pill_html}
+                    <div style="font-size: 11px; color: {pal['text_body']}; line-height: 1.35; margin-top: 6px; font-family: 'Prompt', sans-serif;">
+                      {info["advice_th"]}
                     </div>
                   </div>
                 </div>
@@ -2054,3 +2240,5 @@ def render_province_overview(
                 on_click=_select_province_callback,
                 args=callback_args,
             )
+
+    st.caption(HOURLY_AQI_DISCLAIMER_TH)

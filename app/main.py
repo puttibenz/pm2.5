@@ -18,24 +18,32 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error
 
 from components import (
     PROVINCE_COORDS,
+    append_thai_aqi_columns,
+    build_calendar_day_card_html,
     clean_html,
     format_thai_datetime,
     format_thai_short_date,
     get_plain_shap_factors_html,
     get_shap_summary_html,
     get_theme_palette,
+    pcd_badge_style,
     plot_7day_forecast,
     plot_feature_importance,
     plot_hotspot_priority_map,
     plot_shap_waterfall,
     pm25_level_info,
     render_alert_section,
+    render_pcd_pill_html,
     render_province_overview,
     render_simple_air_summary,
     risk_tier_badge,
     summarize_nearby_hotspots,
     wind_deg_to_thai,
 )
+try:
+    from app.aqi import HOURLY_AQI_DISCLAIMER_TH
+except ImportError:  # pragma: no cover
+    from aqi import HOURLY_AQI_DISCLAIMER_TH
 try:
     from app.config import get_province_display_name
 except ImportError:  # pragma: no cover
@@ -392,8 +400,8 @@ def _inject_theme_css(pal: dict, dark_mode: bool, invert_dataframe: bool) -> Non
             -webkit-overflow-scrolling: touch;
         }}
         .cal-item {{
-            min-width: 118px;
-            flex: 0 0 auto;
+            min-width: 132px;
+            flex: 1 1 0;
             scroll-snap-align: start;
             transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
         }}
@@ -626,8 +634,8 @@ def load_model_metrics() -> pd.DataFrame:
 
 
 @st.cache_data(show_spinner="📜 กำลังโหลดประวัติพยากรณ์...", ttl=1800)
-def load_predictions_history() -> pd.DataFrame:
-    path = ROOT / "predictions" / "predictions_history.csv"
+def _load_predictions_history_cached(path_str: str) -> pd.DataFrame:
+    path = Path(path_str)
     if not path.exists() or path.stat().st_size == 0:
         return pd.DataFrame()
     try:
@@ -662,6 +670,12 @@ def load_predictions_history() -> pd.DataFrame:
     ].copy()
     df["horizon_h"] = df["horizon_h"].astype(int)
     return df
+
+
+def load_predictions_history() -> pd.DataFrame:
+    override = os.environ.get("PM25_PREDICTIONS_HISTORY_PATH", "").strip()
+    path = Path(override) if override else (ROOT / "predictions" / "predictions_history.csv")
+    return _load_predictions_history_cached(str(path))
 
 
 @st.cache_data(show_spinner="🧪 กำลังโหลดผล Backtest...", ttl=3600)
@@ -1416,36 +1430,19 @@ def _render_simple_dashboard(
                 if pd.isna(row.val_main):
                     continue
                 v_main = float(row.val_main)
-                info = pm25_level_info(v_main)
-                upper_note = (
-                    f"<div style=\"font-size: 11px; color: {pal['text_muted']}; margin-bottom: 6px;\">"
-                    f"อาจถึง {float(row.val_upper):.0f}"
-                    f"</div>"
-                    if pd.notna(row.val_upper) and float(row.val_upper) > v_main + 1.0
-                    else "<div style=\"font-size: 11px; margin-bottom: 6px;\">&nbsp;</div>"
-                )
                 cal_cards.append(
-                    clean_html(f"""
-                    <div class="cal-item" style="background: {pal['bg_card']};
-                                 border: 1px solid {pal['border_card']};
-                                 border-top: 4px solid {info['color']};
-                                 text-align: center;
-                                 padding: 14px 10px;
-                                 border-radius: 16px;
-                                 box-shadow: {pal['shadow_card']};
-                                 font-family: 'Prompt', sans-serif;">
-                      <div style="font-size: 26px; margin-bottom: 6px; line-height: 1;">{info['emoji']}</div>
-                      <div style="font-size: 12px; font-weight: 700; color: {pal['text_muted']};">{format_thai_short_date(row.date, include_weekday=True)}</div>
-                      <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 20px; margin: 5px 0 2px; font-family: 'Plus Jakarta Sans', sans-serif;">~{v_main:.0f}</div>
-                      {upper_note}
-                      <div style="font-size: 10px; font-weight: 800; color: {info['color']}; background: {info['color']}18; padding: 3px 8px; border-radius: 6px; display: inline-block; border: 1px solid {info['color']}28;">
-                        {info['label']}
-                      </div>
-                    </div>
-                    """)
+                    build_calendar_day_card_html(
+                        format_thai_short_date(row.date, include_weekday=True),
+                        v_main,
+                        pal,
+                        dark_mode=dark_mode,
+                        value_prefix="~",
+                        upper_val=row.val_upper,
+                    )
                 )
             if cal_cards:
                 st.markdown(f"<div class='cal-grid'>{''.join(cal_cards)}</div>", unsafe_allow_html=True)
+                st.caption(HOURLY_AQI_DISCLAIMER_TH)
 
         st.plotly_chart(
             plot_7day_forecast(prov_data, province, now=now, dark_mode=dark_mode, simple_mode=True),
@@ -1480,18 +1477,22 @@ def _render_simple_dashboard(
                         else "-"
                         for r in daily_tbl.itertuples(index=False)
                     ]
-                    daily_tbl["ระดับคุณภาพอากาศ"] = daily_tbl["p50_max"].apply(
-                        lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}"
-                        if pd.notna(x)
-                        else "-"
-                    )
+                    daily_tbl = append_thai_aqi_columns(daily_tbl, "p50_max", "ระดับคุณภาพอากาศ")
                     daily_tbl = daily_tbl.rename(columns={
                         "p50_max": "คาดว่าสูงสุด (µg/m³)",
                         "ci90_upper_max": "อาจพุ่งได้ถึง (µg/m³)",
                     })
                     st.dataframe(
                         daily_tbl[
-                            ["วันที่", "คาดว่าสูงสุด (µg/m³)", "อาจพุ่งได้ถึง (µg/m³)", "สถานการณ์", "ระดับคุณภาพอากาศ"]
+                            [
+                                "วันที่",
+                                "คาดว่าสูงสุด (µg/m³)",
+                                "อาจพุ่งได้ถึง (µg/m³)",
+                                "สถานการณ์",
+                                "ระดับคุณภาพอากาศ",
+                                "Thai AQI (เทียบเท่ารายชั่วโมง)",
+                                "คำแนะนำสุขภาพ",
+                            ]
                         ].round(1),
                         width="stretch",
                         hide_index=True,
@@ -1501,18 +1502,26 @@ def _render_simple_dashboard(
                     daily_tbl["วันที่"] = daily_tbl["date_obj"].apply(
                         lambda d: format_thai_short_date(d, include_weekday=True)
                     )
-                    daily_tbl["ระดับคุณภาพอากาศ"] = daily_tbl["max"].apply(
-                        lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}"
-                    )
+                    daily_tbl = append_thai_aqi_columns(daily_tbl, "max", "ระดับคุณภาพอากาศ")
                     daily_tbl = daily_tbl.rename(columns={
                         "max": "คาดว่าสูงสุด (µg/m³)",
                         "mean": "ค่าเฉลี่ย (µg/m³)",
                     })
                     st.dataframe(
-                        daily_tbl[["วันที่", "คาดว่าสูงสุด (µg/m³)", "ค่าเฉลี่ย (µg/m³)", "ระดับคุณภาพอากาศ"]].round(1),
+                        daily_tbl[
+                            [
+                                "วันที่",
+                                "คาดว่าสูงสุด (µg/m³)",
+                                "ค่าเฉลี่ย (µg/m³)",
+                                "ระดับคุณภาพอากาศ",
+                                "Thai AQI (เทียบเท่ารายชั่วโมง)",
+                                "คำแนะนำสุขภาพ",
+                            ]
+                        ].round(1),
                         width="stretch",
                         hide_index=True,
                     )
+                st.caption(HOURLY_AQI_DISCLAIMER_TH)
 
     with tab_compare:
         render_province_overview(
@@ -1792,6 +1801,7 @@ else:
     )
     info_now = pm25_level_info(pm25_now)
     info_fore = pm25_level_info(pm25_pred_max)
+    sty_now = pcd_badge_style(info_now["hex_color"], dark_mode=dark_mode)
 
     diff_color = "#f87171" if (dark_mode and diff_24h > 0) else ("#ef4444" if diff_24h > 0 else ("#34d399" if dark_mode else "#10b981"))
     diff_text = f"{diff_24h:+.1f} จาก 24h ก่อน"
@@ -1799,16 +1809,19 @@ else:
     with k1:
         st.markdown(
             clean_html(f"""
-            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {info_now['color']};">
+            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {info_now['hex_color']};">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; line-height: 1.3;">PM2.5 ปัจจุบัน</span>
-                <span style="flex-shrink: 0; font-size: 20px; background: {info_now['color']}18; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_now['emoji']}</span>
+                <span style="flex-shrink: 0; font-size: 20px; background: {sty_now['tint_bg']}; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_now['emoji']}</span>
               </div>
               <div style="margin-top: 12px; white-space: nowrap;">
                 <span class="kpi-num" style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_now:.1f}</span>
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
               </div>
-              <div style="font-size: 12px; font-weight: 700; color: {diff_color}; margin-top: 10px; display: flex; align-items: center; gap: 4px; font-family: 'Prompt', sans-serif;">
+              <div style="margin-top: 8px;">
+                {render_pcd_pill_html(info_now, dark_mode=dark_mode, include_aqi=True, font_size_px=10)}
+              </div>
+              <div style="font-size: 12px; font-weight: 700; color: {diff_color}; margin-top: 8px; display: flex; align-items: center; gap: 4px; font-family: 'Prompt', sans-serif;">
                 <span>{diff_text}</span>
               </div>
             </div>
@@ -1817,6 +1830,7 @@ else:
         )
 
     with k2:
+        sty_fore = pcd_badge_style(info_fore["hex_color"], dark_mode=dark_mode)
         ci90_sub_html = (
             f"<div style=\"font-size: 11px; font-weight: 600; color: {pal['text_muted']}; margin-top: 6px; font-family: 'Prompt', sans-serif;\">"
             f"ขอบบน 90%: <b style=\"font-family: 'Plus Jakarta Sans', sans-serif; color: {pal['text_secondary']};\">{ci90_max_7d:.1f}</b> µg/m³"
@@ -1826,19 +1840,22 @@ else:
         )
         st.markdown(
             clean_html(f"""
-            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {info_fore['color']};">
+            <div class="premium-card" style="background: {pal['bg_card_solid']}; border-left: 5px solid {info_fore['hex_color']};">
               <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px;">
                 <span style="font-size: 13px; font-weight: 700; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; line-height: 1.3;">สูงสุดพยากรณ์ 7 วัน</span>
-                <span style="flex-shrink: 0; font-size: 20px; background: {info_fore['color']}18; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_fore['emoji']}</span>
+                <span style="flex-shrink: 0; font-size: 20px; background: {sty_fore['tint_bg']}; padding: 4px 8px; border-radius: 8px; line-height: 1;">{info_fore['emoji']}</span>
               </div>
               <div style="margin-top: 12px; white-space: nowrap;">
                 <span class="kpi-num" style="font-size: 28px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif; letter-spacing: -0.5px;">{pm25_pred_max:.1f}</span>
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">µg/m³</span>
               </div>
-              <div style="font-size: 11px; font-weight: 700; color: {info_fore['color']}; background: {info_fore['color']}18; padding: 2px 8px; border-radius: 6px; display: inline-block; margin-top: 8px; font-family: 'Prompt', sans-serif;">
-                {info_fore['label']}
+              <div style="margin-top: 8px;">
+                {render_pcd_pill_html(info_fore, dark_mode=dark_mode, include_aqi=True, font_size_px=10)}
               </div>
               {ci90_sub_html}
+              <div style="font-size: 11px; color: {pal['text_body']}; margin-top: 6px; line-height: 1.35; font-family: 'Prompt', sans-serif;">
+                {info_fore['advice_th']}
+              </div>
             </div>
             """),
             unsafe_allow_html=True
@@ -1935,11 +1952,7 @@ else:
                     else "-"
                     for r in daily_tbl.itertuples(index=False)
                 ]
-                daily_tbl["ระดับ"] = daily_tbl["p50_max"].apply(
-                    lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}"
-                    if pd.notna(x)
-                    else "-"
-                )
+                daily_tbl = append_thai_aqi_columns(daily_tbl, "p50_max", "ระดับ")
                 daily_tbl = daily_tbl.rename(columns={
                     "p50_max": "ค่ากลาง (P50 สูงสุด)",
                     "ci90_upper_max": "ขอบบน 90% (CI90 Upper)",
@@ -1956,6 +1969,8 @@ else:
                             "ค่าเฉลี่ย (Point)",
                             "ความเสี่ยง (CQR-ACI)",
                             "ระดับ",
+                            "Thai AQI (เทียบเท่ารายชั่วโมง)",
+                            "คำแนะนำสุขภาพ",
                         ]
                     ].round(1),
                     width="stretch",
@@ -1964,8 +1979,15 @@ else:
             else:
                 daily_tbl = daily_rows.groupby("date_obj")["predicted"].agg(["mean", "max", "min"]).reset_index()
                 daily_tbl["วันที่"] = pd.to_datetime(daily_tbl["date_obj"]).dt.strftime("%d %b %Y")
-                daily_tbl["ระดับ"] = daily_tbl["max"].apply(lambda x: f"{pm25_level_info(x)['emoji']} {pm25_level_info(x)['label']}")
-                st.dataframe(daily_tbl[["วันที่", "mean", "max", "min", "ระดับ"]].round(1), width="stretch", hide_index=True)
+                daily_tbl = append_thai_aqi_columns(daily_tbl, "max", "ระดับ")
+                st.dataframe(
+                    daily_tbl[
+                        ["วันที่", "mean", "max", "min", "ระดับ", "Thai AQI (เทียบเท่ารายชั่วโมง)", "คำแนะนำสุขภาพ"]
+                    ].round(1),
+                    width="stretch",
+                    hide_index=True,
+                )
+            st.caption(HOURLY_AQI_DISCLAIMER_TH)
 
     with tab2:
         render_alert_section(pm25_pred_max, province, pm25_trend, dark_mode=dark_mode)
@@ -1975,30 +1997,19 @@ else:
             daily_cal = fore_period.copy()
             daily_cal["date"] = daily_cal["Datetime"].dt.date
             daily_max = daily_cal.groupby("date")["predicted"].max().reset_index()
-            cal_cards = []
-            for _, row in daily_max.iterrows():
-                info = pm25_level_info(row["predicted"])
-                cal_cards.append(clean_html(f"""
-                    <div class="cal-item" style="background: {pal['bg_card']};
-                                 border: 1px solid {pal['border_card']};
-                                 border-top: 4px solid {info['color']};
-                                 text-align: center;
-                                 padding: 16px 12px;
-                                 border-radius: 16px;
-                                 box-shadow: {pal['shadow_card']};
-                                 min-width: 120px;
-                                 backdrop-filter: blur(8px);
-                                 font-family: 'Prompt', sans-serif;">
-                      <div style="font-size: 28px; margin-bottom: 8px; line-height: 1;">{info["emoji"]}</div>
-                      <div style="font-size: 11px; font-weight: 700; color: {pal['text_muted']}; text-transform: uppercase; font-family: 'Prompt', sans-serif; letter-spacing: 0.5px;">{row["date"].strftime("%d %b")}</div>
-                      <div style="font-weight: 800; color: {pal['text_primary']}; font-size: 20px; margin: 6px 0; font-family: 'Plus Jakarta Sans', sans-serif;">{row["predicted"]:.0f}</div>
-                      <div style="font-size: 10px; font-weight: 800; color: {info['color']}; background: {info['color']}18; padding: 3px 8px; border-radius: 6px; display: inline-block; font-family: 'Prompt', sans-serif; border: 1px solid {info['color']}28;">
-                        {info["label"]}
-                      </div>
-                    </div>
-                    """))
+            cal_cards = [
+                build_calendar_day_card_html(
+                    row["date"].strftime("%d %b"),
+                    float(row["predicted"]),
+                    pal,
+                    dark_mode=dark_mode,
+                    min_width_px=120,
+                )
+                for _, row in daily_max.iterrows()
+            ]
             if cal_cards:
                 st.markdown(f"<div class='cal-grid'>{''.join(cal_cards)}</div>", unsafe_allow_html=True)
+                st.caption(HOURLY_AQI_DISCLAIMER_TH)
 
     with tab3:
         col_map, col_ctrl = st.columns([3, 1])
