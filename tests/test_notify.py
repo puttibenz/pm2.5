@@ -103,8 +103,9 @@ def test_bangkok_window_excludes_actuals_and_uses_bangkok_date(
 
     assert "Chiang Mai" not in msg
     assert "Nan" not in msg
-    assert "🔴 Lampang: 88.3 µg/m³ (มีผลต่อสุขภาพ)" in msg
-    assert "🟠 Chiang Rai: 62.5 µg/m³ (เริ่มมีผลต่อสุขภาพ)" in msg
+    assert "🔴 Lampang: 88.3 µg/m³ (มีผลกระทบต่อสุขภาพ | Thai AQI 218)" in msg
+    assert "🟠 Chiang Rai: 62.5 µg/m³ (เริ่มมีผลกระทบต่อสุขภาพ | Thai AQI 167)" in msg
+    assert "เทียบเท่ารายชั่วโมง" in msg
     # Sorted descending by predicted value
     assert msg.index("Lampang") < msg.index("Chiang Rai")
     # No placeholder URL when DASHBOARD_URL is unset
@@ -369,9 +370,10 @@ def test_daily_summary_mode_and_threshold_override(
     assert summary_msg is not None
     assert "🌤️ สรุปพยากรณ์ PM2.5 ภาคเหนือ [09 Dec 2026]" in summary_msg
     assert "ไม่เกิน 50 µg/m³" in summary_msg
-    assert "🟠 Nan: 42.1 µg/m³ (เริ่มมีผลต่อสุขภาพ)" in summary_msg
-    assert "🟡 Phrae: 36.7 µg/m³ (ปานกลาง)" in summary_msg
-    assert "🟢 Chiang Mai: 23.0 µg/m³ (ดี)" in summary_msg
+    assert "🟠 Nan: 42.1 µg/m³ (เริ่มมีผลกระทบต่อสุขภาพ | Thai AQI 112)" in summary_msg
+    assert "🟡 Phrae: 36.7 µg/m³ (ปานกลาง | Thai AQI 97)" in summary_msg
+    assert "🟢 Chiang Mai: 23.0 µg/m³ (ดี | Thai AQI 45)" in summary_msg
+    assert "เทียบเท่ารายชั่วโมง" in summary_msg
     assert summary_msg.index("Nan") < summary_msg.index("Phrae") < summary_msg.index("Chiang Mai")
     assert "https://dash.example.org" in summary_msg
 
@@ -380,7 +382,7 @@ def test_daily_summary_mode_and_threshold_override(
     alert_msg = build_alert_message(data_path=data_path, now_th=now_th)
     assert alert_msg is not None
     assert "🚨 แจ้งเตือน PM2.5 ภาคเหนือ [09 Dec 2026]" in alert_msg
-    assert "🟠 Nan: 42.1 µg/m³" in alert_msg
+    assert "🟠 Nan: 42.1 µg/m³ (เริ่มมีผลกระทบต่อสุขภาพ | Thai AQI 112)" in alert_msg
     assert "Phrae" not in alert_msg
 
     # run_notify dispatches calm daily summary to Telegram when configured
@@ -519,10 +521,23 @@ def test_v3_probabilistic_five_tiers_ordering_and_display_only_prob(
 
     msg = build_alert_message(data_path=data_path, now_th=now_th)
     assert msg is not None
-    assert "🔴 [Confirmed] Chiang Mai: P50 82.4 | 90% สูงสุด 104.2 µg/m³ (โอกาส >75: 68%)" in msg
-    assert "⚠️🔴 [Watch] Chiang Rai: P50 61.0 | 90% สูงสุด 81.5 µg/m³ (โอกาส >75: 18%)" in msg
-    assert "🟠 [Confirmed] Lampang: P50 44.2 | 90% สูงสุด 59.8 µg/m³ (โอกาส >37.5: 72%)" in msg
-    assert "⚠️🟠 [Watch] Nan: P50 31.5 | 90% สูงสุด 42.1 µg/m³ (โอกาส >37.5: 24%)" in msg
+    assert (
+        "🔴 [Confirmed] Chiang Mai: P50 82.4 | 90% สูงสุด 104.2 µg/m³ "
+        "| มีผลกระทบต่อสุขภาพ (Thai AQI 210) (โอกาส >75: 68%)"
+    ) in msg
+    assert (
+        "⚠️🔴 [Watch] Chiang Rai: P50 61.0 | 90% สูงสุด 81.5 µg/m³ "
+        "| ขอบบน: มีผลกระทบต่อสุขภาพ (Thai AQI 163–209) (โอกาส >75: 18%)"
+    ) in msg
+    assert (
+        "🟠 [Confirmed] Lampang: P50 44.2 | 90% สูงสุด 59.8 µg/m³ "
+        "| เริ่มมีผลกระทบต่อสุขภาพ (Thai AQI 118) (โอกาส >37.5: 72%)"
+    ) in msg
+    assert (
+        "⚠️🟠 [Watch] Nan: P50 31.5 | 90% สูงสุด 42.1 µg/m³ "
+        "| ขอบบน: เริ่มมีผลกระทบต่อสุขภาพ (Thai AQI 76–112) (โอกาส >37.5: 24%)"
+    ) in msg
+    assert "เทียบเท่ารายชั่วโมง" in msg
     assert "Phrae" not in msg
     assert "โอกาส >75: >95%" not in msg
     assert (
@@ -578,8 +593,9 @@ def test_v3_threshold_override_calm_summary_and_cli(
     )
     assert summary_msg is not None
     assert "ไม่เกิน 37.5 µg/m³" in summary_msg
-    assert "Chiang Mai: P50 27.5 | 90% สูงสุด 34.0 µg/m³" in summary_msg
-    assert "Nan: P50 19.2 | 90% สูงสุด 25.4 µg/m³" in summary_msg
+    assert "🟡 Chiang Mai: P50 27.5 | 90% สูงสุด 34.0 µg/m³ (ปานกลาง | Thai AQI 60)" in summary_msg
+    assert "🟢 Nan: P50 19.2 | 90% สูงสุด 25.4 µg/m³ (ดี | Thai AQI 36)" in summary_msg
+    assert "เทียบเท่ารายชั่วโมง" in summary_msg
 
     # Threshold override: NOTIFY_THRESHOLD=50.0 suppresses Watch Orange below 50
     v3_mid = tmp_path / "dashboard_data_mid.csv"
@@ -613,7 +629,10 @@ def test_v3_threshold_override_calm_summary_and_cli(
     monkeypatch.setenv("NOTIFY_THRESHOLD", "50")
     override_msg = build_alert_message(data_path=v3_mid, now_th=now_th)
     assert override_msg is not None
-    assert "⚠️🟠 [Watch] Phayao: P50 45.0 | 90% สูงสุด 55.0 µg/m³" in override_msg
+    assert (
+        "⚠️🟠 [Watch] Phayao: P50 45.0 | 90% สูงสุด 55.0 µg/m³ "
+        "| ขอบบน: เริ่มมีผลกระทบต่อสุขภาพ (Thai AQI 120–147)"
+    ) in override_msg
     assert "โอกาส >37.5" not in override_msg
     assert "Lampang" not in override_msg
 
@@ -629,9 +648,9 @@ def test_air4thai_calm_level_thresholds() -> None:
     assert notify._format_calm_level(25.0) == ("🟢", "ดี")
     assert notify._format_calm_level(25.1) == ("🟡", "ปานกลาง")
     assert notify._format_calm_level(37.5) == ("🟡", "ปานกลาง")
-    assert notify._format_calm_level(37.6) == ("🟠", "เริ่มมีผลต่อสุขภาพ")
-    assert notify._format_calm_level(75.0) == ("🟠", "เริ่มมีผลต่อสุขภาพ")
-    assert notify._format_calm_level(75.1) == ("🔴", "มีผลต่อสุขภาพ")
+    assert notify._format_calm_level(37.6) == ("🟠", "เริ่มมีผลกระทบต่อสุขภาพ")
+    assert notify._format_calm_level(75.0) == ("🟠", "เริ่มมีผลกระทบต่อสุขภาพ")
+    assert notify._format_calm_level(75.1) == ("🔴", "มีผลกระทบต่อสุขภาพ")
 
 
 def test_send_line_messaging_retry_503_and_token_redaction(
@@ -782,4 +801,52 @@ def test_run_notify_missing_corrupt_and_strict_freshness(
         is False
     )
 
+
+def test_orange_exceedance_enriches_telegram_and_line_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_path = tmp_path / "dashboard_data_orange.csv"
+    now_th = pd.Timestamp("2026-03-15 07:00:00")
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-03-15 12:00:00",
+                "Province": "Chiang Rai",
+                "PM25": float("nan"),
+                "predicted": 40.0,
+                "is_predicted": True,
+                "pm25_p50": 37.6,
+                "ci90_upper": 49.5,
+                "prob_gt_37_5": 0.55,
+                "prob_gt_75_0": 0.05,
+            }
+        ],
+    )
+
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tg_tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "tg_chat")
+    monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "line_tok")
+    monkeypatch.setenv("LINE_TO_ID", "U_LINE")
+    monkeypatch.delenv("DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("NOTIFY_THRESHOLD", raising=False)
+
+    sent_payloads: list[dict] = []
+
+    def fake_post(url: str, **kwargs):
+        sent_payloads.append({"url": url, "json": kwargs.get("json")})
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post)
+    assert run_notify(data_path=data_path, now_th=now_th) is True
+    assert len(sent_payloads) == 2
+
+    tg_text = sent_payloads[0]["json"]["text"]
+    line_text = sent_payloads[1]["json"]["messages"][0]["text"]
+    for payload_text in (tg_text, line_text):
+        assert "🟠 [Confirmed] Chiang Rai" in payload_text
+        assert "เริ่มมีผลกระทบต่อสุขภาพ (Thai AQI 101)" in payload_text
+        assert "เทียบเท่ารายชั่วโมง" in payload_text
 

@@ -23,6 +23,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
+    from app.aqi import HOURLY_AQI_DISCLAIMER_TH, classify_pm25
     from app.config import (
         NOTIFY_THRESHOLD_DANGER,
         NOTIFY_THRESHOLD_HIGH,
@@ -30,6 +31,7 @@ try:
         TIMEZONE,
     )
 except ImportError:  # pragma: no cover
+    from aqi import HOURLY_AQI_DISCLAIMER_TH, classify_pm25
     from config import (
         NOTIFY_THRESHOLD_DANGER,
         NOTIFY_THRESHOLD_HIGH,
@@ -252,16 +254,26 @@ def send_line_messaging(
 
 
 def _format_calm_level(val: float) -> tuple[str, str]:
-    """Return official Thailand PCD Air4Thai PM2.5 emoji and label."""
-    if val <= 15.0:
-        return "🔵", "ดีมาก"
-    if val <= 25.0:
-        return "🟢", "ดี"
-    if val <= 37.5:
-        return "🟡", "ปานกลาง"
-    if val <= 75.0:
-        return "🟠", "เริ่มมีผลต่อสุขภาพ"
-    return "🔴", "มีผลต่อสุขภาพ"
+    """Return official Thai PCD 2023 emoji and level label for a PM2.5 value."""
+    info = classify_pm25(val)
+    return info["emoji"], info["level_th"]
+
+
+def _format_pcd_aqi_summary(val: float) -> tuple[str, str]:
+    """Return (emoji, '<level_th> | Thai AQI <N>') for summary lines."""
+    info = classify_pm25(val)
+    aqi_txt = str(info["thai_aqi"]) if info["thai_aqi"] is not None else "-"
+    return info["emoji"], f"{info['level_th']} | Thai AQI {aqi_txt}"
+
+
+def _append_message_footer(lines: list[str], resolved_url: str) -> str:
+    """Append hourly-equivalent Thai AQI disclaimer and optional dashboard link."""
+    lines.append("")
+    lines.append(HOURLY_AQI_DISCLAIMER_TH)
+    if resolved_url:
+        lines.append("")
+        lines.append(f"ดูรายละเอียด:\n{resolved_url}")
+    return "\n".join(lines)
 
 
 def _resolve_threshold(
@@ -402,14 +414,11 @@ def _build_probabilistic_alert_message(
             province = row["Province"]
             p50_val = float(row["p50_max"])
             u90_val = float(row["ci90_upper_max"])
-            emoji, label = _format_calm_level(p50_val)
+            emoji, pcd_summary = _format_pcd_aqi_summary(p50_val)
             lines.append(
-                f"{emoji} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³ ({label})"
+                f"{emoji} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³ ({pcd_summary})"
             )
-        if resolved_url:
-            lines.append("")
-            lines.append(f"ดูรายละเอียด:\n{resolved_url}")
-        return "\n".join(lines)
+        return _append_message_footer(lines, resolved_url)
 
     tier_prefixes = {
         "CONFIRMED_RED": "🔴 [Confirmed]",
@@ -429,6 +438,21 @@ def _build_probabilistic_alert_message(
         tier = str(row["tier"])
         prefix = tier_prefixes[tier]
 
+        p50_info = classify_pm25(p50_val)
+        u90_info = classify_pm25(u90_val)
+        p50_aqi = p50_info["thai_aqi"]
+        u90_aqi = u90_info["thai_aqi"]
+
+        if tier.startswith("WATCH_"):
+            if p50_aqi is not None and u90_aqi is not None and p50_aqi != u90_aqi:
+                aqi_range = f"Thai AQI {p50_aqi}–{u90_aqi}"
+            else:
+                aqi_range = f"Thai AQI {u90_aqi if u90_aqi is not None else '-'}"
+            pcd_note = f" | ขอบบน: {u90_info['level_th']} ({aqi_range})"
+        else:
+            aqi_txt = str(p50_aqi) if p50_aqi is not None else "-"
+            pcd_note = f" | {p50_info['level_th']} (Thai AQI {aqi_txt})"
+
         prob_note = ""
         if tier in ("CONFIRMED_RED", "WATCH_RED") and math.isclose(eff_red, 75.0):
             p75_txt = format_prob_display(row.get("prob_75_0"))
@@ -440,13 +464,10 @@ def _build_probabilistic_alert_message(
                 prob_note = f" (โอกาส >37.5: {p37_txt})"
 
         lines.append(
-            f"{prefix} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³{prob_note}"
+            f"{prefix} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³{pcd_note}{prob_note}"
         )
 
-    if resolved_url:
-        lines.append("")
-        lines.append(f"ดูรายละเอียด:\n{resolved_url}")
-    return "\n".join(lines)
+    return _append_message_footer(lines, resolved_url)
 
 
 def _evaluate_alert_message(
@@ -559,12 +580,9 @@ def _evaluate_alert_message(
         for _, row in ranking.iterrows():
             province = row["Province"]
             val = float(row["predicted"])
-            emoji, label = _format_calm_level(val)
-            lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({label})")
-        if resolved_url:
-            lines.append("")
-            lines.append(f"ดูรายละเอียด:\n{resolved_url}")
-        return "\n".join(lines), "ok"
+            emoji, pcd_summary = _format_pcd_aqi_summary(val)
+            lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({pcd_summary})")
+        return _append_message_footer(lines, resolved_url), "ok"
 
     lines = [
         f"🚨 แจ้งเตือน PM2.5 ภาคเหนือ [{today_str}]",
@@ -575,19 +593,10 @@ def _evaluate_alert_message(
     for _, row in alerts.iterrows():
         province = row["Province"]
         val = float(row["predicted"])
-        emoji = "🔴" if val > NOTIFY_THRESHOLD_DANGER else "🟠"
-        label = (
-            "มีผลต่อสุขภาพ"
-            if val > NOTIFY_THRESHOLD_DANGER
-            else "เริ่มมีผลต่อสุขภาพ"
-        )
-        lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({label})")
+        emoji, pcd_summary = _format_pcd_aqi_summary(val)
+        lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({pcd_summary})")
 
-    if resolved_url:
-        lines.append("")
-        lines.append(f"ดูรายละเอียด:\n{resolved_url}")
-
-    return "\n".join(lines), "ok"
+    return _append_message_footer(lines, resolved_url), "ok"
 
 
 def build_alert_message(
