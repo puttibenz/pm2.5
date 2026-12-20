@@ -247,9 +247,17 @@ def _normalize_horizon_buckets(raw_buckets: Any) -> list[tuple[str, int, int]]:
     return out
 
 
-def load_model_bundle(artifacts_dir: Path | str | None = None) -> dict[str, Any]:
+def load_model_bundle(
+    artifacts_dir: Path | str | None = None,
+    *,
+    load_quantiles: bool = True,
+) -> dict[str, Any]:
     """
     Load model bundle from ``artifacts/model_manifest.json`` (or fallback to single ``xgb_pm25.json``).
+
+    Set ``load_quantiles=False`` when the caller (e.g., Streamlit dashboard) only needs
+    point models, manifest metadata, and calibration JSON without deserializing the 5
+    multi-quantile `.ubj` boosters.
 
     Returns ``{model_type, models, horizon_buckets, feature_list, manifest, quantiles,
     quantile_models, calibration}``.
@@ -277,9 +285,10 @@ def load_model_bundle(artifacts_dir: Path | str | None = None) -> dict[str, Any]
 
         quantiles: list[float] = [float(q) for q in manifest.get("quantiles", [])]
         quantile_models: dict[str, XGBRegressor] = {}
-        for key, raw_q_path in manifest.get("quantile_models", {}).items():
-            resolved_q_path = _resolve_bundle_path(raw_q_path, base_dir)
-            quantile_models[str(key)] = load_native_model(resolved_q_path)
+        if load_quantiles:
+            for key, raw_q_path in manifest.get("quantile_models", {}).items():
+                resolved_q_path = _resolve_bundle_path(raw_q_path, base_dir)
+                quantile_models[str(key)] = load_native_model(resolved_q_path)
 
         calibration: dict[str, Any] | None = None
         raw_cal_path = manifest.get("calibration_path")

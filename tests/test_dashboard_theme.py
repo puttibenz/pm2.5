@@ -479,6 +479,35 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert "XGBoost Multi-Horizon (59 features)" in captions_text
     assert "69 features" not in captions_text
 
+    # Switch province via sidebar in Expert Mode & Dark Mode (while on Overview tab)
+    at.selectbox("province_selector").set_value("Chiang Mai").run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["dark_mode"] is True
+    assert at.session_state["expert_mode"] is True
+
+    # Click province overview button in Expert Mode -> updates province & switches to 7-day Forecast tab
+    assert at.session_state["expert_active_tab"] == app_main.EXPERT_TAB_OVERVIEW
+    at.button("btn_Phrae").click().run()
+    assert not at.exception
+    assert not at.error
+    assert at.session_state["selected_province"] == "Phrae"
+    assert at.session_state["province_selector"] == "Phrae"
+    assert at.session_state["expert_active_tab"] == app_main.EXPERT_TAB_FORECAST
+    assert "จ.แพร่ (Phrae)" in "\n".join(m.value for m in at.markdown)
+
+    # Navigate across lazy Expert Tabs (Alert, Map, SHAP, Performance)
+    for tab_lbl in (
+        app_main.EXPERT_TAB_ALERT,
+        app_main.EXPERT_TAB_MAP,
+        app_main.EXPERT_TAB_SHAP,
+        app_main.EXPERT_TAB_PERF,
+    ):
+        at.session_state["expert_active_tab"] = tab_lbl
+        at.run()
+        assert not at.exception
+        assert not at.error
+
     # Verify Tab 5 renders only the promoted Phase 2 model vs baselines (no old Phase 1 clutter)
     bt_tables = [d.value for d in at.dataframe if "Method" in d.value.columns]
     assert len(bt_tables) == 1
@@ -496,23 +525,6 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert len(prob_bt_tables[0]) == 5
     assert any("Adaptive Conformal Inference" in e.label for e in at.expander)
 
-    # Switch province via sidebar in Expert Mode & Dark Mode
-    at.selectbox("province_selector").set_value("Chiang Mai").run()
-    assert not at.exception
-    assert not at.error
-    assert at.session_state["dark_mode"] is True
-    assert at.session_state["expert_mode"] is True
-
-    # Click province overview button in Expert Mode -> updates province & switches to 7-day Forecast tab
-    assert at.session_state["expert_active_tab"] == app_main.EXPERT_TAB_OVERVIEW
-    at.button("btn_Phrae").click().run()
-    assert not at.exception
-    assert not at.error
-    assert at.session_state["selected_province"] == "Phrae"
-    assert at.session_state["province_selector"] == "Phrae"
-    assert at.session_state["expert_active_tab"] == app_main.EXPERT_TAB_FORECAST
-    assert "จ.แพร่ (Phrae)" in "\n".join(m.value for m in at.markdown)
-
     # Toggle Expert Mode back OFF and verify Simple Mode (including Tab 3 wind key) recovers cleanly
     expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
     expert_toggles[0].set_value(False).run()
@@ -520,6 +532,12 @@ def test_streamlit_apptest_renders_light_and_dark_mode_without_errors() -> None:
     assert not at.error
     assert at.session_state["expert_mode"] is False
     assert "simple_fire_wind_deg" in at.session_state
+
+    # Open Simple Mode Fire Map tab and verify clean render
+    at.session_state["simple_active_tab"] = app_main.SIMPLE_TAB_FIRE
+    at.run()
+    assert not at.exception
+    assert not at.error
 
 
 def test_plot_7day_forecast_probabilistic_fan_chart_light_and_dark() -> None:
@@ -855,13 +873,39 @@ def test_streamlit_apptest_v3_probabilistic_views(
     assert "Watch Red" in markdown_html
     assert "Watch Orange" in markdown_html
 
+    # Open Expert Tab 1 (Forecast) and verify exceedance probability columns
+    at.session_state["expert_active_tab"] = app_main.EXPERT_TAB_FORECAST
+    at.run()
+    assert not at.exception
+    assert not at.error
     tab1_tables = [
         d.value for d in at.dataframe
-        if {"ค่ากลาง (P50 สูงสุด)", "ขอบบน 90% (CI90 Upper)", "ความเสี่ยง (CQR-ACI)"}.issubset(d.value.columns)
+        if {
+            "ค่ากลาง (P50 สูงสุด)",
+            "ขอบบน 90% (CI90 Upper)",
+            "ความเสี่ยง (CQR-ACI)",
+            "โอกาส >37.5 (%)",
+            "โอกาส >75.0 (%)",
+        }.issubset(d.value.columns)
     ]
     assert len(tab1_tables) == 1
     assert len(tab1_tables[0]) >= 3
 
+    # Open Expert Tab 2 (Alert) and verify CQR-ACI Two-Tier Risk + display-only exceedance probs
+    at.session_state["expert_active_tab"] = app_main.EXPERT_TAB_ALERT
+    at.run()
+    assert not at.exception
+    assert not at.error
+    tab2_html = "\n".join(m.value for m in at.markdown)
+    assert "CQR-ACI:" in tab2_html
+    assert "P(PM2.5 &gt; 37.5):" in tab2_html
+    assert "CI90 ถึง" in tab2_html
+
+    # Open Expert Tab 5 (Model Performance) and verify live calibration KPIs & backtest table
+    at.session_state["expert_active_tab"] = app_main.EXPERT_TAB_PERF
+    at.run()
+    assert not at.exception
+    assert not at.error
     metrics_by_label = {m.label: m.value for m in at.metric}
     assert metrics_by_label["PICP 90% (24h)"] == "91.5%"
     assert metrics_by_label["PICP 50% (24h)"] == "52.5%"

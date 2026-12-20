@@ -1,14 +1,19 @@
 """Reusable UI components for PM2.5 Early Warning Dashboard."""
 
-from pathlib import Path
+from __future__ import annotations
+
+import functools
+import json
 import sys
-import textwrap
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import shapely
 import streamlit as st
+from shapely.geometry import Polygon, shape
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -16,57 +21,59 @@ if str(REPO_ROOT) not in sys.path:
 
 try:
     from app.config import (
-        IS_HAZE_MONTHS,
-        MODEL_HAZE_MONTHS,
+        GEOJSON_PATH_REL,
         PROVINCE_COORDS,
-        PROVINCE_LABELS,
-        PROVINCE_MEAN_MAP,
-        PROVINCE_NAMES_TH,
+        TIMEZONE,
         get_province_display_name,
     )
 except ImportError:
     from config import (
-        IS_HAZE_MONTHS,
-        MODEL_HAZE_MONTHS,
+        GEOJSON_PATH_REL,
         PROVINCE_COORDS,
-        PROVINCE_LABELS,
-        PROVINCE_MEAN_MAP,
-        PROVINCE_NAMES_TH,
+        TIMEZONE,
         get_province_display_name,
     )
 
 from src.preprocessing.build_features import (
     HORIZON_BUCKETS,
-    build_features_batch,
     get_horizon_bucket,
 )
 
 try:
-    from app.notify import classify_risk_tier
+    from app.notify import classify_risk_tier, format_prob_display
 except ImportError:  # pragma: no cover
-    from notify import classify_risk_tier
+    from notify import classify_risk_tier, format_prob_display
 
 
-def risk_tier_badge(tier_code: str, simple_mode: bool = False) -> tuple[str, str]:
-    """Return human-readable Thai/English risk badge label and accent color for a risk tier."""
+def risk_tier_badge(
+    tier_code: str,
+    simple_mode: bool = False,
+    dark_mode: bool = False,
+) -> tuple[str, str]:
+    """Return human-readable Thai/English risk badge label and WCAG AA accent color."""
+    if dark_mode:
+        c_red, c_orange, c_amber, c_green = "#f87171", "#fb923c", "#fbbf24", "#34d399"
+    else:
+        c_red, c_orange, c_amber, c_green = "#b91c1c", "#c2410c", "#b45309", "#047857"
+
     if simple_mode:
         badges = {
-            "CONFIRMED_RED": ("🔴 เตือนภัยฝุ่นสูงมาก", "#ef4444"),
-            "WATCH_RED": ("⚠️ เฝ้าระวังฝุ่นพุ่งสูง", "#ef4444"),
-            "CONFIRMED_ORANGE": ("🟠 เริ่มมีผลต่อสุขภาพ", "#f97316"),
-            "WATCH_ORANGE": ("⚠️ เฝ้าระวังฝุ่นเกินเกณฑ์", "#d97706"),
-            "NORMAL": ("✅ อากาศอยู่ในเกณฑ์ปกติ", "#10b981"),
+            "CONFIRMED_RED": ("🔴 เตือนภัยฝุ่นสูงมาก", c_red),
+            "WATCH_RED": ("⚠️ เฝ้าระวังฝุ่นพุ่งสูง", c_red),
+            "CONFIRMED_ORANGE": ("🟠 เริ่มมีผลต่อสุขภาพ", c_orange),
+            "WATCH_ORANGE": ("⚠️ เฝ้าระวังฝุ่นเกินเกณฑ์", c_amber),
+            "NORMAL": ("✅ อากาศอยู่ในเกณฑ์ปกติ", c_green),
         }
-        return badges.get(str(tier_code), ("✅ อากาศอยู่ในเกณฑ์ปกติ", "#10b981"))
+        return badges.get(str(tier_code), ("✅ อากาศอยู่ในเกณฑ์ปกติ", c_green))
 
     badges = {
-        "CONFIRMED_RED": ("🔴 Confirmed Red", "#ef4444"),
-        "WATCH_RED": ("⚠️🔴 Watch Red", "#ef4444"),
-        "CONFIRMED_ORANGE": ("🟠 Confirmed Orange", "#ff9100"),
-        "WATCH_ORANGE": ("⚠️🟠 Watch Orange", "#f59e0b"),
-        "NORMAL": ("✅ ปกติ", "#10b981"),
+        "CONFIRMED_RED": ("🔴 Confirmed Red", c_red),
+        "WATCH_RED": ("⚠️🔴 Watch Red", c_red),
+        "CONFIRMED_ORANGE": ("🟠 Confirmed Orange", c_orange),
+        "WATCH_ORANGE": ("⚠️🟠 Watch Orange", c_amber),
+        "NORMAL": ("✅ ปกติ", c_green),
     }
-    return badges.get(str(tier_code), ("✅ ปกติ", "#10b981"))
+    return badges.get(str(tier_code), ("✅ ปกติ", c_green))
 
 
 def clean_html(html_str: str) -> str:
@@ -76,13 +83,21 @@ def clean_html(html_str: str) -> str:
 
 # ─── Constants ────────────────────────────────────────────────────────────────
 # Official Thailand PCD Air4Thai PM2.5 standards (µg/m³)
+# Light-mode colors meet WCAG AA (>= 4.5:1 on white); dark-mode colors preserve bright contrast on slate.
 LEVELS = [
-    (15.0,        "ดีมาก",              "#0ea5e9", "🔵", "อากาศดีมาก เหมาะกับทุกกิจกรรมกลางแจ้ง"),
-    (25.0,        "ดี",                 "#10b981", "🟢", "อากาศดี ทำกิจกรรมกลางแจ้งได้ตามปกติ"),
-    (37.5,        "ปานกลาง",            "#d97706", "🟡", "ทำกิจกรรมได้ปกติ กลุ่มเสี่ยงควรสังเกตอาการ"),
-    (75.0,        "เริ่มมีผลต่อสุขภาพ", "#f97316", "🟠", "ลดกิจกรรมกลางแจ้งหนัก และสวมหน้ากากป้องกันฝุ่น"),
-    (float("inf"),"มีผลต่อสุขภาพ",      "#ef4444", "🔴", "งดกิจกรรมกลางแจ้ง สวมหน้ากาก N95 และอยู่ในห้องปิด"),
+    (15.0,        "ดีมาก",              "#0369a1", "🔵", "อากาศดีมาก เหมาะกับทุกกิจกรรมกลางแจ้ง"),
+    (25.0,        "ดี",                 "#047857", "🟢", "อากาศดี ทำกิจกรรมกลางแจ้งได้ตามปกติ"),
+    (37.5,        "ปานกลาง",            "#b45309", "🟡", "ทำกิจกรรมได้ปกติ กลุ่มเสี่ยงควรสังเกตอาการ"),
+    (75.0,        "เริ่มมีผลต่อสุขภาพ", "#c2410c", "🟠", "ลดกิจกรรมกลางแจ้งหนัก และสวมหน้ากากป้องกันฝุ่น"),
+    (float("inf"),"มีผลต่อสุขภาพ",      "#b91c1c", "🔴", "งดกิจกรรมกลางแจ้ง สวมหน้ากาก N95 และอยู่ในห้องปิด"),
 ]
+_LEVEL_DARK_COLORS = {
+    "ดีมาก": "#38bdf8",
+    "ดี": "#34d399",
+    "ปานกลาง": "#fbbf24",
+    "เริ่มมีผลต่อสุขภาพ": "#fb923c",
+    "มีผลต่อสุขภาพ": "#f87171",
+}
 
 FEATURE_DISPLAY_NAMES = {
     # ── Direct Multi-Horizon (59 DIRECT_FEATURES) ────────────────────────────
@@ -202,23 +217,29 @@ FEATURE_DISPLAY_NAMES = {
 
 # ─── Utility ──────────────────────────────────────────────────────────────────
 
-def pm25_level_info(value: float) -> dict:
-    """Return AQI level metadata dict for a given PM2.5 value."""
+def pm25_level_info(value: float, dark_mode: bool = False) -> dict:
+    """Return AQI level metadata dict for a given PM2.5 value (NaN-safe, WCAG AA Light Mode)."""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        val = float("nan")
+    if not np.isfinite(val):
+        return dict(
+            label="ไม่มีข้อมูล",
+            color="#94a3b8" if dark_mode else "#475569",
+            emoji="⚪",
+            advice="อยู่ระหว่างรอข้อมูลตรวจวัดล่าสุด",
+        )
     for threshold, label, color, emoji, advice in LEVELS:
-        if value <= threshold:
-            return dict(label=label, color=color, emoji=emoji, advice=advice)
+        if val <= threshold:
+            resolved_color = _LEVEL_DARK_COLORS.get(label, color) if dark_mode else color
+            return dict(label=label, color=resolved_color, emoji=emoji, advice=advice)
     return dict(
         label="มีผลต่อสุขภาพ",
-        color="#ef4444",
+        color="#f87171" if dark_mode else "#b91c1c",
         emoji="🔴",
         advice="งดกิจกรรมกลางแจ้ง สวมหน้ากาก N95 และอยู่ในห้องปิด",
     )
-
-
-def pm25_level_indicator(pm25_value):
-    """Backward-compatible wrapper."""
-    info = pm25_level_info(pm25_value)
-    return info["label"], info["emoji"]
 
 
 _THAI_MONTHS_SHORT = {
@@ -284,7 +305,7 @@ def wind_deg_to_thai(deg: float | None) -> tuple[str, str]:
     return _WIND_COMPASS_BINS[idx]
 
 
-def get_daily_action_cards(pm25_val: float) -> list[dict]:
+def get_daily_action_cards(pm25_val: float, dark_mode: bool = False) -> list[dict]:
     """Return 4 everyday citizen health action cards aligned to Air4Thai PM2.5 thresholds."""
     try:
         val = float(pm25_val)
@@ -294,7 +315,7 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
         val = 0.0
 
     if val <= 15.0:
-        color = "#0ea5e9"
+        color = "#38bdf8" if dark_mode else "#0369a1"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "ไม่ต้องสวม", "summary": "อากาศสะอาด หายใจได้สะดวกโดยไม่ต้องสวมหน้ากาก", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ทำได้เต็มที่", "summary": "ออกกำลังกายและทำกิจกรรมกลางแจ้งได้ตามปกติ", "color": color},
@@ -302,7 +323,7 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "เปิดรับลม", "summary": "เปิดประตูหน้าต่างรับลมและระบายอากาศได้เต็มที่", "color": color},
         ]
     if val <= 25.0:
-        color = "#10b981"
+        color = "#34d399" if dark_mode else "#047857"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "พกเผื่อไว้", "summary": "ไม่ต้องสวมตลอดเวลา กลุ่มเสี่ยงพกติดตัวเผื่อจุดที่ฝุ่นหนา", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ทำได้ปกติ", "summary": "ออกกำลังกายกลางแจ้งได้ตามปกติ", "color": color},
@@ -310,7 +331,7 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "ระบายอากาศ", "summary": "เปิดหน้าต่างระบายอากาศได้ตามปกติ", "color": color},
         ]
     if val <= 37.5:
-        color = "#d97706"
+        color = "#fbbf24" if dark_mode else "#b45309"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "แนะนำกลุ่มเสี่ยง", "summary": "กลุ่มเสี่ยงควรสวมหน้ากากอนามัยหรือ N95 เมื่ออยู่นอกบ้านนาน", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ลดหนักเกินไป", "summary": "คนทั่วไปทำได้ปกติ แต่ควรลดการออกกำลังกายหนักต่อเนื่อง", "color": color},
@@ -318,14 +339,14 @@ def get_daily_action_cards(pm25_val: float) -> list[dict]:
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "ปิดช่วงเช้า-ค่ำ", "summary": "ปิดหน้าต่างช่วงที่ฝุ่นสะสมสูงตอนเช้าตรู่และหัวค่ำ", "color": color},
         ]
     if val <= 75.0:
-        color = "#f97316"
+        color = "#fb923c" if dark_mode else "#c2410c"
         return [
             {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "สวม N95", "summary": "สวมหน้ากาก N95 หรือหน้ากากกันฝุ่น PM2.5 ทุกครั้งที่ออกนอกบ้าน", "color": color},
             {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "ลดเวลา", "summary": "ลดระยะเวลาและงดออกกำลังกายหนักกลางแจ้ง", "color": color},
             {"icon": "👶", "title": "กลุ่มเสี่ยง (เด็ก/ผู้สูงอายุ)", "badge": "อยู่ในอาคาร", "summary": "เด็กเล็ก ผู้สูงอายุ และผู้ป่วยควรหลีกเลี่ยงการออกนอกบ้าน", "color": color},
             {"icon": "🏠", "title": "การจัดการในบ้าน", "badge": "ปิดหน้าต่าง", "summary": "ปิดประตูหน้าต่างและเปิดเครื่องฟอกอากาศช่วยลดฝุ่น", "color": color},
         ]
-    color = "#ef4444"
+    color = "#f87171" if dark_mode else "#b91c1c"
     return [
         {"icon": "😷", "title": "หน้ากากป้องกัน", "badge": "ต้องสวม N95", "summary": "สวมหน้ากาก N95 ให้กระชับใบหน้าตลอดเวลาเมื่ออยู่นอกอาคาร", "color": color},
         {"icon": "🏃", "title": "กิจกรรมกลางแจ้ง", "badge": "งดกลางแจ้ง", "summary": "งดออกกำลังกายและกิจกรรมกลางแจ้งทุกประเภท", "color": color},
@@ -459,48 +480,6 @@ def get_theme_palette(dark_mode: bool = False) -> dict:
     }
 
 
-# ─── Feature Engineering ──────────────────────────────────────────────────────
-
-def build_province_features(
-    df: pd.DataFrame,
-    province: str,
-    province_target_enc: dict | None = None,
-) -> pd.DataFrame:
-    """
-    Reconstruct the legacy 69-feature recursive matrix for a single province.
-
-    Used only when falling back to a single recursive model; delegates to
-    `src.preprocessing.build_features.build_features_batch` so feature rules
-    (`temp_x_humidity = temp * rh / 100`, `day/365`, `MODEL_HAZE_MONTHS=[3,4]`,
-    `ddof=1`) stay aligned with training.
-    """
-    if df is None or df.empty:
-        return pd.DataFrame() if df is None else df.copy()
-
-    d = df.copy()
-    if "Province" in d.columns:
-        d = d[d["Province"] == province].copy()
-        if d.empty:
-            return d
-    else:
-        d["Province"] = province
-
-    mean_map = dict(PROVINCE_MEAN_MAP)
-    if province_target_enc:
-        mean_map.update(province_target_enc)
-    if province not in mean_map:
-        mean_map[province] = float(d["PM25"].mean()) if "PM25" in d.columns and d["PM25"].notna().any() else 0.0
-
-    featured = build_features_batch(
-        d,
-        province_mean_map=mean_map,
-        province_labels=PROVINCE_LABELS,
-    )
-    if "pm25_lag_72h" in featured.columns and featured["pm25_lag_72h"].notna().any():
-        featured = featured.dropna(subset=["pm25_lag_72h"])
-    return featured.reset_index(drop=True)
-
-
 # ─── Section 1: 7-Day Forecast ──────────────────────────────────────────────
 
 def plot_7day_forecast(
@@ -513,19 +492,24 @@ def plot_7day_forecast(
     """
     7-Day Forecast Chart:
       - Calibrated 50% / 90% linear CQR-ACI fan bands centered on pm25_p50 (with legacy ±15% fallback)
-      - Clean annotations and 'Now' indicator
+      - Clean annotations and 'Now' indicator (Asia/Bangkok time)
       - Danger threshold zones and grid
       - Theme-aware colors for light & dark mode (plus citizen-friendly Thai copy when simple_mode=True)
     """
     pal = get_theme_palette(dark_mode)
     if now is None:
-        now = pd.Timestamp.now().floor('h')
-        
+        now = pd.Timestamp.now(tz=TIMEZONE).tz_localize(None).floor("h")
+
     d = prov_data.sort_values("Datetime").tail(14 * 24).copy()
-    if pd.api.types.is_bool_dtype(d["is_predicted"]):
-        is_pred_mask = d["is_predicted"].fillna(False)
+    if "is_predicted" in d.columns:
+        if pd.api.types.is_bool_dtype(d["is_predicted"]):
+            is_pred_mask = d["is_predicted"].fillna(False)
+        else:
+            is_pred_mask = d["is_predicted"].astype(str).str.strip().str.lower().isin({"true", "1", "1.0"})
+    elif "PM25" in d.columns:
+        is_pred_mask = pd.to_numeric(d["PM25"], errors="coerce").isna()
     else:
-        is_pred_mask = d["is_predicted"].astype(str).str.strip().str.lower().eq("true")
+        is_pred_mask = pd.Series(True, index=d.index)
 
     hist = d[~is_pred_mask].copy()
     fore_only = d[is_pred_mask].copy()
@@ -555,11 +539,24 @@ def plot_7day_forecast(
         else:
             fore = pd.concat([hist.iloc[[-1]], fore], ignore_index=True)
 
+    # Compute NaN-safe y_max from the plotted 14-day slice d (not full prov_data) so danger zone & ceiling adapt cleanly
+    actual_vals = pd.to_numeric(d["PM25"], errors="coerce").dropna() if "PM25" in d.columns else pd.Series(dtype=float)
+    actual_max = float(actual_vals.max()) if not actual_vals.empty else 0.0
+    if has_prob and not fore_only.empty:
+        fore_max = float(fore_only["ci90_upper"].max()) * 1.08
+    elif not fore.empty and "predicted" in fore.columns:
+        pred_vals = pd.to_numeric(fore["predicted"], errors="coerce").dropna()
+        fore_max = float(pred_vals.max()) * 1.1 if not pred_vals.empty else 0.0
+    else:
+        fore_max = 0.0
+    y_max = max(150.0, actual_max * 1.1, fore_max)
+    danger_y1 = max(500.0, y_max * 1.1)
+
     fig = go.Figure()
 
     # 1. Subtle Background Zones for Danger Levels
     fig.add_hrect(y0=37.5, y1=75, fillcolor=pal["zone_warn"], line_width=0, layer="below")
-    fig.add_hrect(y0=75, y1=500, fillcolor=pal["zone_danger"], line_width=0, layer="below")
+    fig.add_hrect(y0=75, y1=danger_y1, fillcolor=pal["zone_danger"], line_width=0, layer="below")
 
     actual_trace_name = "ค่าฝุ่นที่ผ่านมา" if simple_mode else "อดีต (Actual)"
 
@@ -588,11 +585,11 @@ def plot_7day_forecast(
             name="ช่วงที่มีโอกาสเกิดมาก" if simple_mode else "ช่วงความเชื่อมั่น 50%",
         ))
 
-        # 4. Historical Actual (Smooth Line - Accent Blue)
+        # 4. Historical Actual (Linear segments prevent negative spline overshoot)
         fig.add_trace(go.Scatter(
             x=hist["Datetime"], y=hist["PM25"],
             name=actual_trace_name,
-            line=dict(color=pal["actual_line"], width=3, shape="spline", smoothing=0.8),
+            line=dict(color=pal["actual_line"], width=3, shape="linear"),
             mode="lines",
             hovertemplate=(
                 "<b>%{x|%d %b %H:%M}</b><br>ค่าฝุ่นที่วัดได้: %{y:.1f} µg/m³<extra></extra>"
@@ -669,11 +666,11 @@ def plot_7day_forecast(
             opacity=0.95,
         )
     else:
-        # 2. Historical Actual (Smooth Line - Accent Blue)
+        # 2. Historical Actual (Linear segments prevent negative spline overshoot)
         fig.add_trace(go.Scatter(
             x=hist["Datetime"], y=hist["PM25"],
             name=actual_trace_name,
-            line=dict(color=pal["actual_line"], width=3, shape='spline', smoothing=0.8),
+            line=dict(color=pal["actual_line"], width=3, shape="linear"),
             mode="lines",
             hovertemplate=(
                 "<b>%{x|%d %b %H:%M}</b><br>ค่าฝุ่นที่วัดได้: %{y:.1f} µg/m³<extra></extra>"
@@ -682,27 +679,28 @@ def plot_7day_forecast(
             )
         ))
 
-        if not fore.empty:
-            # 3. Legacy Confidence Band (Smooth and highly transparent)
-            upper = fore["predicted"] * 1.15
-            lower = fore["predicted"] * 0.85
+        if not fore.empty and "predicted" in fore.columns:
+            fore_pred_num = pd.to_numeric(fore["predicted"], errors="coerce")
+            # 3. Legacy Confidence Band
+            upper = fore_pred_num * 1.15
+            lower = np.maximum(0.0, fore_pred_num * 0.85)
             fig.add_trace(go.Scatter(
                 x=pd.concat([fore["Datetime"], fore["Datetime"].iloc[::-1]]),
                 y=pd.concat([upper, lower.iloc[::-1]]),
-                fill='toself',
+                fill="toself",
                 fillcolor=pal["band_fill"],
-                line=dict(color='rgba(255,255,255,0)', shape='spline', smoothing=0.8),
+                line=dict(color="rgba(255,255,255,0)", shape="linear"),
                 hoverinfo="skip",
                 showlegend=True,
                 name="ช่วงเผื่อความคลาดเคลื่อน" if simple_mode else "ช่วงความไม่แน่นอน"
             ))
 
-            # 4. Forecast Line (Smooth Area - Vibrant Prediction Coral/Orange)
+            # 4. Forecast Line
             fig.add_trace(go.Scatter(
-                x=fore["Datetime"], y=fore["predicted"],
+                x=fore["Datetime"], y=fore_pred_num,
                 name="ค่าที่คาดการณ์" if simple_mode else "พยากรณ์ (Forecast)",
-                line=dict(color=pal["forecast_line"], width=3.5, shape='spline', smoothing=0.8),
-                fill='tozeroy',
+                line=dict(color=pal["forecast_line"], width=3.5, shape="linear"),
+                fill="tozeroy",
                 fillcolor=pal["fore_fill"],
                 mode="lines",
                 hovertemplate=(
@@ -712,32 +710,47 @@ def plot_7day_forecast(
                 )
             ))
 
-            # 5. Highlight Peak Point on forecast slice
-            peak_src = fore_only if (not fore_only.empty and fore_only["predicted"].notna().any()) else fore
-            peak_idx = peak_src["predicted"].idxmax()
-            peak_row = peak_src.loc[peak_idx]
-            fig.add_annotation(
-                x=peak_row["Datetime"],
-                y=peak_row["predicted"],
-                text=(
-                    f"คาดว่าสูงสุด ~{peak_row['predicted']:.0f} µg/m³"
-                    if simple_mode
-                    else f"สูงสุด {peak_row['predicted']:.0f} µg/m³"
-                ),
-                showarrow=True,
-                arrowhead=2,
-                arrowsize=1,
-                arrowwidth=2,
-                arrowcolor=pal["accent"],
-                ax=0,
-                ay=-40,
-                font=dict(color=pal["accent"], size=12, family="Prompt, sans-serif"),
-                bgcolor=pal["accent_soft"],
-                bordercolor=pal["accent"],
-                borderwidth=1,
-                borderpad=4,
-                opacity=0.95
+            # 5. Highlight Peak Point on forecast slice (guarded against all-NaN)
+            fore_only_num = (
+                pd.to_numeric(fore_only["predicted"], errors="coerce")
+                if not fore_only.empty and "predicted" in fore_only.columns
+                else pd.Series(dtype=float)
             )
+            if not fore_only_num.dropna().empty:
+                peak_idx = fore_only_num.idxmax()
+                peak_row = fore_only.loc[peak_idx]
+                peak_val = float(fore_only_num.loc[peak_idx])
+            elif not fore_pred_num.dropna().empty:
+                peak_idx = fore_pred_num.idxmax()
+                peak_row = fore.loc[peak_idx]
+                peak_val = float(fore_pred_num.loc[peak_idx])
+            else:
+                peak_row = None
+                peak_val = None
+
+            if peak_row is not None and peak_val is not None and np.isfinite(peak_val):
+                fig.add_annotation(
+                    x=peak_row["Datetime"],
+                    y=peak_val,
+                    text=(
+                        f"คาดว่าสูงสุด ~{peak_val:.0f} µg/m³"
+                        if simple_mode
+                        else f"สูงสุด {peak_val:.0f} µg/m³"
+                    ),
+                    showarrow=True,
+                    arrowhead=2,
+                    arrowsize=1,
+                    arrowwidth=2,
+                    arrowcolor=pal["accent"],
+                    ax=0,
+                    ay=-40,
+                    font=dict(color=pal["accent"], size=12, family="Prompt, sans-serif"),
+                    bgcolor=pal["accent_soft"],
+                    bordercolor=pal["accent"],
+                    borderwidth=1,
+                    borderpad=4,
+                    opacity=0.95
+                )
 
     # 6. 'Now' Vertical Line (Clean Slate Gray)
     fig.add_shape(
@@ -755,26 +768,18 @@ def plot_7day_forecast(
         font=dict(color=pal["text_muted"], size=11, family="Prompt, sans-serif")
     )
 
-    # 7. Threshold Lines
+    # 7. Threshold Lines (WCAG AA contrast in Light Mode, bright in Dark Mode)
+    warn_color = "#fbbf24" if dark_mode else "#b45309"
+    danger_color = "#f87171" if dark_mode else "#b91c1c"
     warn_label = "เริ่มมีผลต่อสุขภาพ (37.5)" if simple_mode else "เริ่มมีผลกระทบ (37.5)"
     danger_label = "มีผลต่อสุขภาพ (75)" if simple_mode else "อันตราย (75)"
-    fig.add_hline(y=37.5, line_dash="dot", line_color="#eab308", line_width=1.5)
-    fig.add_annotation(x=0.01, y=37.5, xref="paper", yref="y", text=warn_label, showarrow=False, font=dict(color="#eab308", size=10, family="Prompt, sans-serif"), yanchor="bottom")
-    
-    fig.add_hline(y=75, line_dash="dot", line_color="#ef4444", line_width=1.5)
-    fig.add_annotation(x=0.01, y=75, xref="paper", yref="y", text=danger_label, showarrow=False, font=dict(color="#ef4444", size=10, family="Prompt, sans-serif"), yanchor="bottom")
+    fig.add_hline(y=37.5, line_dash="dot", line_color=warn_color, line_width=1.5)
+    fig.add_annotation(x=0.01, y=37.5, xref="paper", yref="y", text=warn_label, showarrow=False, font=dict(color=warn_color, size=10, family="Prompt, sans-serif"), yanchor="bottom")
 
-    # 8. Clean Layout (NaN-safe y_max ensuring ci90_upper is never clipped)
-    actual_vals = pd.to_numeric(prov_data["PM25"], errors="coerce").dropna() if "PM25" in prov_data.columns else pd.Series(dtype=float)
-    actual_max = float(actual_vals.max()) if not actual_vals.empty else 0.0
-    if has_prob and not fore_only.empty:
-        fore_max = float(fore_only["ci90_upper"].max()) * 1.08
-    elif not fore.empty and "predicted" in fore.columns:
-        pred_vals = pd.to_numeric(fore["predicted"], errors="coerce").dropna()
-        fore_max = float(pred_vals.max()) * 1.1 if not pred_vals.empty else 0.0
-    else:
-        fore_max = 0.0
-    y_max = max(150.0, actual_max * 1.1, fore_max)
+    fig.add_hline(y=75, line_dash="dot", line_color=danger_color, line_width=1.5)
+    fig.add_annotation(x=0.01, y=75, xref="paper", yref="y", text=danger_label, showarrow=False, font=dict(color=danger_color, size=10, family="Prompt, sans-serif"), yanchor="bottom")
+
+    # 8. Clean Layout
     chart_prov = f"จ.{get_province_display_name(province)}" if simple_mode else province
     
     fig.update_layout(
@@ -834,16 +839,52 @@ def plot_7day_forecast(
 
 # ─── Section 2: Alert System ──────────────────────────────────────────────────
 
-def _render_institutional_action_cards(pm25_max: float, pal: dict) -> None:
-    """Render the 3 institutional alert guidance cards (Hospital, School, High-Risk Groups)."""
+def _render_institutional_action_cards(
+    pm25_max: float,
+    pal: dict,
+    *,
+    ci90_upper_max: float | None = None,
+    dark_mode: bool = False,
+) -> None:
+    """Render 3 institutional alert guidance cards aligned to Air4Thai two-tier (37.5 / 75.0) risk."""
+    p50_val = float(pm25_max) if pm25_max is not None and np.isfinite(float(pm25_max)) else 0.0
+    u90_val = (
+        float(ci90_upper_max)
+        if ci90_upper_max is not None and np.isfinite(float(ci90_upper_max))
+        else p50_val
+    )
+    tier_code, _ = classify_risk_tier(p50_val, u90_val)
+    is_red = tier_code == "CONFIRMED_RED"
+    is_watch_red = tier_code == "WATCH_RED"
+    is_orange = tier_code == "CONFIRMED_ORANGE"
+    is_watch_orange = tier_code == "WATCH_ORANGE"
+
+    c_red = "#f87171" if dark_mode else "#b91c1c"
+    c_orange = "#fb923c" if dark_mode else "#c2410c"
+    c_amber = "#fbbf24" if dark_mode else "#b45309"
+    c_green = "#34d399" if dark_mode else "#047857"
+
+    if is_red:
+        status_label, border_active = "⚠️ แจ้งเตือนระดับสูง", c_red
+    elif is_watch_red:
+        status_label, border_active = "⚠️ เฝ้าระวังระดับสูง (Watch)", c_red
+    elif is_orange:
+        status_label, border_active = "🟠 แจ้งเตือนระดับส้ม (≥37.5)", c_orange
+    elif is_watch_orange:
+        status_label, border_active = "⚠️ เฝ้าระวังเกินเกณฑ์ (Watch)", c_amber
+    else:
+        status_label, border_active = "✅ ปกติและปลอดภัย", c_green
+
+    is_any_alert = tier_code != "NORMAL"
+
     groups = [
         {
             "title": "🏥 โรงพยาบาล & คลินิก",
-            "alert": pm25_max > 50,
+            "alert": is_any_alert,
             "alert_actions": [
                 "เตรียมรับผู้ป่วยโรคระบบทางเดินหายใจเพิ่ม",
                 "เพิ่มสต็อกยาพ่น / หน้ากาก N95",
-                "แจ้งแผนกฉุกเฉินเตรียมพร้อม",
+                "แจ้งแผนกฉุกเฉินเตรียมพร้อม" if (is_red or is_watch_red) else "จัดเตรียมห้องปลอดฝุ่นและคลินิกมลพิษ",
             ],
             "normal_actions": [
                 "ให้บริการผู้ป่วยและคลินิกระบบทางเดินหายใจตามปกติ",
@@ -853,7 +894,7 @@ def _render_institutional_action_cards(pm25_max: float, pal: dict) -> None:
         },
         {
             "title": "🏫 โรงเรียน & มหาวิทยาลัย",
-            "alert": pm25_max > 37.5,
+            "alert": is_any_alert,
             "alert_actions": [
                 "ยกเลิก / เลื่อนกิจกรรมกีฬากลางแจ้ง",
                 "แจ้งผู้ปกครองและนักเรียน",
@@ -867,7 +908,7 @@ def _render_institutional_action_cards(pm25_max: float, pal: dict) -> None:
         },
         {
             "title": "👴 กลุ่มเสี่ยง (เด็ก / สูงอายุ / ผู้ป่วย)",
-            "alert": pm25_max > 37.5,
+            "alert": is_any_alert,
             "alert_actions": [
                 "อยู่ในอาคาร ปิดหน้าต่างและประตู",
                 "สวมหน้ากาก N95 หากออกนอกบ้าน",
@@ -884,8 +925,8 @@ def _render_institutional_action_cards(pm25_max: float, pal: dict) -> None:
     cols = st.columns(3)
     for col, g in zip(cols, groups):
         is_alert = bool(g["alert"])
-        border = "#ef4444" if is_alert else "#10b981"
-        status = "⚠️ แจ้งเตือนระดับสูง" if is_alert else "✅ ปกติและปลอดภัย"
+        border = border_active if is_alert else c_green
+        status = status_label if is_alert else "✅ ปกติและปลอดภัย"
         actions = g["alert_actions"] if is_alert else g["normal_actions"]
         li = "".join(
             f"<li style='margin: 8px 0; color: {pal['text_body']}; font-size: 13px; line-height: 1.5; list-style-type: none; display: flex; align-items: flex-start; gap: 8px; font-weight: 500;'>"
@@ -930,34 +971,45 @@ def render_simple_air_summary(
     fore_peak = float(p50_max_24h) if has_fore else float(pm25_now)
     worst_pm25 = max(float(pm25_now), fore_peak)
 
-    info_now = pm25_level_info(float(pm25_now))
-    info_worst = pm25_level_info(worst_pm25)
+    info_now = pm25_level_info(float(pm25_now), dark_mode=dark_mode)
+    info_worst = pm25_level_info(worst_pm25, dark_mode=dark_mode)
 
     if abs(diff_24h) < 0.5:
         diff_color = pal["text_muted"]
         diff_txt = "➡️ ใกล้เคียงเมื่อวาน"
     elif diff_24h > 0:
-        diff_color = "#f87171" if dark_mode else "#dc2626"
+        diff_color = "#f87171" if dark_mode else "#b91c1c"
         diff_txt = f"📈 สูงขึ้น {diff_24h:.1f} จากเมื่อวาน"
     else:
-        diff_color = "#34d399" if dark_mode else "#059669"
+        diff_color = "#34d399" if dark_mode else "#047857"
         diff_txt = f"📉 ลดลง {abs(diff_24h):.1f} จากเมื่อวาน"
 
+    watch_callout_html = ""
+    has_upper = ci90_upper_max_24h is not None and np.isfinite(float(ci90_upper_max_24h))
     if has_fore:
         peak_html = (
             f"คาดว่าสูงสุด 24 ชม. ข้างหน้า "
             f"<b style=\"color: {info_worst['color']}; font-family: 'Plus Jakarta Sans', sans-serif; font-size: 16px;\">~{fore_peak:.0f}</b> µg/m³"
         )
-        if (
-            ci90_upper_max_24h is not None
-            and np.isfinite(float(ci90_upper_max_24h))
-            and float(ci90_upper_max_24h) > fore_peak + 1.0
-        ):
+        if has_upper and float(ci90_upper_max_24h) > fore_peak + 1.0:
+            upper_val = float(ci90_upper_max_24h)
+            info_upper = pm25_level_info(upper_val, dark_mode=dark_mode)
             peak_html += (
-                f" <span style=\"background: {info_worst['color']}18; color: {info_worst['color']}; "
+                f" <span style=\"background: {info_upper['color']}18; color: {info_upper['color']}; "
+                f"border: 1px solid {info_upper['color']}35; "
                 f"font-size: 12px; font-weight: 700; padding: 2px 9px; border-radius: 9999px; margin-left: 6px; "
                 f"display: inline-block; white-space: nowrap;\">"
-                f"อาจพุ่งได้ถึง {float(ci90_upper_max_24h):.0f}</span>"
+                f"อาจพุ่งได้ถึง {upper_val:.0f}</span>"
+            )
+        if has_upper and float(ci90_upper_max_24h) >= 37.5 and worst_pm25 < 37.5:
+            tier_code, _ = classify_risk_tier(fore_peak, float(ci90_upper_max_24h))
+            w_label, w_color = risk_tier_badge(tier_code, simple_mode=True, dark_mode=dark_mode)
+            watch_callout_html = (
+                f"<div style=\"margin-top: 8px; font-size: 13px; color: {w_color}; "
+                f"background: {w_color}14; border: 1px solid {w_color}38; "
+                f"padding: 7px 12px; border-radius: 10px; font-weight: 700; display: inline-block;\">"
+                f"{w_label}: ค่าฝุ่นมีโอกาสพุ่งเกิน 37.5 µg/m³ ใน 24 ชม. ข้างหน้า กลุ่มเสี่ยงควรพกหน้ากาก N95 เผื่อไว้"
+                f"</div>"
             )
     else:
         peak_html = "กำลังประมวลผลค่าคาดการณ์ล่วงหน้า 24 ชม."
@@ -999,6 +1051,7 @@ def render_simple_air_summary(
                           border: 1px solid {info_worst['color']}28; padding: 9px 14px; border-radius: 10px; display: inline-block;">
                 💡 <b>คำแนะนำวันนี้:</b> {info_worst['advice']}
               </div>
+              {watch_callout_html}
             </div>
             <div style="text-align: center; min-width: 110px;">
               <div style="font-size: 54px; background: {info_now['color']}16; width: 92px; height: 92px; margin: 0 auto 8px;
@@ -1017,7 +1070,7 @@ def render_simple_air_summary(
         unsafe_allow_html=True,
     )
 
-    action_cards = get_daily_action_cards(worst_pm25)
+    action_cards = get_daily_action_cards(worst_pm25, dark_mode=dark_mode)
     cols = st.columns(4)
     for col, card in zip(cols, action_cards):
         c_col = card["color"]
@@ -1045,54 +1098,117 @@ def render_simple_air_summary(
             )
 
     with st.expander("🏥 คำแนะนำสำหรับโรงพยาบาลและโรงเรียน", expanded=False):
-        _render_institutional_action_cards(worst_pm25, pal)
+        _render_institutional_action_cards(
+            worst_pm25,
+            pal,
+            ci90_upper_max=ci90_upper_max_24h if has_upper else None,
+            dark_mode=dark_mode,
+        )
 
 
 def render_alert_section(
     pm25_max: float,
-    province: str,
+    province: str = "",
     pm25_trend: float = 0.0,
     dark_mode: bool = False,
+    *,
+    p50_max: float | None = None,
+    ci90_upper_max: float | None = None,
+    prob_gt_37_5_max: float | None = None,
+    prob_gt_75_0_max: float | None = None,
 ):
-    """Overall alert banner + 3 risk-group cards + 7-day calendar."""
-    pal        = get_theme_palette(dark_mode)
-    info       = pm25_level_info(pm25_max)
+    """Overall alert banner (CQR-ACI Two-Tier Risk + display-only exceedance probs) + 3 institutional cards."""
+    pal = get_theme_palette(dark_mode)
+    has_prob = (
+        p50_max is not None
+        and ci90_upper_max is not None
+        and np.isfinite(float(p50_max))
+        and np.isfinite(float(ci90_upper_max))
+    )
+    headline_val = float(p50_max) if has_prob else float(pm25_max)
+    info = pm25_level_info(headline_val, dark_mode=dark_mode)
     trend_icon = "📈" if pm25_trend > 2 else "📉" if pm25_trend < -2 else "➡️"
-    trend_txt  = (
+    trend_txt = (
         f"{trend_icon} แนวโน้ม "
         f"{'สูงขึ้น' if pm25_trend > 0 else 'ต่ำลง'} "
         f"{abs(pm25_trend):.1f} µg/m³ เทียบกับสัปดาห์ก่อน"
     )
 
+    tier_badge_html = ""
+    prob_chips_html = ""
+    border_color = info["color"]
+    peak_detail_html = (
+        f"ความเสี่ยงสูงสุดในอีก 7 วันข้างหน้า: "
+        f"<b style=\"color: {info['color']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {info['color']}18; padding: 2px 8px; border-radius: 6px;\">{headline_val:.1f} µg/m³</b>"
+    )
+
+    if has_prob:
+        p50_v = float(p50_max)
+        u90_v = float(ci90_upper_max)
+        tier_code, _ = classify_risk_tier(p50_v, u90_v)
+        t_lbl, t_col = risk_tier_badge(tier_code, simple_mode=False, dark_mode=dark_mode)
+        if tier_code != "NORMAL":
+            border_color = t_col
+        tier_badge_html = (
+            f"<span style=\"background: {t_col}18; color: {t_col}; border: 1px solid {t_col}40; "
+            f"font-size: 12px; font-weight: 800; padding: 3px 12px; border-radius: 9999px; white-space: nowrap;\">"
+            f"CQR-ACI: {t_lbl}</span>"
+        )
+        peak_detail_html = (
+            f"สูงสุด 7 วัน — ค่ากลาง P50: "
+            f"<b style=\"color: {info['color']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {info['color']}18; padding: 2px 8px; border-radius: 6px;\">{p50_v:.1f}</b> µg/m³ "
+            f"· ขอบบน 90% (CI90): "
+            f"<b style=\"color: {border_color}; font-size: 15px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800;\">{u90_v:.1f} µg/m³</b>"
+        )
+        p37_txt = format_prob_display(prob_gt_37_5_max)
+        p75_txt = format_prob_display(prob_gt_75_0_max)
+        prob_parts = []
+        if p37_txt:
+            prob_parts.append(f"P(PM2.5 &gt; 37.5): <b>{p37_txt}</b>")
+        if p75_txt:
+            prob_parts.append(f"P(PM2.5 &gt; 75.0): <b>{p75_txt}</b>")
+        if prob_parts:
+            prob_chips_html = (
+                f"<div style=\"margin-top: 8px; font-size: 12.5px; color: {pal['text_secondary']}; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;\">"
+                f"<span style=\"background: {pal['accent_soft']}; color: {pal['accent']}; padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 11px;\">ข้อมูลประกอบ (Display-only)</span>"
+                f"<span>{' &nbsp;|&nbsp; '.join(prob_parts)}</span>"
+                f"</div>"
+            )
+
     st.markdown(
         clean_html(f"""
         <div style="background: {pal['bg_card']};
                     border: 1px solid {pal['border_card']};
-                    border-left: 6px solid {info['color']};
+                    border-left: 6px solid {border_color};
                     box-shadow: {pal['shadow_card']};
                     padding: 24px 28px;
                     border-radius: 16px;
                     margin-bottom: 28px;
                     display: flex;
+                    flex-wrap: wrap;
+                    gap: 16px;
                     justify-content: space-between;
                     align-items: center;
                     backdrop-filter: blur(10px);
                     font-family: 'Prompt', sans-serif;">
-          <div>
-            <h2 style="margin: 0; color: {info['color']}; font-family: 'Prompt', sans-serif; font-size: 20px; font-weight: 800; display: flex; align-items: center; gap: 8px;">
-               {info['emoji']} {info['label']}
-            </h2>
-            <p style="margin: 10px 0 0; color: {pal['text_body']}; font-size: 14px; font-weight: 500; line-height: 1.5;">
-              ความเสี่ยงสูงสุดในอีก 7 วันข้างหน้า: 
-              <b style="color: {info['color']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {info['color']}18; padding: 2px 8px; border-radius: 6px;">{pm25_max:.1f} µg/m³</b>
+          <div style="flex: 1 1 320px;">
+            <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
+              <h2 style="margin: 0; color: {info['color']}; font-family: 'Prompt', sans-serif; font-size: 20px; font-weight: 800; display: flex; align-items: center; gap: 8px;">
+                 {info['emoji']} {info['label']}
+              </h2>
+              {tier_badge_html}
+            </div>
+            <p style="margin: 10px 0 0; color: {pal['text_body']}; font-size: 14px; font-weight: 500; line-height: 1.6;">
+              {peak_detail_html}
               &nbsp;|&nbsp; <span style="font-weight: 600; color: {pal['text_secondary']}; font-size: 13px;">{trend_txt}</span>
             </p>
-            <div style="margin: 12px 0 0; color: {pal['text_muted']}; font-size: 13px; display: flex; align-items: center; gap: 10px;">
+            {prob_chips_html}
+            <div style="margin: 12px 0 0; color: {pal['text_muted']}; font-size: 13px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px;">
               <span style="background: {info['color']}18; padding: 3px 10px; border-radius: 6px; font-weight: 700; color: {info['color']}; font-size: 11px; text-transform: uppercase;">คำแนะนำ</span>
               <span style="color: {pal['text_body']}; font-weight: 500;">{info['advice']}</span>
             </div>
           </div>
-          <div style="font-size: 52px; background: {info['color']}14; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; border-radius: 50%; opacity: 0.9; margin-left: 20px;">
+          <div style="font-size: 52px; background: {border_color}14; width: 84px; height: 84px; display: flex; align-items: center; justify-content: center; border-radius: 50%; opacity: 0.9;">
             {info['emoji']}
           </div>
         </div>
@@ -1100,10 +1216,69 @@ def render_alert_section(
         unsafe_allow_html=True,
     )
 
-    _render_institutional_action_cards(pm25_max, pal)
+    _render_institutional_action_cards(
+        headline_val,
+        pal,
+        ci90_upper_max=float(ci90_upper_max) if has_prob else None,
+        dark_mode=dark_mode,
+    )
 
 
 # ─── Section 3: Hotspot Priority Map ─────────────────────────────────────────
+
+# Multi-vertex polygon covering non-Northern Thailand (Central/NE/East/West/South)
+# merged with exact northern_8_provinces.geojson so Shan State (Myanmar) and Bokeo/Luang Prabang (Laos)
+# are accurately classified as Cross-border while non-Northern Thai provinces remain Thailand.
+_THAILAND_REST_COORDS: tuple[tuple[float, float], ...] = (
+    (98.00, 17.25), (98.55, 17.35), (99.20, 17.65), (99.95, 17.90),
+    (100.80, 18.05), (101.15, 17.80), (101.65, 18.18), (102.18, 18.05),
+    (102.65, 17.89), (103.10, 18.05), (103.65, 18.38), (104.10, 18.25),
+    (104.55, 17.80), (104.80, 17.10), (104.72, 16.55), (105.05, 16.20),
+    (105.55, 15.55), (105.62, 14.50), (105.05, 14.32), (104.25, 14.35),
+    (103.30, 14.38), (102.78, 14.12), (102.50, 13.45), (102.60, 12.85),
+    (102.92, 11.65), (102.30, 12.10), (101.40, 12.60), (100.90, 12.65),
+    (100.85, 13.45), (100.05, 13.40), (99.95, 12.50), (99.90, 11.50),
+    (99.25, 10.25), (99.85, 9.10), (100.40, 7.55), (101.20, 6.85),
+    (102.08, 6.22), (101.85, 5.75), (101.08, 5.62), (100.65, 6.40),
+    (100.12, 6.50), (99.65, 7.30), (98.85, 8.00), (98.25, 8.55),
+    (98.40, 9.85), (99.05, 10.90), (99.25, 12.40), (98.95, 13.95),
+    (98.25, 15.10), (98.75, 15.95), (98.54, 16.71), (97.70, 17.40),
+    (98.00, 17.25),
+)
+
+
+@functools.lru_cache(maxsize=1)
+def _load_thailand_polygon():
+    """Return cached Shapely geometry uniting exact northern_8_provinces.geojson + Thailand outline."""
+    geoms = [Polygon(_THAILAND_REST_COORDS)]
+    geojson_path = REPO_ROOT / GEOJSON_PATH_REL
+    if geojson_path.exists():
+        try:
+            payload = json.loads(geojson_path.read_text(encoding="utf-8"))
+            for feat in payload.get("features", []):
+                geom_dict = feat.get("geometry")
+                if geom_dict:
+                    geoms.append(shape(geom_dict))
+        except Exception:
+            pass
+    return shapely.union_all(geoms)
+
+
+def _classify_country_series(
+    lat_series: pd.Series,
+    lon_series: pd.Series,
+    *,
+    simple_mode: bool = False,
+) -> pd.Series:
+    """Vectorized polygon classification: Thailand vs Cross-border (Myanmar/Laos/Cambodia)."""
+    lats = pd.to_numeric(lat_series, errors="coerce").to_numpy(dtype=float)
+    lons = pd.to_numeric(lon_series, errors="coerce").to_numpy(dtype=float)
+    th_geom = _load_thailand_polygon()
+    in_th = shapely.contains_xy(th_geom, lons, lats)
+    th_lbl = "ในประเทศไทย" if simple_mode else "Thailand"
+    cb_lbl = "ประเทศเพื่อนบ้าน" if simple_mode else "Cross-border"
+    return pd.Series(np.where(in_th, th_lbl, cb_lbl), index=lat_series.index)
+
 
 def plot_hotspot_priority_map(
     firms_df: pd.DataFrame,
@@ -1121,21 +1296,21 @@ def plot_hotspot_priority_map(
     Top-N hotspots are highlighted with yellow rings.
     """
     pal = get_theme_palette(dark_mode)
-    coords = PROVINCE_COORDS[province]
-    cx, cy = coords["lat"], coords["lon"]
+    coords = PROVINCE_COORDS.get(province) or PROVINCE_COORDS["Chiang Mai"]
+    cx, cy = float(coords["lat"]), float(coords["lon"])
     prov_label = f"จ.{get_province_display_name(province)}" if simple_mode else province
 
-    if firms_df is None or firms_df.empty:
-        fig = go.Figure()
+    def _build_empty_map() -> go.Figure:
+        fig_empty = go.Figure()
         # Use mode="markers" (circle layer) so MapLibre does not fetch missing maki/CARTO glyph assets
-        fig.add_trace(go.Scattermap(
+        fig_empty.add_trace(go.Scattermap(
             lat=[cx], lon=[cy],
             mode="markers",
             marker=dict(size=22, color="#ffffff", opacity=0.9),
             hoverinfo="skip",
             showlegend=False,
         ))
-        fig.add_trace(go.Scattermap(
+        fig_empty.add_trace(go.Scattermap(
             lat=[cx], lon=[cy],
             mode="markers",
             marker=dict(size=14, color=pal["accent"]),
@@ -1148,7 +1323,7 @@ def plot_hotspot_priority_map(
             if simple_mode
             else f"🗺️ แผนที่จุดความร้อน & ลำดับความสำคัญ — {province} (ไม่พบจุดความร้อน)"
         )
-        fig.update_layout(
+        fig_empty.update_layout(
             title=dict(
                 text=empty_title,
                 font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
@@ -1163,28 +1338,42 @@ def plot_hotspot_priority_map(
             font=dict(color=pal["text_primary"], family="Prompt, sans-serif"),
             legend=dict(orientation="h", y=-0.06, font=dict(family="Prompt, sans-serif", color=pal["text_body"])),
         )
-        return fig
+        return fig_empty
+
+    if firms_df is None or firms_df.empty:
+        return _build_empty_map()
 
     df = firms_df.copy()
+    if not {"latitude", "longitude"}.issubset(df.columns):
+        return _build_empty_map()
 
-    # 4.5 Cross-border Hotspot identification (Simple BBox fallback)
-    def identify_country(lat, lon):
-        in_th = 5.6 <= lat <= 20.5 and 97.3 <= lon <= 105.6
-        if simple_mode:
-            return "ในประเทศไทย" if in_th else "ประเทศเพื่อนบ้าน"
-        return "Thailand" if in_th else "Cross-border"
+    df["latitude"] = pd.to_numeric(df["latitude"], errors="coerce")
+    df["longitude"] = pd.to_numeric(df["longitude"], errors="coerce")
+    df = df.dropna(subset=["latitude", "longitude"]).copy()
+    if df.empty:
+        return _build_empty_map()
 
-    df["country"] = df.apply(lambda r: identify_country(r["latitude"], r["longitude"]), axis=1)
+    if "frp" in df.columns:
+        df["frp"] = pd.to_numeric(df["frp"], errors="coerce").fillna(0.0)
+    else:
+        df["frp"] = 0.0
+
+    # Polygon-based Cross-border Hotspot identification (northern_8_provinces.geojson + Thailand outline)
+    df["country"] = _classify_country_series(
+        df["latitude"], df["longitude"], simple_mode=simple_mode
+    )
 
     # Haversine distance to province centroid
     df["distance_km"] = _haversine_km(df["latitude"], df["longitude"], cx, cy)
 
-    # Wind alignment: hotspots upwind of province score higher
-    bearing = np.degrees(np.arctan2(df["longitude"] - cy, df["latitude"] - cx)) % 360
-    angle_diff = np.abs(((bearing - wind_deg + 180) % 360) - 180)
-    wind_factor = (1 + np.cos(np.radians(angle_diff))) / 2  # 0=downwind → 1=upwind
+    # Wind alignment with cos(lat) meridian scaling: hotspots upwind of province score higher
+    dlon_scaled = (df["longitude"] - cy) * np.cos(np.radians(cx))
+    bearing = np.degrees(np.arctan2(dlon_scaled, df["latitude"] - cx)) % 360.0
+    angle_diff = np.abs(((bearing - float(wind_deg) + 180.0) % 360.0) - 180.0)
+    wind_factor = (1.0 + np.cos(np.radians(angle_diff))) / 2.0  # 0=downwind → 1=upwind
 
-    df["priority_score"] = (df["frp"].clip(0) * (0.5 + wind_factor)) / (df["distance_km"] + 10)
+    df["priority_score"] = (df["frp"].clip(lower=0.0) * (0.5 + wind_factor)) / (df["distance_km"] + 10.0)
+    marker_sizes = df["frp"].clip(lower=1.0, upper=400.0).to_numpy(dtype=float)
 
     map_labels = (
         {"priority_score": "ระดับผลกระทบ", "frp": "ความรุนแรงไฟ", "distance_km": "ระยะห่าง (กม.)", "country": "พื้นที่"}
@@ -1201,7 +1390,7 @@ def plot_hotspot_priority_map(
         df,
         lat="latitude", lon="longitude",
         color="priority_score",
-        size=df["frp"].clip(1, 400).values,
+        size=marker_sizes,
         color_continuous_scale="YlOrRd",
         size_max=18,
         zoom=6,
@@ -1848,14 +2037,23 @@ def get_plain_shap_factors_html(
     if not neg_significant and not neg_groups.empty:
         neg_significant = [_fmt_group(str(neg_groups.iloc[0]["group"]))]
 
-    if pos_significant and float(pos_groups["shap"].sum()) >= abs(float(neg_groups["shap"].sum())) * 0.5:
+    pos_sum = float(pos_groups["shap"].sum()) if not pos_groups.empty else 0.0
+    neg_sum = float(neg_groups["shap"].sum()) if not neg_groups.empty else 0.0
+    net_shap = pos_sum + neg_sum
+
+    if pos_significant and net_shap > 0.25:
         pos_txt = " และ ".join(pos_significant)
         help_txt = f" (มี {neg_significant[0]} ช่วยลดฝุ่นบางส่วน)" if neg_significant else ""
         return f"🔍 <b>ปัจจัยหลักของวันนี้:</b> ฝุ่นมีแนวโน้มสูงขึ้นจาก {pos_txt}{help_txt}"
 
+    if neg_significant and net_shap < -0.25:
+        neg_txt = " และ ".join(neg_significant)
+        push_txt = f" (แม้มี {pos_significant[0]} ดันฝุ่นขึ้นบางส่วน)" if pos_significant else ""
+        return f"🔍 <b>ปัจจัยหลักของวันนี้:</b> ฝุ่นมีแนวโน้มลดลงหรือทรงตัวดีจาก {neg_txt}{push_txt}"
+
     if neg_significant:
         neg_txt = " และ ".join(neg_significant)
-        return f"🔍 <b>ปัจจัยหลักของวันนี้:</b> ฝุ่นมีแนวโน้มลดลงหรือทรงตัวดีจาก {neg_txt}"
+        return f"🔍 <b>ปัจจัยหลักของวันนี้:</b> สภาพอากาศและปริมาณฝุ่นค่อนข้างทรงตัว (มี {neg_txt} ช่วยประคองค่าฝุ่น)"
 
     return (
         "🔍 <b>ปัจจัยหลักของวันนี้:</b> "
@@ -1978,8 +2176,10 @@ def render_province_overview(
             u90_max = float(row["ci90_upper_max"])
             tier = str(row["tier"])
             prio = int(row["priority_rank"])
-            info = pm25_level_info(p50_max)
-            badge_label, badge_color = risk_tier_badge(tier, simple_mode=simple_mode)
+            info = pm25_level_info(p50_max, dark_mode=dark_mode)
+            badge_label, badge_color = risk_tier_badge(
+                tier, simple_mode=simple_mode, dark_mode=dark_mode
+            )
             border_color = badge_color if prio >= 1 else info["color"]
             if simple_mode:
                 val_block = (
@@ -2001,7 +2201,7 @@ def render_province_overview(
                 )
         else:
             pred_max = float(row["predicted"]) if pd.notna(row["predicted"]) else 0.0
-            info = pm25_level_info(pred_max)
+            info = pm25_level_info(pred_max, dark_mode=dark_mode)
             border_color = info["color"]
             badge_label, badge_color = info["label"], info["color"]
             if simple_mode:
