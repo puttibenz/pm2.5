@@ -1,4 +1,4 @@
-# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.2`)
+# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.3`)
 
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)
 
@@ -53,11 +53,18 @@ pm2.5/
 ├── .github/
 │   └── workflows/
 │       ├── daily_fetch.yml                  # GitHub Actions — Pipeline รายวัน 06:23 ICT (evaluate_daily -> predict -> commit -> notify)
-│       └── ci.yml                           # GitHub Actions CI — ruff + artifact size gate + pytest -v + sanity_check + notify dry-run
-│
+│   │   └── ci.yml                           # GitHub Actions CI — ruff + mypy + pip-audit (advisory) + size gate + pytest -v + sanity_check + notify dry-run
+│   │
 ├── app/
-│   ├── main.py                              # Streamlit Dashboard (6 แท็บ + Fan Chart + Tab 5 Calibration & ACI views)
-│   ├── components.py                        # UI components, 50%/90% Fan Charts, Risk Cards, SHAP waterfall & Gain
+│   ├── main.py                              # Streamlit Cloud Entrypoint (~287 บรรทัด, re-export facades & dispatch)
+│   ├── components.py                        # Thin backward-compatible re-export facade ไปยัง app/ui/ (คง singleton st)
+│   ├── ui/                                  # Modular Streamlit UI package (6 โมดูล)
+│   │   ├── theme.py                         # Light/Dark palettes, CSS injection, Thai PCD/AQI helpers & Thailand polygon
+│   │   ├── data_loader.py                   # Mtime-keyed cached loaders, ACI/backtest builders & SHAP context resolver
+│   │   ├── charts.py                        # Plotly Fan Charts, Hotspot Priority Map, SHAP Waterfall & Gain charts
+│   │   ├── cards.py                         # Risk/health action cards, HTML summaries & province overview
+│   │   ├── tabs_simple.py                   # Simple Mode (3 แท็บสำหรับประชาชนทั่วไป)
+│   │   └── tabs_expert.py                   # Expert Mode (6 แท็บเชิงลึกสำหรับนักวิจัย)
 │   ├── aqi.py                               # ตัวแปลงเกณฑ์ PM2.5 กรมควบคุมมลพิษ (Thai PCD 2023 5-tier & Thai AQI sub-index)
 │   ├── config.py                            # ค่าคงที่กลาง (จังหวัด, horizons, timezone, thresholds)
 │   ├── fetch_daily.py                       # ดึง Open-Meteo + NASA FIRMS (VIIRS NOAA-20 / failover NOAA-21) & GeoJSON spatial join
@@ -98,7 +105,7 @@ pm2.5/
 │       ├── dashboard_data.csv               # ข้อมูลจริงย้อนหลัง + พยากรณ์ 7 วันล่าสุดสำหรับ Dashboard
 │       ├── firms_status.json                # สถานะการดึงจุดความร้อน NASA FIRMS รอบล่าสุด (ok/fallback_ok/error)
 │       ├── shap_latest.csv                  # SHAP values 24h peak ล่าสุด (8 จังหวัด × 59 features)
-│       └── openmeteo_firms_merged.csv       # ชุดข้อมูลรวมรายชั่วโมง 2023–2025 (210,432 แถว)
+│       └── openmeteo_firms_merged.csv.gz    # ชุดข้อมูลรวมรายชั่วโมง 2023–2025 บีบอัด lossless (210,432 แถว, 2.82 MiB)
 │
 ├── predictions/
 │   ├── predictions_7d.csv                   # ผลพยากรณ์ 7 วัน (Point + p50/ci50/ci90 + prob_gt_37_5/75_0)
@@ -116,19 +123,23 @@ pm2.5/
 │   ├── test_model_and_predict.py            # ทดสอบ v3 Bundle, Size Gate, TreeSHAP Additivity & E2E Pipeline
 │   ├── test_sanity_check_probabilistic.py   # ทดสอบ Sanity Gates (Freshness/Probabilistic/Dashboard/ACI) & Workflow Order
 │   ├── test_notify.py                       # ทดสอบ 5 Risk Tiers, Air4Thai labels, Retry/Redaction, Dedup, Telegram & LINE API
-│   ├── test_dashboard_theme.py              # ทดสอบ Fan Chart Light/Dark, Simple/Expert Modes, Border Map & Streamlit AppTest
+│   ├── test_offline_scripts.py              # ทดสอบ resolver .csv.gz, Phase 1 collection scripts (mocked) & evaluate helpers
+│   ├── test_dashboard_theme.py              # ทดสอบ Fan Chart Light/Dark, Simple/Expert Modes, Border Map, AST theme=None & AppTest
 │   └── test_geo_and_sanity.py               # ทดสอบ GeoJSON 8 จังหวัด, FIRMS Spatial Join & Sanity CLI
 │
+├── archive/phase1/                          # ไฟล์สำรวจระยะแรกที่เก็บถาวร (notebooks/, picture/, legacy exports)
+├── .env.example                             # แม่แบบ Environment Variables สำหรับรันภายในเครื่อง
+├── .pre-commit-config.yaml                  # Pre-commit hooks (trailing-whitespace, yaml/json, large files, ruff)
 ├── docs/
 │   └── audit_summary.md                     # สรุป Audit เชิงเทคนิคก่อนอัปเกรด v3.0.0 (Historical Snapshot)
 ├── LICENSE                                  # MIT License
-├── pyproject.toml                           # การตั้งค่า ruff lint และ pytest
+├── pyproject.toml                           # การตั้งค่า ruff lint, mypy gradual typing และ pytest
 ├── MATH_SPEC.md                             # ข้อกำหนดทางคณิตศาสตร์ฉบับเต็ม (Asymmetric CQR + Delayed ACI + Volatility)
 ├── PLAN.md                                  # พิมพ์เขียวการพัฒนาแยก Phase 0–6
-├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D30) และสถานะ Verification Gates
+├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D34) และสถานะ Verification Gates
 ├── requirements.txt                         # Dependencies สำหรับ Dashboard และแอปทั้งหมด
 ├── requirements-pipeline.txt                # Dependencies น้ำหนักเบาสำหรับ headless daily cron (ตัด streamlit/plotly)
-├── requirements-dev.txt                     # Dependencies สำหรับทดสอบและ lint (pytest, ruff)
+├── requirements-dev.txt                     # Dependencies สำหรับพัฒนาและ CI (pytest, ruff, mypy, pip-audit)
 ├── requirements-notebooks.txt               # Dependencies เสริมสำหรับ Jupyter Notebooks / กราฟออฟไลน์
 └── README.md
 ```
@@ -347,11 +358,21 @@ streamlit run app/main.py
 
 ---
 
-## 🆕 Changelog (`v3.0.1` → `v3.0.2` Hotfix)
+## 🆕 Changelog (`v3.0.2` → `v3.0.3` Optional Polish)
+
+- **Legacy Cleanup & Archiving (`a69ed79`):** ถอด OOP wrappers ที่ไม่ได้ใช้งาน (`HotspotVolatilityScaler`, `AsymmetricCQRCalibrator`) ออกจาก `src/modeling/conformal.py` (คงฟังก์ชันบริสุทธิ์และ metric tests ครบถ้วน) และย้ายไฟล์สำรวจ Phase 1 (`notebooks/`, `picture/`, `pm25_features.json`, `xgb_predictions_test.csv`) ไปยัง `archive/phase1/` พร้อม README
+- **Dataset Compression & Offline Tests (`8b445f3`):** บีบอัด `data/processed/openmeteo_firms_merged.csv` (`17.64 MiB`) เป็น `.csv.gz` (`2.82 MiB`, exact DataFrame parity) พร้อม `resolve_merged_dataset_path()` ที่เชื่อมต่อทั้ง 4 สคริปต์โมเดล และเพิ่ม `tests/test_offline_scripts.py` (mocked 100%, รวมทั้งหมด **`128 passed` จาก 12 suites**)
+- **Modular Streamlit UI (`ee0dfec`):** แยก `app/main.py` (`2,768` บรรทัด) และ `app/components.py` (`2,433` บรรทัด) ออกเป็นแพ็กเกจ `app/ui/` (6 โมดูล) พร้อมคง thin backward-compatible facades และอัปเดต AST `theme=None` check ให้สแกนทั้ง `app/main.py` และ `app/ui/*.py`
+- **Dev Tooling & CI Security (`7d740e6`):** เพิ่ม `.env.example`, `.pre-commit-config.yaml`, ปักหมุด `mypy==2.5.0` (blocking gate ใน `ci.yml`, `0` issues ข้าม 26 ไฟล์) และ `pip-audit==2.10.1` (advisory `continue-on-error: true`, `No known vulnerabilities found`)
+
+<details>
+<summary><b>ประวัติ v3.0.1 → v3.0.2 Hotfix</b></summary>
 
 - **NASA FIRMS Migration (`VIIRS_NOAA20_NRT` + `VIIRS_NOAA21_NRT` Failover):** ย้ายจาก `VIIRS_SNPP_NRT`/`SP` ที่ NASA/NOAA ยุติถาวรเมื่อ `2 พ.ย. 2026` มาใช้ **`VIIRS_NOAA20_NRT`** (ดาวเทียมเดี่ยว VIIRS 375 ม. เพื่อคงสเกลฟีเจอร์ตรงกับชุดเทรนเดิม) พร้อม auto-fallback ไป `VIIRS_NOAA21_NRT` และรองรับการ override ผ่าน env/var `FIRMS_SOURCE`
 - **Day-1 FIRMS Observability (Soft-Fail):** เขียน `data/processed/firms_status.json` แบบ atomic ทุกรอบ, พ่น GitHub Actions `::warning::` เมื่อ failover หรือล่ม, เพิ่มการตรวจ `firms_status.json` (+ `--strict-firms`) ใน `app/sanity_check.py`, และแทรกหมายเหตุเตือนใน `app/notify.py` เฉพาะเมื่อ `status == "error"`
 - **Daily Workflow Speedup:** แยก `requirements-pipeline.txt` (ตัด `streamlit` และ `plotly` ออกจาก `daily_fetch.yml`), ปรับ retry/timeout ใน `app/fetch_daily.py` (`timeout=30s`, `Retry-After <= 30s`, log เวลาแต่ละ section) และซิงค์เอกสารหลัง merge PR #6 (`app/aqi.py`, `tests/test_aqi.py`)
+
+</details>
 
 <details>
 <summary><b>ประวัติ v3.0.0 → v3.0.1 Hardening</b></summary>

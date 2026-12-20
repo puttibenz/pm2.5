@@ -38,6 +38,10 @@
 | D28 | `v3.0.1` UI Parity, Border Map & Perf | Upgrade Expert Tab 2 + KPI #2 to CQR-ACI, add WCAG AA Light/Dark palettes & `theme=None` on all Plotly charts, replace rectangular border heuristic with Shapely polygon check, add `if tab.open:` lazy tabs, mtime-keyed cache, and `load_quantiles=False` in dashboard | 2026-12-20 |
 | D29 | `v3.0.1` Repo Hygiene & CI Gates | Split `requirements-notebooks.txt`, add `pyproject.toml` (`ruff` + `pytest`) & `LICENSE` (MIT), ignore local `docs/` thesis drafts, and expand `ci.yml` with `ruff check`, artifact size gate, `pytest -v`, `sanity_check.py`, and `notify.py --dry-run --daily-summary` | 2026-12-20 |
 | D30 | `v3.0.2` FIRMS Migration & Pipeline Speedup | Migrate retired `VIIRS_SNPP_NRT`/`SP` (ended `2026-11-02`) to single-satellite **`VIIRS_NOAA20_NRT`** (1:1 training scale parity) with automatic **`VIIRS_NOAA21_NRT`** failover and `FIRMS_SOURCE` override; soft-fail with `data/processed/firms_status.json`, GitHub `::warning::`, `sanity_check.py` check (+ `--strict-firms`), and `notify.py` degraded note on `status=="error"`; trim daily workflow via lean `requirements-pipeline.txt` and bounded retries | 2026-12-20 |
+| D31 | `v3.0.3` Legacy Cleanup & Archiving | Remove unused OOP wrappers (`HotspotVolatilityScaler`, `AsymmetricCQRCalibrator`) from `src/modeling/conformal.py` (retaining pure CQR functions + full interval metric coverage in `tests/test_conformal_aci.py`); archive Phase 1 assets (`notebooks/`, `picture/`, `pm25_features.json`, `xgb_predictions_test.csv`) to `archive/phase1/` with README | 2026-12-20 |
+| D32 | `v3.0.3` Dataset Compression & Offline Tests | Losslessly compress `data/processed/openmeteo_firms_merged.csv` (`17.64 MiB`) to `.csv.gz` (`2.82 MiB`, exact `assert_frame_equal` parity) without rewriting `.git` history; add `resolve_merged_dataset_path()` wired across all 4 modeling callers; add mocked `tests/test_offline_scripts.py` (12 suites total) | 2026-12-20 |
+| D33 | `v3.0.3` Modular Streamlit UI (`app/ui/`) | Split `app/main.py` (`2,768` lines) & `app/components.py` (`2,433` lines) into 6 cohesive modules under `app/ui/` (`theme`, `data_loader`, `charts`, `cards`, `tabs_simple`, `tabs_expert`); retain thin backward-compatible facades (keeping singleton `import streamlit as st` for test monkeypatches) and expand AST `theme=None` check across `app/main.py` + `app/ui/*.py` | 2026-12-20 |
+| D34 | `v3.0.3` Dev Tooling & CI Security Gates | Add `.env.example`, `.pre-commit-config.yaml`, gradual `[tool.mypy]` (`mypy==2.5.0`, blocking gate in `ci.yml`, `explicit_package_bases=true`, `disable_error_code=["no-redef"]` for dual-import shims), and advisory `pip-audit==2.10.1` (`continue-on-error: true` in `ci.yml`) | 2026-12-20 |
 
 ---
 
@@ -101,6 +105,13 @@
 - [x] Cut daily workflow overhead with lean `requirements-pipeline.txt` (11 pinned headless deps, excluding `streamlit`/`plotly`), bounded retry/timeout budgets (`timeout=30s`, `Retry-After <= 30s`), and section timing logs
 - [x] Expanded offline tests (`test_fetch_daily.py`, `test_sanity_check_probabilistic.py`, `test_notify.py`) and synced post-PR #6 docs (`app/aqi.py`, `tests/test_aqi.py`) — `122 passed in 60.42s` across all 11 suites
 
+### `v3.0.3` Optional Polish (5 Modular Local Commits — Zero Model Retrain)
+- [x] **Phase 1 (`a69ed79`):** Removed unused CQR OOP wrappers from `conformal.py`, replaced OOP test with `test_fit_cqr_bucket_calibration_and_interval_metrics`, archived Phase 1 assets into `archive/phase1/` with `README.md`
+- [x] **Phase 2 (`8b445f3`):** Compressed `openmeteo_firms_merged.csv` (`17.64 MiB` → `2.82 MiB` `.csv.gz`, exact parity), added `resolve_merged_dataset_path()` across 4 modeling callers, added mocked `tests/test_offline_scripts.py`
+- [x] **Phase 3 (`ee0dfec`):** Split `app/main.py` & `app/components.py` into `app/ui/` (6 modules) with thin backward-compatible facades and updated AST `theme=None` scan across `app/main.py` + `app/ui/*.py`
+- [x] **Phase 4 (`7d740e6`):** Added `.env.example`, `.pre-commit-config.yaml`, gradual blocking `mypy==2.5.0` (`0` issues in 26 files), and advisory `pip-audit==2.10.1` (`No known vulnerabilities found`) in `.github/workflows/ci.yml`
+- [x] **Phase 5:** Synced `README.md` & `PROGRESS.md` (`D31`–`D34`) and verified all 8 release gates (`ruff`, `mypy`, `pip-audit`, `pytest -v`, artifact size, `sanity_check.py`, `notify.py --dry-run`, zero prod mutation)
+
 ---
 
 ## 3. Verification Gates Tracker
@@ -113,7 +124,7 @@
 | Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–6 pytest suites | All Gates Passed |
 | Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order test | All Gates Passed |
 | Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | All Gates Passed |
-| Full `pytest -v` Suite | 100% Pass | `v3.0.2` Hotfix Final: `122 passed in 60.42s` across **all 11 test suites** (`aqi`, `benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `fetch_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `sanity_check_probabilistic`, `train_quantile`) + `ruff check app src tests` (`0` errors) | All Gates Passed |
+| Full `pytest -v` Suite | 100% Pass | `v3.0.3` Final: `128 passed in 42.85s` across **all 12 test suites** (`aqi`, `benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `fetch_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `offline_scripts`, `sanity_check_probabilistic`, `train_quantile`) + `ruff check` (`0` errors) + `mypy app src` (`0` issues, 26 files) + `pip-audit` (`No known vulnerabilities found`) | All Gates Passed |
 | Pipeline Sanity & Notify Dry-Run | Exit `0` | `python app/sanity_check.py --check-freshness --require-probabilistic` PASSED on `2026-12-20` live data (`aci_state: 40 states, total_updates=272`, `max_shap_diff=8.34e-07`, `horizons=8`); `python app/notify.py --dry-run --daily-summary` Exit `0` | All Gates Passed |
 
 ---
