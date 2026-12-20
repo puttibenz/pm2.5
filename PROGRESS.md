@@ -37,6 +37,7 @@
 | D27 | `v3.0.1` Pipeline & ACI Stability | Remove redundant `fetch_forecast.py`, bump `fetch_open_meteo()` to `forecast_days=8`, upsert composite keys + atomic CSV writes, commit & push before `notify.py`, and group matured ACI errors by 24h `_eval_cycle` anchored to `now_ts` | 2026-12-20 |
 | D28 | `v3.0.1` UI Parity, Border Map & Perf | Upgrade Expert Tab 2 + KPI #2 to CQR-ACI, add WCAG AA Light/Dark palettes & `theme=None` on all Plotly charts, replace rectangular border heuristic with Shapely polygon check, add `if tab.open:` lazy tabs, mtime-keyed cache, and `load_quantiles=False` in dashboard | 2026-12-20 |
 | D29 | `v3.0.1` Repo Hygiene & CI Gates | Split `requirements-notebooks.txt`, add `pyproject.toml` (`ruff` + `pytest`) & `LICENSE` (MIT), ignore local `docs/` thesis drafts, and expand `ci.yml` with `ruff check`, artifact size gate, `pytest -v`, `sanity_check.py`, and `notify.py --dry-run --daily-summary` | 2026-12-20 |
+| D30 | `v3.0.2` FIRMS Migration & Pipeline Speedup | Migrate retired `VIIRS_SNPP_NRT`/`SP` (ended `2026-11-02`) to single-satellite **`VIIRS_NOAA20_NRT`** (1:1 training scale parity) with automatic **`VIIRS_NOAA21_NRT`** failover and `FIRMS_SOURCE` override; soft-fail with `data/processed/firms_status.json`, GitHub `::warning::`, `sanity_check.py` check (+ `--strict-firms`), and `notify.py` degraded note on `status=="error"`; trim daily workflow via lean `requirements-pipeline.txt` and bounded retries | 2026-12-20 |
 
 ---
 
@@ -94,6 +95,12 @@
 - [x] **H4 — Repo Hygiene, CI Gates & Docs Sync:** Cleaned orphaned bytecode, split `requirements-notebooks.txt`, added `pyproject.toml` (`ruff` + `pytest`), `LICENSE` (MIT), `.gitattributes` (`*.ubj binary`), hardened `ci.yml`, and synchronized `README.md`, `MATH_SPEC.md`, `PLAN.md`, `PROGRESS.md`, `docs/audit_summary.md`
 - [x] **H5 — Expanded QA Suite & Final Verification:** Added `tests/test_fetch_daily.py` and expanded `test_sanity_check_probabilistic.py`, `test_conformal_aci.py`, `test_notify.py`, `test_model_and_predict.py`, `test_dashboard_theme.py`; all verification gates green (`ruff check`: 0 errors, `pytest -v`: `88 passed` across all 10 suites, artifact size unchanged at `11,855,122 B / 11.31 MiB`, `sanity_check.py` PASSED, `notify.py --dry-run --daily-summary` Exit `0`)
 
+### `v3.0.2` Hotfix — FIRMS Migration, Observability & Workflow Speedup (Zero Model Retrain)
+- [x] Migrated `app/fetch_daily.py` (`VIIRS_NOAA20_NRT` default + `VIIRS_NOAA21_NRT` auto-failover + `FIRMS_SOURCE` override + fast `MAP_KEY` abort) and `src/data_collection/fetch_nasa_firms.py` (`VIIRS_NOAA20_SP`) following NASA/NOAA Suomi NPP retirement on `2026-11-02`
+- [x] Added atomic `data/processed/firms_status.json`, GitHub Actions `::warning::` annotations, `app/sanity_check.py` status check (+ `--strict-firms`), and `app/notify.py` operational warning line (shown only on `status=="error"`)
+- [x] Cut daily workflow overhead with lean `requirements-pipeline.txt` (11 pinned headless deps, excluding `streamlit`/`plotly`), bounded retry/timeout budgets (`timeout=30s`, `Retry-After <= 30s`), and section timing logs
+- [x] Expanded offline tests (`test_fetch_daily.py`, `test_sanity_check_probabilistic.py`, `test_notify.py`) and synced post-PR #6 docs (`app/aqi.py`, `tests/test_aqi.py`) — `122 passed in 60.42s` across all 11 suites
+
 ---
 
 ## 3. Verification Gates Tracker
@@ -106,8 +113,8 @@
 | Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–6 pytest suites | All Gates Passed |
 | Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order test | All Gates Passed |
 | Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | All Gates Passed |
-| Full `pytest -v` Suite | 100% Pass | `v3.0.1` Hardening Final: `88 passed in 59.20s` across **all 10 test suites** (`benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `fetch_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `sanity_check_probabilistic`, `train_quantile`) + `ruff check app src tests` (`0` errors) | All Gates Passed |
-| Pipeline Sanity & Notify Dry-Run | Exit `0` | `python app/sanity_check.py` PASSED (`aci_state: 40 states`); `python app/notify.py --dry-run --daily-summary` Exit `0` | All Gates Passed |
+| Full `pytest -v` Suite | 100% Pass | `v3.0.2` Hotfix Final: `122 passed in 60.42s` across **all 11 test suites** (`aqi`, `benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `fetch_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `sanity_check_probabilistic`, `train_quantile`) + `ruff check app src tests` (`0` errors) | All Gates Passed |
+| Pipeline Sanity & Notify Dry-Run | Exit `0` | `python app/sanity_check.py --check-freshness --require-probabilistic` PASSED on `2026-12-20` live data (`aci_state: 40 states, total_updates=272`, `max_shap_diff=8.34e-07`, `horizons=8`); `python app/notify.py --dry-run --daily-summary` Exit `0` | All Gates Passed |
 
 ---
 

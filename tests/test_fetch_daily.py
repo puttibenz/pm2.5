@@ -148,7 +148,7 @@ def test_fetch_firms_missing_key_invalid_payload_and_redaction(
     monkeypatch.setattr(
         fetch_daily,
         "_get_with_retry",
-        lambda url, timeout=60: _mock_response(200, text="Invalid MAP_KEY MY_SECRET_FIRMS_KEY"),
+        lambda url, **kwargs: _mock_response(200, text="Invalid MAP_KEY MY_SECRET_FIRMS_KEY"),
     )
     with pytest.raises(ValueError) as exc_info:
         fetch_daily.fetch_firms(days_back=3, api_key="MY_SECRET_FIRMS_KEY")
@@ -156,6 +156,7 @@ def test_fetch_firms_missing_key_invalid_payload_and_redaction(
     assert "***" in str(exc_info.value)
 
     # 3. Valid CSV filters low confidence ("l") and non-vegetation type (!= 0)
+    captured_urls: list[str] = []
     csv_body = (
         "latitude,longitude,acq_date,frp,confidence,type\n"
         "18.80,98.95,2026-03-14,15.5,n,0\n"
@@ -163,14 +164,18 @@ def test_fetch_firms_missing_key_invalid_payload_and_redaction(
         "18.82,98.97,2026-03-14,18.0,h,2\n"
         "18.83,98.98,2026-03-15,32.0,h,0\n"
     )
-    monkeypatch.setattr(
-        fetch_daily,
-        "_get_with_retry",
-        lambda url, timeout=60: _mock_response(200, text=csv_body),
-    )
+
+    def _fake_valid_get(url: str, **kwargs):
+        captured_urls.append(url)
+        return _mock_response(200, text=csv_body)
+
+    monkeypatch.setattr(fetch_daily, "_get_with_retry", _fake_valid_get)
     df_hs = fetch_daily.fetch_firms(days_back=3, api_key="VALID_TEST_KEY")
     assert len(df_hs) == 2
     assert set(df_hs["frp"].tolist()) == {15.5, 32.0}
+    assert len(captured_urls) == 1
+    assert "/VIIRS_NOAA20_NRT/" in captured_urls[0]
+    assert "VIIRS_SNPP_NRT" not in captured_urls[0]
 
 
 def test_append_to_master_composite_key_upsert(tmp_path: Path) -> None:
@@ -255,3 +260,129 @@ def test_fetch_all_meteo_raises_on_partial_failure_unless_allowed(
 
     partial_df = fetch_daily.fetch_all_meteo(allow_partial=True)
     assert list(partial_df["Province"].unique()) == ["Chiang Mai"]
+
+
+def test_fetch_firms_defaults_to_noaa20_and_honors_env_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    csv_body = "latitude,longitude,acq_date,frp,confidence,type\n18.80,98.95,2026-12-20,12.0,n,0\n"
+    seen_urls: list[str] = []
+
+    def fake_get(url: str, **kwargs):
+        seen_urls.append(url)
+        return _mock_response(200, text=csv_body)
+
+    monkeypatch.setattr(fetch_daily, "_get_with_retry", fake_get)
+
+    # 1. Empty env var (as passed by unset GitHub Actions vars.FIRMS_SOURCE) -> VIIRS_NOAA20_NRT
+    monkeypatch.setenv("FIRMS_SOURCE", "")
+    fetch_daily.fetch_firms(days_back=5, api_key="TEST_KEY")
+    assert "/VIIRS_NOAA20_NRT/" in seen_urls[-1]
+    assert "VIIRS_SNPP_NRT" not in seen_urls[-1]
+
+    # 2. Explicit env override -> VIIRS_NOAA21_NRT
+    monkeypatch.setenv("FIRMS_SOURCE", "VIIRS_NOAA21_NRT")
+    fetch_daily.fetch_firms(days_back=5, api_key="TEST_KEY")
+    assert "/VIIRS_NOAA21_NRT/" in seen_urls[-1]
+
+
+def test_fetch_firms_with_fallback_primary_failover_and_total_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sample_df = pd.DataFrame(
+        [{"acq_date": pd.Timestamp("2026-12-20"), "latitude": 18.8, "longitude": 99.0, "frp": 15.0, "confidence": "n", "type": 0}]
+    )
+
+    # 1. Primary succeeds -> status='ok', fallback never called
+    calls: list[str] = []
+
+    def fake_ok(days_back=5, api_key=None, *, source=None, **kwargs):
+        calls.append(source)
+        return sample_df.copy()
+
+    monkeypatch.setattr(fetch_daily, "fetch_firms", fake_ok)
+    df, status = fetch_daily.fetch_firms_with_fallback(days_back=5, api_key="KEY1")
+    assert df is not None and len(df) == 1
+    assert status["status"] == "ok"
+    assert status["source"] == "VIIRS_NOAA20_NRT"
+    assert status["fallback_used"] is False
+    assert status["error"] is None
+    assert calls == ["VIIRS_NOAA20_NRT"]
+
+    # 2. Primary network error -> failover to VIIRS_NOAA21_NRT succeeds with ::warning::
+    calls.clear()
+
+    def fake_failover(days_back=5, api_key=None, *, source=None, **kwargs):
+        calls.append(source)
+        if source == "VIIRS_NOAA20_NRT":
+            raise requests.exceptions.ConnectionError("NOAA20 unreachable")
+        return sample_df.copy()
+
+    monkeypatch.setattr(fetch_daily, "fetch_firms", fake_failover)
+    df_fb, status_fb = fetch_daily.fetch_firms_with_fallback(days_back=5, api_key="KEY1")
+    out_fb = capsys.readouterr().out
+    assert df_fb is not None and len(df_fb) == 1
+    assert status_fb["status"] == "fallback_ok"
+    assert status_fb["source"] == "VIIRS_NOAA21_NRT"
+    assert status_fb["fallback_used"] is True
+    assert calls == ["VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT"]
+    assert "::warning" in out_fb
+
+    # 3. Both satellites fail -> status='error', df=None, secret redacted, ::warning::
+    calls.clear()
+
+    def fake_both_fail(days_back=5, api_key=None, *, source=None, **kwargs):
+        calls.append(source)
+        raise requests.exceptions.Timeout(f"Timed out calling /SECRET_XYZ/{source}")
+
+    monkeypatch.setattr(fetch_daily, "fetch_firms", fake_both_fail)
+    df_err, status_err = fetch_daily.fetch_firms_with_fallback(days_back=5, api_key="SECRET_XYZ")
+    out_err = capsys.readouterr().out
+    assert df_err is None
+    assert status_err["status"] == "error"
+    assert status_err["source"] is None
+    assert status_err["fallback_used"] is True
+    assert status_err["rows"] == 0
+    assert "SECRET_XYZ" not in (status_err["error"] or "")
+    assert "***" in (status_err["error"] or "")
+    assert calls == ["VIIRS_NOAA20_NRT", "VIIRS_NOAA21_NRT"]
+    assert "::warning" in out_err
+
+    # 4. Missing MAP_KEY -> immediate status='error' without calling fallback
+    calls.clear()
+
+    def fake_missing_key(days_back=5, api_key=None, *, source=None, **kwargs):
+        calls.append(source)
+        raise ValueError("MAP_KEY env var is missing or empty")
+
+    monkeypatch.setattr(fetch_daily, "fetch_firms", fake_missing_key)
+    df_key, status_key = fetch_daily.fetch_firms_with_fallback(days_back=5, api_key="")
+    assert df_key is None
+    assert status_key["status"] == "error"
+    assert status_key["fallback_used"] is False
+    assert calls == ["VIIRS_NOAA20_NRT"]
+
+
+def test_requirements_pipeline_pins_match_requirements_txt() -> None:
+    req_full_lines = [
+        ln.strip()
+        for ln in (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    req_pipe_path = REPO_ROOT / "requirements-pipeline.txt"
+    assert req_pipe_path.exists()
+    req_pipe_lines = [
+        ln.strip()
+        for ln in req_pipe_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+
+    full_map = {ln.split("==")[0].lower(): ln for ln in req_full_lines}
+    pipe_map = {ln.split("==")[0].lower(): ln for ln in req_pipe_lines}
+
+    assert "streamlit" not in pipe_map
+    assert "plotly" not in pipe_map
+    assert len(pipe_map) == 11
+    for pkg, spec in pipe_map.items():
+        assert pkg in full_map, f"{pkg} missing from requirements.txt"
+        assert spec == full_map[pkg], f"Version mismatch for {pkg}: {spec} != {full_map[pkg]}"

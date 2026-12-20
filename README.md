@@ -1,4 +1,4 @@
-# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.1`)
+# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.2`)
 
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)
 
@@ -58,12 +58,13 @@ pm2.5/
 ├── app/
 │   ├── main.py                              # Streamlit Dashboard (6 แท็บ + Fan Chart + Tab 5 Calibration & ACI views)
 │   ├── components.py                        # UI components, 50%/90% Fan Charts, Risk Cards, SHAP waterfall & Gain
+│   ├── aqi.py                               # ตัวแปลงเกณฑ์ PM2.5 กรมควบคุมมลพิษ (Thai PCD 2023 5-tier & Thai AQI sub-index)
 │   ├── config.py                            # ค่าคงที่กลาง (จังหวัด, horizons, timezone, thresholds)
-│   ├── fetch_daily.py                       # ดึง Open-Meteo + NASA FIRMS และ spatial join ด้วย GeoJSON
+│   ├── fetch_daily.py                       # ดึง Open-Meteo + NASA FIRMS (VIIRS NOAA-20 / failover NOAA-21) & GeoJSON spatial join
 │   ├── evaluate_daily.py                    # ประเมินผลรายวัน (PICP/MPIW/Winkler + MAE/RMSE) & อัปเดต Causal ACI 40 states
 │   ├── predict.py                           # ทำนาย Point + CQR-ACI Probabilistic Bands, SHAP 24h Peak, history upsert
-│   ├── sanity_check.py                      # 3-Point Gate: 7d bands, history intervals/alpha/sigma, 40-state ACI & SHAP
-│   └── notify.py                            # แจ้งเตือน Watch/Confirmed 24h ล่วงหน้าผ่าน Telegram / LINE Messaging API
+│   ├── sanity_check.py                      # 3-Point Gate + Freshness + FIRMS status check (`--strict-firms`)
+│   └── notify.py                            # แจ้งเตือน Watch/Confirmed 24h + Thai PCD AQI + FIRMS error note (Telegram/LINE)
 │
 ├── src/
 │   ├── data_collection/
@@ -95,6 +96,7 @@ pm2.5/
 │       ├── backtest_metrics.json            # ผล Point Backtest ปี 2025 (Phase 2)
 │       ├── probabilistic_backtest_metrics.json # ผล Ablation M0–M4, Regimes, Wilcoxon & Cost-Sensitive Alerting (Phase 3)
 │       ├── dashboard_data.csv               # ข้อมูลจริงย้อนหลัง + พยากรณ์ 7 วันล่าสุดสำหรับ Dashboard
+│       ├── firms_status.json                # สถานะการดึงจุดความร้อน NASA FIRMS รอบล่าสุด (ok/fallback_ok/error)
 │       ├── shap_latest.csv                  # SHAP values 24h peak ล่าสุด (8 จังหวัด × 59 features)
 │       └── openmeteo_firms_merged.csv       # ชุดข้อมูลรวมรายชั่วโมง 2023–2025 (210,432 แถว)
 │
@@ -105,7 +107,8 @@ pm2.5/
 │   └── aci_state.json                       # สถานะ Delayed-Feedback ACI 40 states (8 จังหวัด × 5 horizon buckets)
 │
 ├── tests/
-│   ├── test_fetch_daily.py                  # ทดสอบ retry/redaction, 8-day forecast, FIRMS guards & composite-key upsert
+│   ├── test_aqi.py                          # ทดสอบเกณฑ์ Thai PCD 2023 และ Thai AQI sub-index (PR #6)
+│   ├── test_fetch_daily.py                  # ทดสอบ retry/redaction, 8d forecast, FIRMS NOAA-20/21 failover & upsert
 │   ├── test_conformal_aci.py                # ทดสอบ Quantile Rearrangement, CQR Bands, Zero Leakage & 40-State ACI
 │   ├── test_train_quantile.py               # ทดสอบ Blocked Temporal CV (7d purge), .json->.ubj parity & size gate
 │   ├── test_benchmark_probabilistic.py      # ทดสอบ Leak-Free 2023 Encoder, M0/M1, Wilcoxon Holm & Alerting Cost
@@ -122,8 +125,9 @@ pm2.5/
 ├── pyproject.toml                           # การตั้งค่า ruff lint และ pytest
 ├── MATH_SPEC.md                             # ข้อกำหนดทางคณิตศาสตร์ฉบับเต็ม (Asymmetric CQR + Delayed ACI + Volatility)
 ├── PLAN.md                                  # พิมพ์เขียวการพัฒนาแยก Phase 0–6
-├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D29) และสถานะ Verification Gates
-├── requirements.txt                         # Dependencies สำหรับรันแอปและ pipeline
+├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D30) และสถานะ Verification Gates
+├── requirements.txt                         # Dependencies สำหรับ Dashboard และแอปทั้งหมด
+├── requirements-pipeline.txt                # Dependencies น้ำหนักเบาสำหรับ headless daily cron (ตัด streamlit/plotly)
 ├── requirements-dev.txt                     # Dependencies สำหรับทดสอบและ lint (pytest, ruff)
 ├── requirements-notebooks.txt               # Dependencies เสริมสำหรับ Jupyter Notebooks / กราฟออฟไลน์
 └── README.md
@@ -343,12 +347,21 @@ streamlit run app/main.py
 
 ---
 
-## 🆕 Changelog (`v3.0.0` → `v3.0.1` Hardening)
+## 🆕 Changelog (`v3.0.1` → `v3.0.2` Hotfix)
+
+- **NASA FIRMS Migration (`VIIRS_NOAA20_NRT` + `VIIRS_NOAA21_NRT` Failover):** ย้ายจาก `VIIRS_SNPP_NRT`/`SP` ที่ NASA/NOAA ยุติถาวรเมื่อ `2 พ.ย. 2026` มาใช้ **`VIIRS_NOAA20_NRT`** (ดาวเทียมเดี่ยว VIIRS 375 ม. เพื่อคงสเกลฟีเจอร์ตรงกับชุดเทรนเดิม) พร้อม auto-fallback ไป `VIIRS_NOAA21_NRT` และรองรับการ override ผ่าน env/var `FIRMS_SOURCE`
+- **Day-1 FIRMS Observability (Soft-Fail):** เขียน `data/processed/firms_status.json` แบบ atomic ทุกรอบ, พ่น GitHub Actions `::warning::` เมื่อ failover หรือล่ม, เพิ่มการตรวจ `firms_status.json` (+ `--strict-firms`) ใน `app/sanity_check.py`, และแทรกหมายเหตุเตือนใน `app/notify.py` เฉพาะเมื่อ `status == "error"`
+- **Daily Workflow Speedup:** แยก `requirements-pipeline.txt` (ตัด `streamlit` และ `plotly` ออกจาก `daily_fetch.yml`), ปรับ retry/timeout ใน `app/fetch_daily.py` (`timeout=30s`, `Retry-After <= 30s`, log เวลาแต่ละ section) และซิงค์เอกสารหลัง merge PR #6 (`app/aqi.py`, `tests/test_aqi.py`)
+
+<details>
+<summary><b>ประวัติ v3.0.0 → v3.0.1 Hardening</b></summary>
 
 - **Pipeline & Workflow Hardening:** ยกเลิก `fetch_forecast.py` ที่ซ้ำซ้อน, ปรับ `fetch_open_meteo()` เป็น `forecast_days=8` เพื่อครอบคลุมครบ 168h, ใช้ composite-key upsert + atomic writes ใน `app/fetch_daily.py`/`predict.py`/`evaluate_daily.py`, จัดลำดับ commit & push **ก่อน** `notify.py` พร้อม `concurrency` และ `sanity_check.py --check-freshness --require-probabilistic` ใน `.github/workflows/daily_fetch.yml`
 - **ACI, Alerting & Artifact Safety:** ปรับกลุ่ม ACI เป็นรอบ 24h (`_eval_cycle`) แก้ปัญหา `h7_24` เดิน 2 ขั้นต่อวัน, เพิ่ม retry/redaction + daily deduplication + เกณฑ์ Air4Thai ใน `app/notify.py`, และปรับ `train_xgboost.py` ให้เซฟ `.ubj` โดยไม่ลบ manifest/quantile v3
 - **Dashboard UX, Border Accuracy & Performance:** แก้ Sidebar "อัปเดตล่าสุด", ป้องกัน `NaN` ใน `pm25_level_info`/`frp`, ใช้ Shapely polygon แยกจุดความร้อนไทย–ประเทศเพื่อนบ้านแม่นยำ, อัปเกรด Expert Tab 2 + KPI #2 เป็น CQR-ACI, ล็อก `theme=None` บน Plotly ทุกตัว, เพิ่ม lazy tabs (`if tab.open:`), mtime-keyed cache และข้ามการโหลด quantile `.ubj` ใน Dashboard (`load_quantiles=False`)
 - **Repo Hygiene & CI:** แยก `requirements-notebooks.txt`, เพิ่ม `pyproject.toml` (`ruff` + `pytest`), เพิ่ม `LICENSE` (MIT), และอัปเกรด `.github/workflows/ci.yml` ให้รัน `ruff check`, artifact size gate, `pytest -v`, `sanity_check.py` และ `notify.py --dry-run --daily-summary`
+
+</details>
 
 <details>
 <summary><b>ประวัติ v2.0.0 → v3.0.0 Changelog</b></summary>
@@ -417,7 +430,7 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 
 | แหล่ง | ข้อมูล | ความถี่ |
 |---|---|---|
-| [NASA FIRMS VIIRS](https://firms.modaps.eosdis.nasa.gov/) | จุดความร้อน (Hotspot), Fire Radiative Power (FRP) | รายวัน |
+| [NASA FIRMS VIIRS](https://firms.modaps.eosdis.nasa.gov/) | จุดความร้อน (Hotspot), Fire Radiative Power (FRP) — `VIIRS_NOAA20_NRT` + failover `VIIRS_NOAA21_NRT` | รายวัน |
 | [Open-Meteo](https://open-meteo.com/) | อุณหภูมิ, ความชื้น, ฝน, ลม, ความกดอากาศ | รายชั่วโมง |
 | [Open-Meteo Air Quality](https://open-meteo.com/) | PM2.5 (ค่าจริง + พยากรณ์สำหรับเทียบ Benchmark แบบ Live) | รายชั่วโมง |
 

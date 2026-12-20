@@ -850,3 +850,76 @@ def test_orange_exceedance_enriches_telegram_and_line_payloads(
         assert "เริ่มมีผลกระทบต่อสุขภาพ (Thai AQI 101)" in payload_text
         assert "เทียบเท่ารายชั่วโมง" in payload_text
 
+
+def test_notify_appends_firms_warning_only_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    monkeypatch.delenv("NOTIFY_THRESHOLD", raising=False)
+    monkeypatch.delenv("DASHBOARD_URL", raising=False)
+    now_th = pd.Timestamp("2026-12-20 06:30:00")
+    status_path = tmp_path / "firms_status.json"
+
+    calm_path = tmp_path / "dashboard_calm.csv"
+    _write_dashboard_csv(
+        calm_path,
+        [
+            {
+                "Datetime": "2026-12-20 12:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 20.0,
+                "is_predicted": True,
+                "pm25_p50": 20.0,
+                "ci90_upper": 30.0,
+                "prob_gt_37_5": 0.05,
+                "prob_gt_75_0": 0.05,
+            }
+        ],
+    )
+    alert_path = tmp_path / "dashboard_alert.csv"
+    _write_dashboard_csv(
+        alert_path,
+        [
+            {
+                "Datetime": "2026-12-20 12:00:00",
+                "Province": "Chiang Rai",
+                "PM25": float("nan"),
+                "predicted": 45.0,
+                "is_predicted": True,
+                "pm25_p50": 45.0,
+                "ci90_upper": 60.0,
+                "prob_gt_37_5": 0.80,
+                "prob_gt_75_0": 0.05,
+            }
+        ],
+    )
+
+    # Absent status file -> no warning note
+    msg_absent = build_alert_message(
+        data_path=calm_path, now_th=now_th, daily_summary=True, firms_status_path=status_path
+    )
+    assert msg_absent is not None
+    assert notify.FIRMS_DEGRADED_NOTE_TH not in msg_absent
+
+    # status='ok' and 'fallback_ok' -> no warning note
+    for good_status in ("ok", "fallback_ok"):
+        status_path.write_text(json.dumps({"status": good_status}), encoding="utf-8")
+        msg_ok = build_alert_message(
+            data_path=calm_path, now_th=now_th, daily_summary=True, firms_status_path=status_path
+        )
+        assert msg_ok is not None
+        assert notify.FIRMS_DEGRADED_NOTE_TH not in msg_ok
+
+    # status='error' -> warning note appended in both calm summary and alert messages
+    status_path.write_text(json.dumps({"status": "error", "error": "down"}), encoding="utf-8")
+    msg_calm_err = build_alert_message(
+        data_path=calm_path, now_th=now_th, daily_summary=True, firms_status_path=status_path
+    )
+    msg_alert_err = build_alert_message(
+        data_path=alert_path, now_th=now_th, daily_summary=False, firms_status_path=status_path
+    )
+    assert msg_calm_err is not None and notify.FIRMS_DEGRADED_NOTE_TH in msg_calm_err
+    assert msg_alert_err is not None and notify.FIRMS_DEGRADED_NOTE_TH in msg_alert_err
+

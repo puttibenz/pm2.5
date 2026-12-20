@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -305,6 +306,7 @@ def test_daily_fetch_workflow_enforces_causal_order() -> None:
     content = wf_path.read_text(encoding="utf-8")
 
     assert "fetch_forecast.py" not in content, "Retired fetch_forecast.py must not be in daily_fetch.yml"
+    assert "requirements-pipeline.txt" in content, "daily_fetch.yml must install lean requirements-pipeline.txt"
     assert "concurrency:" in content, "daily_fetch.yml must define a concurrency group"
     assert "git pull --rebase --autostash" in content, "daily_fetch.yml must rebase before push"
     assert "continue-on-error: true" in content, "notify step must not abort after commit/push"
@@ -419,4 +421,35 @@ def test_sanity_check_require_probabilistic_dashboard_metrics_and_corrupt_aci(
     bad_met.loc[0, "picp_90"] = 1.25
     bad_met.to_csv(metrics_path, index=False)
     assert run_sanity_checks(**p_met, metrics_path=metrics_path) is False
+
+
+def test_sanity_check_firms_status_soft_warn_and_strict_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = _create_valid_v3_sanity_bundle(tmp_path / "firms_status_bundle")
+    status_path = tmp_path / "firms_status_bundle" / "firms_status.json"
+
+    # 1. ok and fallback_ok pass both normal & strict modes
+    for good_status, src in (("ok", "VIIRS_NOAA20_NRT"), ("fallback_ok", "VIIRS_NOAA21_NRT")):
+        status_path.write_text(
+            json.dumps({"schema_version": 1, "status": good_status, "source": src, "rows": 42}),
+            encoding="utf-8",
+        )
+        assert run_sanity_checks(**paths, firms_status_path=status_path) is True
+        assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=True) is True
+
+    # 2. error passes with soft warning when strict_firms=False, fails when strict_firms=True
+    status_path.write_text(
+        json.dumps({"schema_version": 1, "status": "error", "source": None, "rows": 0, "error": "timeout"}),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=False) is True
+    assert "[WARN] firms_status: error" in capsys.readouterr().out
+    assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=True) is False
+
+    # 3. Corrupt JSON always fails regardless of strict_firms
+    status_path.write_text("{bad json", encoding="utf-8")
+    assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=False) is False
+    assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=True) is False
 
