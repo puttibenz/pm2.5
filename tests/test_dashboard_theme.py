@@ -998,24 +998,25 @@ def test_format_model_caption_with_load_quantiles_false_and_plotly_theme_none_as
     caption = app_main._format_model_caption(lite_bundle, lite_bundle["feature_list"])
     assert "+ CQR-ACI" in caption
 
-    # 2. AST verification: every st.plotly_chart() call in app/main.py explicitly passes theme=None
-    main_src = (REPO_ROOT / "app" / "main.py").read_text(encoding="utf-8")
-    tree = ast.parse(main_src)
-    plotly_calls: list[ast.Call] = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "plotly_chart"
-        ):
-            plotly_calls.append(node)
+    # 2. AST verification: every st.plotly_chart() call in app/main.py and app/ui/*.py explicitly passes theme=None
+    scan_paths = [REPO_ROOT / "app" / "main.py", *sorted((REPO_ROOT / "app" / "ui").glob("*.py"))]
+    plotly_calls: list[tuple[str, ast.Call]] = []
+    for path in scan_paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "plotly_chart"
+            ):
+                plotly_calls.append((path.name, node))
 
     assert len(plotly_calls) >= 13
-    for call in plotly_calls:
+    for fname, call in plotly_calls:
         theme_kws = [kw for kw in call.keywords if kw.arg == "theme"]
-        assert len(theme_kws) == 1, f"st.plotly_chart at line {call.lineno} missing theme=None"
+        assert len(theme_kws) == 1, f"st.plotly_chart in {fname}:{call.lineno} missing theme=None"
         val_node = theme_kws[0].value
         assert isinstance(val_node, ast.Constant) and val_node.value is None, (
-            f"st.plotly_chart at line {call.lineno} must pass theme=None"
+            f"st.plotly_chart in {fname}:{call.lineno} must pass theme=None"
         )
 
