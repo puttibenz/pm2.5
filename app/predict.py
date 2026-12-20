@@ -410,7 +410,7 @@ def run_direct_predict(
     cal = bundle.get("calibration")
     has_prob = bool(q_models) and isinstance(cal, Mapping) and bool(cal.get("buckets"))
     manifest = bundle.get("manifest") if isinstance(bundle.get("manifest"), Mapping) else {}
-    if manifest.get("quantile_models") and not has_prob:
+    if manifest is not None and manifest.get("quantile_models") and not has_prob:
         raise ValueError(
             "Probabilistic quantile models are declared in model_manifest.json, "
             "but quantile_models or conformal calibration artifacts were not loaded."
@@ -523,7 +523,7 @@ def run_direct_predict(
             fire_i = float(
                 compute_fire_intensity(hs_72h, frp_72h, s_hs_cal, s_frp_cal, clip_max=fire_clip)
             )
-            alpha_target = float(cal.get("alpha_target", DEFAULT_ALPHA_TARGET))
+            alpha_target = float(cal.get("alpha_target", DEFAULT_ALPHA_TARGET)) if cal is not None else DEFAULT_ALPHA_TARGET
             alpha_min = float(aci_cfg.get("alpha_min", DEFAULT_ALPHA_MIN))
             w_vol = float(vol_cfg.get("w_vol", DEFAULT_W_VOL))
             eps_v = float(vol_cfg.get("eps_v", DEFAULT_EPS_V))

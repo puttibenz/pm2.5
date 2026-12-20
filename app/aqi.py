@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import TypedDict
+from collections.abc import Mapping
+from typing import Any, TypedDict
 
 HOURLY_AQI_DISCLAIMER_TH = (
     "หมายเหตุ: ค่า Thai AQI ที่แสดงเป็นดัชนีย่อยเทียบเท่ารายชั่วโมงจากค่า PM2.5 พยากรณ์ "
@@ -161,7 +162,7 @@ def classify_pm25(pm25_ugm3: float | int | None) -> ThaiAQIClassification:
     return _missing_result()
 
 
-def format_thai_aqi_short(classification: ThaiAQIClassification) -> str:
+def format_thai_aqi_short(classification: Mapping[str, Any]) -> str:
     """Format a compact hourly-equivalent Thai AQI label from a classification dict."""
     aqi = classification.get("thai_aqi")
     if aqi is None:

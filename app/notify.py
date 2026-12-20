@@ -139,7 +139,7 @@ def send_telegram(
             if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
                 headers = getattr(response, "headers", None)
                 retry_after = _parse_retry_after(
-                    headers.get("Retry-After") if hasattr(headers, "get") else None
+                    headers.get("Retry-After") if headers is not None and hasattr(headers, "get") else None
                 )
                 wait = retry_after if retry_after is not None else backoff * (2 ** (attempt - 1))
                 print(
@@ -220,7 +220,7 @@ def send_line_messaging(
             if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
                 resp_headers = getattr(response, "headers", None)
                 retry_after = _parse_retry_after(
-                    resp_headers.get("Retry-After") if hasattr(resp_headers, "get") else None
+                    resp_headers.get("Retry-After") if resp_headers is not None and hasattr(resp_headers, "get") else None
                 )
                 wait = retry_after if retry_after is not None else backoff * (2 ** (attempt - 1))
                 print(

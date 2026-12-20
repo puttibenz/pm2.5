@@ -391,7 +391,7 @@ def _format_model_caption(model_bundle: dict, feature_names: list[str]) -> str:
     model_label = label_map.get(model_type, "XGBoost")
     manifest = model_bundle.get("manifest") if isinstance(model_bundle.get("manifest"), dict) else {}
     has_prob_bundle = (
-        bool(model_bundle.get("quantile_models") or manifest.get("quantile_models"))
+        bool(model_bundle.get("quantile_models") or (manifest is not None and manifest.get("quantile_models")))
         and bool(model_bundle.get("calibration"))
     )
     suffix = " + CQR-ACI" if (model_type == "direct_residual" and has_prob_bundle) else ""

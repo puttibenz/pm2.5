@@ -5,7 +5,9 @@ from __future__ import annotations
 import functools
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -293,13 +295,13 @@ def pcd_badge_style(hex_color: str, dark_mode: bool = False) -> dict[str, str]:
 
 
 def render_pcd_pill_html(
-    info: dict,
+    info: Mapping[str, Any],
     dark_mode: bool = False,
     include_aqi: bool = True,
     font_size_px: int = 11,
 ) -> str:
     """Render an inline high-contrast Thai PCD color badge with optional Thai AQI sub-index."""
-    sty = pcd_badge_style(info.get("hex_color") or info.get("color", "#94A3B8"), dark_mode=dark_mode)
+    sty = pcd_badge_style(str(info.get("hex_color") or info.get("color", "#94A3B8")), dark_mode=dark_mode)
     label_th = info.get("level_th") or info.get("label", "ไม่มีข้อมูล")
     emoji = info.get("emoji", "⚪")
     aqi_suffix = f" · {format_thai_aqi_short(info)}" if include_aqi else ""

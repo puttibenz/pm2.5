@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -216,7 +218,7 @@ def _render_institutional_action_cards(
 
     is_any_alert = tier_code != "NORMAL"
 
-    groups = [
+    groups: list[dict[str, Any]] = [
         {
             "title": "🏥 โรงพยาบาล & คลินิก",
             "alert": is_any_alert,
@@ -307,7 +309,7 @@ def render_simple_air_summary(
     prov_th = get_province_display_name(province)
 
     has_fore = p50_max_24h is not None and np.isfinite(float(p50_max_24h))
-    fore_peak = float(p50_max_24h) if has_fore else float(pm25_now)
+    fore_peak = float(p50_max_24h) if (has_fore and p50_max_24h is not None) else float(pm25_now)
     worst_pm25 = max(float(pm25_now), fore_peak)
 
     info_now = pm25_level_info(float(pm25_now), dark_mode=dark_mode)
@@ -335,7 +337,7 @@ def render_simple_air_summary(
             f"<b style=\"color: {sty_fore['text_accent']}; font-family: 'Plus Jakarta Sans', sans-serif; font-size: 16px;\">~{fore_peak:.0f}</b> µg/m³"
             f" · <span style=\"color: {sty_fore['text_accent']}; font-weight: 700;\">{format_thai_aqi_short(info_fore)}</span>"
         )
-        if has_upper and float(ci90_upper_max_24h) > fore_peak + 1.0:
+        if ci90_upper_max_24h is not None and has_upper and float(ci90_upper_max_24h) > fore_peak + 1.0:
             u90_val = float(ci90_upper_max_24h)
             info_u90 = pm25_level_info(u90_val, dark_mode=dark_mode)
             sty_u90 = pcd_badge_style(info_u90["hex_color"], dark_mode=dark_mode)
@@ -346,7 +348,7 @@ def render_simple_air_summary(
                 f"display: inline-block; white-space: nowrap;\">"
                 f"อาจพุ่งได้ถึง {u90_val:.0f} ({format_thai_aqi_short(info_u90)})</span>"
             )
-        if has_upper and float(ci90_upper_max_24h) >= 37.5 and worst_pm25 < 37.5:
+        if ci90_upper_max_24h is not None and has_upper and float(ci90_upper_max_24h) >= 37.5 and worst_pm25 < 37.5:
             tier_code, _ = classify_risk_tier(fore_peak, float(ci90_upper_max_24h))
             w_label, w_color = risk_tier_badge(tier_code, simple_mode=True, dark_mode=dark_mode)
             watch_callout_html = (
@@ -472,7 +474,7 @@ def render_alert_section(
         and np.isfinite(float(p50_max))
         and np.isfinite(float(ci90_upper_max))
     )
-    headline_val = float(p50_max) if has_prob else float(pm25_max)
+    headline_val = float(p50_max) if (has_prob and p50_max is not None) else float(pm25_max)
     info = pm25_level_info(headline_val, dark_mode=dark_mode)
     sty = pcd_badge_style(info["hex_color"], dark_mode=dark_mode)
     trend_icon = "📈" if pm25_trend > 2 else "📉" if pm25_trend < -2 else "➡️"
@@ -490,7 +492,7 @@ def render_alert_section(
         f"<b style=\"color: {sty['text_accent']}; font-size: 16px; font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 800; background: {sty['tint_bg']}; padding: 2px 8px; border-radius: 6px; border: 1px solid {sty['border']};\">{headline_val:.1f} µg/m³</b>"
     )
 
-    if has_prob:
+    if has_prob and p50_max is not None and ci90_upper_max is not None:
         p50_v = float(p50_max)
         u90_v = float(ci90_upper_max)
         tier_code, _ = classify_risk_tier(p50_v, u90_v)
@@ -571,7 +573,7 @@ def render_alert_section(
     _render_institutional_action_cards(
         headline_val,
         pal,
-        ci90_upper_max=float(ci90_upper_max) if has_prob else None,
+        ci90_upper_max=float(ci90_upper_max) if (has_prob and ci90_upper_max is not None) else None,
         dark_mode=dark_mode,
     )
 
@@ -633,8 +635,8 @@ def get_shap_summary_html(
     X_latest: pd.DataFrame,
     feature_names: list,
     pm25_pred: float,
-    precomputed_shap: pd.DataFrame = None,
-    province: str = None,
+    precomputed_shap: pd.DataFrame | None = None,
+    province: str | None = None,
     target_datetime: str | pd.Timestamp | None = None,
     horizon_h: int | None = None,
 ) -> str:
@@ -691,8 +693,8 @@ def get_plain_shap_factors_html(
     X_latest: pd.DataFrame,
     feature_names: list,
     pm25_pred: float | None,
-    precomputed_shap: pd.DataFrame = None,
-    province: str = None,
+    precomputed_shap: pd.DataFrame | None = None,
+    province: str | None = None,
     target_datetime: str | pd.Timestamp | None = None,
     horizon_h: int | None = None,
 ) -> str:

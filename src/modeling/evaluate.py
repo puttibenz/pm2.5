@@ -626,7 +626,7 @@ def evaluate_recursive_2025(
     )
 
     recursive_results = _summarize_2025_horizons(
-        y_true_fut, preds_xgb, preds_persistence, preds_diurnal
+        y_true_fut, preds_xgb, preds_persistence, np.asarray(preds_diurnal, dtype=float)
     )
     backtest_meta = {
         "origin_start": str(origins[0]),
@@ -729,7 +729,7 @@ def evaluate_direct_2025(
     )
 
     direct_results = _summarize_2025_horizons(
-        y_true_fut, preds_direct, preds_persistence, preds_diurnal
+        y_true_fut, preds_direct, preds_persistence, np.asarray(preds_diurnal, dtype=float)
     )
     backtest_meta = {
         "origin_start": str(origins[0]),
