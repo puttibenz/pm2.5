@@ -12,6 +12,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import requests
@@ -193,6 +194,7 @@ def send_line_messaging(
         "Content-Type": "application/json",
     }
 
+    payload: dict[str, Any]
     if target_id:
         url = "https://api.line.me/v2/bot/message/push"
         payload = {

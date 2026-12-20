@@ -68,7 +68,8 @@ def fetch_chunk(start: date, end: date) -> pd.DataFrame | None:
         return df
 
     except requests.exceptions.HTTPError as e:
-        print(f"\n  ⚠️  HTTP Error {e.response.status_code}: {start_str} ({days} วัน)")
+        status_code = e.response.status_code if e.response is not None else "unknown"
+        print(f"\n  ⚠️  HTTP Error {status_code}: {start_str} ({days} วัน)")
         return None
     except Exception as e:
         print(f"\n  ⚠️  Error: {e} — {start_str}")
