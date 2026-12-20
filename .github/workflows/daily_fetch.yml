@@ -34,18 +34,18 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
+          cache-dependency-path: requirements-pipeline.txt
 
-      # 3. ติดตั้ง dependencies
+      # 3. ติดตั้ง dependencies เฉพาะ headless pipeline (ตัด streamlit/plotly ออก)
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements-pipeline.txt
 
-      # 4. รัน fetch script (Weather 8d + AQ 7d + FIRMS 5d พร้อม composite-key upsert)
+      # 4. รัน fetch script (Weather 8d + AQ 7d + FIRMS 5d NOAA-20/21 failover พร้อม composite-key upsert)
       # MAP_KEY เก็บใน GitHub Secrets (Settings → Secrets → Actions)
       - name: Fetch daily data
         env:
           MAP_KEY: ${{ secrets.MAP_KEY }}
+          FIRMS_SOURCE: ${{ vars.FIRMS_SOURCE }}
         run: python app/fetch_daily.py
 
       # 5. ประเมินผลพยากรณ์ที่ครบกำหนดและอัปเดต ACI state แบบ Causal ก่อนพยากรณ์รอบใหม่

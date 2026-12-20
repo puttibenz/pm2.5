@@ -32,6 +32,7 @@ DEFAULT_METRICS_PATH = REPO_ROOT / "predictions" / "model_metrics.csv"
 DEFAULT_FEATURE_LIST_PATH = REPO_ROOT / "artifacts" / "feature_list.json"
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "artifacts" / "model_manifest.json"
 DEFAULT_ACI_STATE_PATH = REPO_ROOT / "predictions" / "aci_state.json"
+DEFAULT_FIRMS_STATUS_PATH = REPO_ROOT / "data" / "processed" / "firms_status.json"
 
 MIN_PRED_ROWS_PER_PROVINCE = 144
 REQUIRED_METRICS_COLS = [
@@ -832,6 +833,47 @@ def _check_aci_state(
     return f"aci_state: {checked_states} states (total_updates={total_updates})"
 
 
+def _check_firms_status(
+    status_path: Path,
+    errors: list[str],
+    *,
+    strict_firms: bool = False,
+) -> str | None:
+    if not status_path.exists():
+        if strict_firms:
+            errors.append(f"firms_status.json not found: {status_path}")
+        return None
+
+    try:
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"Failed to parse firms_status.json ({status_path}): {exc}")
+        return None
+
+    if not isinstance(payload, dict):
+        errors.append("firms_status.json root must be a JSON object")
+        return None
+
+    status = payload.get("status")
+    if status not in {"ok", "fallback_ok", "error"}:
+        errors.append(
+            f"firms_status.json invalid status={status!r} (expected ok/fallback_ok/error)"
+        )
+        return None
+
+    src = payload.get("source") or "none"
+    rows = payload.get("rows", 0)
+    err_txt = payload.get("error")
+    if status == "error":
+        if strict_firms:
+            errors.append(f"firms_status.json reports FIRMS failure: {err_txt}")
+        else:
+            print(f"  [WARN] firms_status: error ({err_txt})")
+        return "firms_status: error (soft-warn)"
+
+    return f"firms_status: {status} (source={src}, rows={rows})"
+
+
 def run_sanity_checks(
     pred_path: Path | str | None = None,
     shap_path: Path | str | None = None,
@@ -843,14 +885,16 @@ def run_sanity_checks(
     manifest_path: Path | str | None = None,
     aci_state_path: Path | str | None = None,
     metrics_path: Path | str | None = None,
+    firms_status_path: Path | str | None = None,
     check_freshness: bool = False,
     max_age_hours: float = 36.0,
     require_probabilistic: bool = False,
+    strict_firms: bool = False,
     now_th: pd.Timestamp | datetime | str | None = None,
 ) -> bool:
     """
     Validate predictions_7d.csv, shap_latest.csv, predictions_history.csv, dashboard_data.csv,
-    model_metrics.csv (when present), and predictions/aci_state.json.
+    model_metrics.csv (when present), predictions/aci_state.json, and firms_status.json (when present).
     Returns True if all checks pass, False otherwise (printing diagnostics).
     """
     pred_p = Path(pred_path) if pred_path is not None else DEFAULT_PRED_PATH
@@ -924,6 +968,25 @@ def run_sanity_checks(
     elif pred_path is None and history_path is None and DEFAULT_ACI_STATE_PATH.exists():
         aci_summary = _check_aci_state(DEFAULT_ACI_STATE_PATH, errors, require_exists=False)
 
+    firms_summary: str | None = None
+    if firms_status_path is not None:
+        firms_summary = _check_firms_status(
+            Path(firms_status_path), errors, strict_firms=strict_firms
+        )
+    elif strict_firms:
+        firms_summary = _check_firms_status(
+            DEFAULT_FIRMS_STATUS_PATH, errors, strict_firms=True
+        )
+    elif (
+        pred_path is None
+        and history_path is None
+        and dashboard_path is None
+        and DEFAULT_FIRMS_STATUS_PATH.exists()
+    ):
+        firms_summary = _check_firms_status(
+            DEFAULT_FIRMS_STATUS_PATH, errors, strict_firms=False
+        )
+
     if errors:
         print(f"Sanity check FAILED ({len(errors)} issue(s)):")
         for err in errors:
@@ -931,7 +994,15 @@ def run_sanity_checks(
         return False
 
     print("Sanity check PASSED:")
-    for item in (dash_summary, pred_summary, shap_summary, hist_summary, metrics_summary, aci_summary):
+    for item in (
+        dash_summary,
+        pred_summary,
+        shap_summary,
+        hist_summary,
+        metrics_summary,
+        aci_summary,
+        firms_summary,
+    ):
         if item:
             print(f"  [PASS] {item}")
     return True
@@ -949,6 +1020,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--feature-list-path", type=Path, default=None)
     parser.add_argument("--manifest-path", type=Path, default=None)
     parser.add_argument("--aci-state-path", type=Path, default=None)
+    parser.add_argument("--firms-status-path", type=Path, default=None)
     parser.add_argument(
         "--check-freshness",
         action="store_true",
@@ -965,6 +1037,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail if v3 probabilistic columns, horizons, or aci_state.json are missing.",
     )
+    parser.add_argument(
+        "--strict-firms",
+        action="store_true",
+        help="Fail if firms_status.json is missing or reports status='error'.",
+    )
     args = parser.parse_args(argv)
 
     passed = run_sanity_checks(
@@ -976,9 +1053,11 @@ def main(argv: list[str] | None = None) -> int:
         feature_list_path=args.feature_list_path,
         manifest_path=args.manifest_path,
         aci_state_path=args.aci_state_path,
+        firms_status_path=args.firms_status_path,
         check_freshness=args.check_freshness,
         max_age_hours=args.max_age_hours,
         require_probabilistic=args.require_probabilistic,
+        strict_firms=args.strict_firms,
     )
     return 0 if passed else 1
 

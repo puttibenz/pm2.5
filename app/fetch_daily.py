@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tempfile
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -23,6 +24,10 @@ load_dotenv()  # โหลดตัวแปรสภาพแวดล้อม
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 FIRMS_REQUIRED_COLUMNS = {"acq_date", "latitude", "longitude", "frp", "confidence"}
 FIRMS_RECENT_COLUMNS = ["acq_date", "latitude", "longitude", "frp", "confidence", "type"]
+DEFAULT_FIRMS_SOURCE = "VIIRS_NOAA20_NRT"
+FALLBACK_FIRMS_SOURCE = "VIIRS_NOAA21_NRT"
+FIRMS_STATUS_FILENAME = "firms_status.json"
+MAX_RETRY_AFTER_SECONDS = 30.0
 
 
 def _redact_secret(text: str, secret: str | None = None) -> str:
@@ -61,6 +66,33 @@ def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
         raise
 
 
+def _atomic_write_json(payload: dict, path: Path) -> None:
+    """Atomically write a JSON object via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(payload, tmp, ensure_ascii=False, indent=2)
+            tmp.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def _parse_retry_after(raw_value: str | None) -> float | None:
     """Parse numeric Retry-After header seconds if valid and non-negative."""
     if raw_value is None:
@@ -68,7 +100,7 @@ def _parse_retry_after(raw_value: str | None) -> float | None:
     try:
         secs = float(str(raw_value).strip())
         if secs >= 0.0:
-            return min(secs, 300.0)
+            return min(secs, MAX_RETRY_AFTER_SECONDS)
     except (TypeError, ValueError):
         return None
     return None
@@ -77,9 +109,9 @@ def _parse_retry_after(raw_value: str | None) -> float | None:
 def _get_with_retry(
     url: str,
     params: dict | None = None,
-    timeout: int = 120,
-    retries: int = 5,
-    backoff: float = 5.0,
+    timeout: int = 30,
+    retries: int = 3,
+    backoff: float = 2.0,
 ) -> requests.Response:
     """GET request with exponential-backoff retry on timeout, connection error, HTTP 429 and 5xx."""
     safe_url = _redact_secret(url)
@@ -205,6 +237,7 @@ def fetch_all_meteo(allow_partial: bool = False) -> pd.DataFrame:
     meteo_frames = []
     failed = []
 
+    t0 = time.monotonic()
     for province, coords in NORTHERN_CITIES.items():
         print(f"  Fetching meteo: {province}...")
         try:
@@ -213,10 +246,11 @@ def fetch_all_meteo(allow_partial: bool = False) -> pd.DataFrame:
             combined = meteo.merge(pm25[["Datetime", "PM25", "Province"]],
                                    on=["Datetime", "Province"], how="left")
             meteo_frames.append(combined)
-            time.sleep(0.5)  # rate limit
+            time.sleep(0.2)  # rate limit
         except Exception as e:
             print(f"  ERROR {province}: {_redact_secret(str(e))}")
             failed.append(province)
+    print(f"  Open-Meteo completed in {time.monotonic() - t0:.1f}s")
 
     if not meteo_frames:
         raise RuntimeError(
@@ -235,9 +269,17 @@ def fetch_all_meteo(allow_partial: bool = False) -> pd.DataFrame:
 # ══════════════════════════════════════════════════════════════
 # 2. NASA FIRMS — ดึง Fire Hotspot วันล่าสุด
 # ══════════════════════════════════════════════════════════════
-def fetch_firms(days_back: int = 3, api_key: str | None = None) -> pd.DataFrame:
+def fetch_firms(
+    days_back: int = 3,
+    api_key: str | None = None,
+    *,
+    source: str | None = None,
+    timeout: int = 30,
+    retries: int = 2,
+    backoff: float = 2.0,
+) -> pd.DataFrame:
     """
-    ดึง VIIRS hotspot ย้อนหลัง N วัน
+    ดึง VIIRS hotspot ย้อนหลัง N วัน (ค่าเริ่มต้น VIIRS_NOAA20_NRT หลัง Suomi NPP ยุติ 2 พ.ย. 2026)
     bounding box ครอบภูมิภาค GMS: 13-26N, 92-106E
     """
     resolved_key = api_key if api_key is not None else FIRMS_API_KEY
@@ -245,15 +287,20 @@ def fetch_firms(days_back: int = 3, api_key: str | None = None) -> pd.DataFrame:
     if not key:
         raise ValueError("MAP_KEY env var is missing or empty")
 
-    # FIRMS API: CSV format, ระบุ bbox และจำนวนวัน
+    resolved_source = (
+        (source if source is not None else os.getenv("FIRMS_SOURCE", "")).strip()
+        or DEFAULT_FIRMS_SOURCE
+    )
+
+    # FIRMS API: CSV format, ระบุ source, bbox และจำนวนวัน
     url = (
         f"https://firms.modaps.eosdis.nasa.gov/api/area/csv"
-        f"/{key}/VIIRS_SNPP_NRT"
+        f"/{key}/{resolved_source}"
         f"/92.0,13.0,106.0,26.0"  # GMS bbox: west,south,east,north
         f"/{days_back}"           # ย้อนหลังกี่วัน
     )
 
-    r = _get_with_retry(url, timeout=60)
+    r = _get_with_retry(url, timeout=timeout, retries=retries, backoff=backoff)
     body = (r.text or "").strip()
     if not body:
         raise ValueError("FIRMS returned an empty response body")
@@ -290,8 +337,104 @@ def fetch_firms(days_back: int = 3, api_key: str | None = None) -> pd.DataFrame:
         print("  WARNING: 'type' column missing from FIRMS response, skipping type filter")
     df = df[mask].copy()
 
-    print(f"  FIRMS: {len(df)} hotspots (last {days_back} days)")
+    print(f"  FIRMS ({resolved_source}): {len(df)} hotspots (last {days_back} days)")
     return df
+
+
+def _is_non_retryable_key_error(exc: Exception) -> bool:
+    """Return True when the error indicates a missing/invalid MAP_KEY (no point trying fallback)."""
+    return "map_key" in str(exc).lower()
+
+
+def fetch_firms_with_fallback(
+    days_back: int = 5,
+    api_key: str | None = None,
+    *,
+    primary_source: str | None = None,
+    fallback_source: str | None = FALLBACK_FIRMS_SOURCE,
+    timeout: int = 30,
+    retries: int = 2,
+    backoff: float = 2.0,
+) -> tuple[pd.DataFrame | None, dict]:
+    """Fetch FIRMS hotspots from primary source with automatic single-satellite failover."""
+    primary = (
+        (primary_source if primary_source is not None else os.getenv("FIRMS_SOURCE", "")).strip()
+        or DEFAULT_FIRMS_SOURCE
+    )
+    fallback = (fallback_source or "").strip()
+
+    try:
+        df = fetch_firms(
+            days_back=days_back,
+            api_key=api_key,
+            source=primary,
+            timeout=timeout,
+            retries=retries,
+            backoff=backoff,
+        )
+        return df, {
+            "schema_version": 1,
+            "status": "ok",
+            "source": primary,
+            "primary_source": primary,
+            "fallback_used": False,
+            "rows": int(len(df)),
+            "error": None,
+            "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+    except Exception as primary_exc:
+        primary_err = _redact_secret(str(primary_exc), api_key)
+        if _is_non_retryable_key_error(primary_exc) or not fallback or fallback == primary:
+            print(f"::warning title=NASA FIRMS Unavailable::FIRMS fetch failed on {primary}: {primary_err}")
+            return None, {
+                "schema_version": 1,
+                "status": "error",
+                "source": None,
+                "primary_source": primary,
+                "fallback_used": False,
+                "rows": 0,
+                "error": f"{primary}: {primary_err}",
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+
+        print(
+            f"::warning title=NASA FIRMS Failover::Primary {primary} failed ({primary_err}); "
+            f"trying fallback {fallback}"
+        )
+        try:
+            df = fetch_firms(
+                days_back=days_back,
+                api_key=api_key,
+                source=fallback,
+                timeout=timeout,
+                retries=retries,
+                backoff=backoff,
+            )
+            return df, {
+                "schema_version": 1,
+                "status": "fallback_ok",
+                "source": fallback,
+                "primary_source": primary,
+                "fallback_used": True,
+                "rows": int(len(df)),
+                "error": f"primary {primary} failed: {primary_err}",
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
+        except Exception as fb_exc:
+            fb_err = _redact_secret(str(fb_exc), api_key)
+            print(
+                f"::warning title=NASA FIRMS Unavailable::Both {primary} and {fallback} failed: {fb_err}"
+            )
+            return None, {
+                "schema_version": 1,
+                "status": "error",
+                "source": None,
+                "primary_source": primary,
+                "fallback_used": True,
+                "rows": 0,
+                "error": f"{primary}: {primary_err} | {fallback}: {fb_err}",
+                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+            }
 
 
 def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
@@ -462,10 +605,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = _parse_args()
+    t_start = time.monotonic()
     print(f"[{datetime.now(BANGKOK_TZ).strftime('%Y-%m-%d %H:%M')} ICT] Starting daily fetch...")
 
     # Open Meteo
     print("\nOpen Meteo + PM2.5:")
+    t_meteo = time.monotonic()
     meteo_df = fetch_all_meteo(allow_partial=args.allow_partial)
     append_to_master(
         meteo_df,
@@ -473,13 +618,18 @@ if __name__ == "__main__":
         date_col="Datetime",
         key_cols=["Datetime", "Province"],
     )
+    print(f"  Meteo section total: {time.monotonic() - t_meteo:.1f}s")
 
-    # FIRMS — ดึง 5 วัน (max ที่ FIRMS API รองรับ: 1-5) เพื่อให้แผนที่ใน dashboard มีข้อมูล
+    # FIRMS — ดึง 5 วัน (max ที่ FIRMS API รองรับ: 1-5) พร้อม failover ไป NOAA-21
     print("\nNASA FIRMS:")
+    t_firms = time.monotonic()
     hotspot_path = PROCESSED_DATA_DIR / "firms_recent_hotspots.csv"
-    try:
-        firms_raw = fetch_firms(days_back=5)
+    firms_status_path = PROCESSED_DATA_DIR / FIRMS_STATUS_FILENAME
+    firms_raw, firms_status = fetch_firms_with_fallback(days_back=5)
+    _atomic_write_json(firms_status, firms_status_path)
+    print(f"  Saved -> {firms_status_path.name} (status={firms_status['status']})")
 
+    if firms_raw is not None:
         # บันทึก raw hotspots สำหรับแผนที่ใน Streamlit (overwrite ทุกวันแบบ atomic)
         _atomic_write_csv(firms_raw, hotspot_path)
         print(f"  Saved -> firms_recent_hotspots.csv  ({len(firms_raw):,} rows)")
@@ -492,10 +642,11 @@ if __name__ == "__main__":
             date_col="date",
             key_cols=["date", "Province"],
         )
-    except Exception as e:
-        print(f"  WARNING: FIRMS fetch ล้มเหลว ({_redact_secret(str(e))})")
+    else:
+        print(f"  WARNING: FIRMS fetch ล้มเหลว ({firms_status['error']})")
         print("  ข้ามขั้นตอน FIRMS — เขียนไฟล์ hotspot ว่างแทนเพื่อไม่ให้ข้อมูลเก่าค้าง")
         empty_hotspots = pd.DataFrame(columns=FIRMS_RECENT_COLUMNS)
         _atomic_write_csv(empty_hotspots, hotspot_path)
+    print(f"  FIRMS section total: {time.monotonic() - t_firms:.1f}s")
 
-    print("\nDone.")
+    print(f"\nDone in {time.monotonic() - t_start:.1f}s.")

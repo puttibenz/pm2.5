@@ -1,0 +1,11 @@
+pandas==2.3.3
+numpy==2.4.6
+requests==2.34.2
+python-dotenv==1.2.4
+xgboost==3.2.0
+scikit-learn==1.9.1
+scipy==1.17.1
+geopandas==1.2.1
+shapely==2.2.0
+shap==0.51.0
+tzdata==2026.6

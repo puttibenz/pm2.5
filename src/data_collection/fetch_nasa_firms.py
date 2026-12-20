@@ -24,7 +24,9 @@ load_dotenv()  # โหลดตัวแปรจาก .env
 # ⚙️  ตั้งค่า (แก้ตรงนี้)
 # ══════════════════════════════════════════
 MAP_KEY    = os.getenv("MAP_KEY")  # ← ใส่ key ของคุณในไฟล์ .env
-SOURCE     = "VIIRS_SNPP_SP"     # SP = Standard Processing (archive ย้อนหลัง)
+# Note: NASA/NOAA retired VIIRS_SNPP_SP/NRT on 2026-11-02 (archive-only before that date).
+# Use VIIRS_NOAA20_SP for continuous archives including post-Nov 2026 (override via FIRMS_SOURCE).
+SOURCE     = os.getenv("FIRMS_SOURCE", "").strip() or "VIIRS_NOAA20_SP"  # SP = Standard Processing (archive ย้อนหลัง)
 BBOX       = "97.3,17.5,101.5,20.5"  # ภาคเหนือทั้งหมด (W,S,E,N)
 START_DATE = date(2023, 1, 1)
 END_DATE   = date(2025, 12, 31)

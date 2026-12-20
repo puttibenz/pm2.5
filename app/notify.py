@@ -43,6 +43,10 @@ load_dotenv()
 
 DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "dashboard_data.csv"
 DEFAULT_NOTIFY_STATE_PATH = REPO_ROOT / "predictions" / ".notify_state.json"
+DEFAULT_FIRMS_STATUS_PATH = REPO_ROOT / "data" / "processed" / "firms_status.json"
+FIRMS_DEGRADED_NOTE_TH = (
+    "⚠️ หมายเหตุระบบ: ข้อมูลจุดความร้อนดาวเทียม FIRMS ขัดข้องชั่วคราว (ใช้ค่าสำรองในการพยากรณ์)"
+)
 HTTP_TIMEOUT = 15
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 DEFAULT_RETRY_ATTEMPTS = 3
@@ -266,8 +270,29 @@ def _format_pcd_aqi_summary(val: float) -> tuple[str, str]:
     return info["emoji"], f"{info['level_th']} | Thai AQI {aqi_txt}"
 
 
-def _append_message_footer(lines: list[str], resolved_url: str) -> str:
-    """Append hourly-equivalent Thai AQI disclaimer and optional dashboard link."""
+def _load_firms_warning_note(firms_status_path: Path | None) -> str | None:
+    """Return a Thai operational note only when firms_status.json explicitly reports status='error'."""
+    if firms_status_path is None or not firms_status_path.exists():
+        return None
+    try:
+        payload = json.loads(firms_status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return None
+    if isinstance(payload, dict) and payload.get("status") == "error":
+        return FIRMS_DEGRADED_NOTE_TH
+    return None
+
+
+def _append_message_footer(
+    lines: list[str],
+    resolved_url: str,
+    extra_notes: list[str] | None = None,
+) -> str:
+    """Append optional operational notes, hourly-equivalent Thai AQI disclaimer, and dashboard link."""
+    notes = [n.strip() for n in (extra_notes or []) if n and n.strip()]
+    if notes:
+        lines.append("")
+        lines.extend(notes)
     lines.append("")
     lines.append(HOURLY_AQI_DISCLAIMER_TH)
     if resolved_url:
@@ -352,6 +377,7 @@ def _build_probabilistic_alert_message(
     resolved_url: str,
     include_summary: bool,
     threshold: float | None,
+    extra_notes: list[str] | None = None,
 ) -> str | None:
     """Build v3 conformal Watch/Confirmed risk message with display-only exceedance prob."""
     prob_df = fore_24h.copy()
@@ -418,7 +444,7 @@ def _build_probabilistic_alert_message(
             lines.append(
                 f"{emoji} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³ ({pcd_summary})"
             )
-        return _append_message_footer(lines, resolved_url)
+        return _append_message_footer(lines, resolved_url, extra_notes=extra_notes)
 
     tier_prefixes = {
         "CONFIRMED_RED": "🔴 [Confirmed]",
@@ -467,7 +493,7 @@ def _build_probabilistic_alert_message(
             f"{prefix} {province}: P50 {p50_val:.1f} | 90% สูงสุด {u90_val:.1f} µg/m³{pcd_note}{prob_note}"
         )
 
-    return _append_message_footer(lines, resolved_url)
+    return _append_message_footer(lines, resolved_url, extra_notes=extra_notes)
 
 
 def _evaluate_alert_message(
@@ -476,6 +502,7 @@ def _evaluate_alert_message(
     now_th: pd.Timestamp | None = None,
     daily_summary: bool | None = None,
     threshold: float | None = None,
+    firms_status_path: Path | None = None,
 ) -> tuple[str | None, str]:
     """Evaluate 24h alert message and return (message, status_code)."""
     data_p = Path(data_path)
@@ -529,6 +556,17 @@ def _evaluate_alert_message(
         else dashboard_url.strip()
     )
     include_summary = _resolve_daily_summary(daily_summary)
+    resolved_firms_path = (
+        Path(firms_status_path)
+        if firms_status_path is not None
+        else (
+            DEFAULT_FIRMS_STATUS_PATH
+            if data_p.resolve() == DEFAULT_DATA_PATH.resolve()
+            else data_p.parent / "firms_status.json"
+        )
+    )
+    firms_note = _load_firms_warning_note(resolved_firms_path)
+    extra_notes = [firms_note] if firms_note else None
 
     has_prob = False
     if {"pm25_p50", "ci90_upper"}.issubset(fore_24h.columns):
@@ -543,6 +581,7 @@ def _evaluate_alert_message(
             resolved_url=resolved_url,
             include_summary=include_summary,
             threshold=threshold,
+            extra_notes=extra_notes,
         )
         return msg, ("ok" if msg is not None else "no_alert")
 
@@ -582,7 +621,7 @@ def _evaluate_alert_message(
             val = float(row["predicted"])
             emoji, pcd_summary = _format_pcd_aqi_summary(val)
             lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({pcd_summary})")
-        return _append_message_footer(lines, resolved_url), "ok"
+        return _append_message_footer(lines, resolved_url, extra_notes=extra_notes), "ok"
 
     lines = [
         f"🚨 แจ้งเตือน PM2.5 ภาคเหนือ [{today_str}]",
@@ -596,7 +635,7 @@ def _evaluate_alert_message(
         emoji, pcd_summary = _format_pcd_aqi_summary(val)
         lines.append(f"{emoji} {province}: {val:.1f} µg/m³ ({pcd_summary})")
 
-    return _append_message_footer(lines, resolved_url), "ok"
+    return _append_message_footer(lines, resolved_url, extra_notes=extra_notes), "ok"
 
 
 def build_alert_message(
@@ -605,6 +644,7 @@ def build_alert_message(
     now_th: pd.Timestamp | None = None,
     daily_summary: bool | None = None,
     threshold: float | None = None,
+    firms_status_path: Path | None = None,
 ) -> str | None:
     """Build PM2.5 alert (or daily summary) message for the next 24h."""
     msg, _ = _evaluate_alert_message(
@@ -613,6 +653,7 @@ def build_alert_message(
         now_th=now_th,
         daily_summary=daily_summary,
         threshold=threshold,
+        firms_status_path=firms_status_path,
     )
     return msg
 
@@ -628,6 +669,7 @@ def run_notify(
     force: bool = False,
     dedup: bool = True,
     state_path: Path | None = None,
+    firms_status_path: Path | None = None,
 ) -> bool:
     """Evaluate 24h forecast alerts and dispatch to all configured channels."""
     telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -660,6 +702,7 @@ def run_notify(
         now_th=now_th,
         daily_summary=daily_summary,
         threshold=threshold,
+        firms_status_path=firms_status_path,
     )
     if status in {"missing_file", "corrupt_file"}:
         return False
@@ -760,6 +803,12 @@ if __name__ == "__main__":
         help="Optional path to notification deduplication state JSON.",
     )
     parser.add_argument(
+        "--firms-status-path",
+        type=Path,
+        default=None,
+        help="Optional path to FIRMS status JSON (defaults to data/processed/firms_status.json).",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Force sending notification even if an identical message was already sent today.",
@@ -785,6 +834,7 @@ if __name__ == "__main__":
         force=args.force,
         dedup=not args.no_dedup,
         state_path=args.state_path,
+        firms_status_path=args.firms_status_path,
     )
     print("Done.")
     sys.exit(0 if ok else 1)
