@@ -1,0 +1,257 @@
+"""Offline unit tests for app/fetch_daily.py hardening (retry, redaction, 8d forecast, FIRMS guards, upsert)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+import requests
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from app import fetch_daily  # noqa: E402
+
+
+def _mock_response(
+    status_code: int = 200,
+    *,
+    text: str = "",
+    json_data: dict | None = None,
+    headers: dict[str, str] | None = None,
+    url: str = "https://example.com/api",
+) -> MagicMock:
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = status_code
+    resp.text = text
+    resp.headers = headers or {}
+    if json_data is not None:
+        resp.json.return_value = json_data
+
+    def _raise_for_status() -> None:
+        if status_code >= 400:
+            raise requests.exceptions.HTTPError(
+                f"{status_code} Error for url: {url}", response=resp
+            )
+
+    resp.raise_for_status.side_effect = _raise_for_status
+    return resp
+
+
+def test_get_with_retry_handles_timeout_429_503_and_redacts_secret(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(fetch_daily.time, "sleep", lambda s: sleeps.append(float(s)))
+    monkeypatch.setattr(fetch_daily, "FIRMS_API_KEY", "SUPER_SECRET_KEY_123")
+
+    # 1. Timeout -> HTTP 429 (Retry-After: 3) -> HTTP 503 -> HTTP 200
+    seq = iter(
+        [
+            requests.exceptions.Timeout("Timed out calling /SUPER_SECRET_KEY_123/area"),
+            _mock_response(429, headers={"Retry-After": "3"}, url="https://firms/SUPER_SECRET_KEY_123"),
+            _mock_response(503, url="https://firms/SUPER_SECRET_KEY_123"),
+            _mock_response(200, text="ok"),
+        ]
+    )
+
+    def fake_get(url: str, params=None, timeout=None):
+        nxt = next(seq)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+    monkeypatch.setattr(fetch_daily.requests, "get", fake_get)
+    resp = fetch_daily._get_with_retry(
+        "https://firms.example/SUPER_SECRET_KEY_123/VIIRS",
+        retries=5,
+        backoff=2.0,
+    )
+    assert resp.status_code == 200
+    # Attempt 1 timeout -> backoff 2s; Attempt 2 429 Retry-After -> 3s; Attempt 3 503 -> 2 * 2^2 = 8s
+    assert sleeps == [2.0, 3.0, 8.0]
+    out = capsys.readouterr().out
+    assert "SUPER_SECRET_KEY_123" not in out
+    assert "***" in out
+
+    # 2. Exhausted HTTP 503 must raise HTTPError with secret redacted
+    monkeypatch.setattr(
+        fetch_daily.requests,
+        "get",
+        lambda url, params=None, timeout=None: _mock_response(
+            503, url="https://firms.example/SUPER_SECRET_KEY_123/VIIRS"
+        ),
+    )
+    with pytest.raises(requests.exceptions.HTTPError) as exc_info:
+        fetch_daily._get_with_retry(
+            "https://firms.example/SUPER_SECRET_KEY_123/VIIRS",
+            retries=2,
+            backoff=1.0,
+        )
+    assert "SUPER_SECRET_KEY_123" not in str(exc_info.value)
+    assert "***" in str(exc_info.value)
+
+
+def test_fetch_open_meteo_8_days_and_pm25_7_days(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[tuple[str, dict]] = []
+
+    def fake_get_with_retry(url: str, params: dict | None = None, **kwargs):
+        captured.append((url, dict(params or {})))
+        if "air-quality" in url:
+            return _mock_response(
+                200,
+                json_data={"hourly": {"time": ["2026-03-15T00:00", "2026-03-15T01:00"], "pm2_5": [21.0, 22.5]}},
+            )
+        return _mock_response(
+            200,
+            json_data={
+                "hourly": {
+                    "time": ["2026-03-15T00:00", "2026-03-15T01:00"],
+                    "temperature_2m": [25.0, 26.0],
+                    "relative_humidity_2m": [60.0, 58.0],
+                    "precipitation": [0.0, 0.0],
+                    "surface_pressure": [1011.0, 1010.5],
+                    "wind_speed_10m": [4.0, 4.5],
+                    "wind_direction_10m": [180.0, 190.0],
+                }
+            },
+        )
+
+    monkeypatch.setattr(fetch_daily, "_get_with_retry", fake_get_with_retry)
+
+    df_met = fetch_daily.fetch_open_meteo("Chiang Mai", 18.7883, 98.9853)
+    df_pm = fetch_daily.fetch_pm25_open_meteo("Chiang Mai", 18.7883, 98.9853)
+
+    assert len(df_met) == 2 and (df_met["Province"] == "Chiang Mai").all()
+    assert len(df_pm) == 2 and (df_pm["Province"] == "Chiang Mai").all()
+    assert captured[0][1]["forecast_days"] == 8
+    assert captured[0][1]["past_days"] == 10
+    assert captured[1][1]["forecast_days"] == 7
+    assert captured[1][1]["past_days"] == 10
+
+
+def test_fetch_firms_missing_key_invalid_payload_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fetch_daily, "FIRMS_API_KEY", None)
+    monkeypatch.delenv("MAP_KEY", raising=False)
+
+    # 1. Missing/empty MAP_KEY
+    with pytest.raises(ValueError, match="MAP_KEY"):
+        fetch_daily.fetch_firms(days_back=3, api_key="")
+
+    # 2. HTTP 200 error payload ("Invalid MAP_KEY ...") rejected with secret redacted
+    monkeypatch.setattr(
+        fetch_daily,
+        "_get_with_retry",
+        lambda url, timeout=60: _mock_response(200, text="Invalid MAP_KEY MY_SECRET_FIRMS_KEY"),
+    )
+    with pytest.raises(ValueError) as exc_info:
+        fetch_daily.fetch_firms(days_back=3, api_key="MY_SECRET_FIRMS_KEY")
+    assert "MY_SECRET_FIRMS_KEY" not in str(exc_info.value)
+    assert "***" in str(exc_info.value)
+
+    # 3. Valid CSV filters low confidence ("l") and non-vegetation type (!= 0)
+    csv_body = (
+        "latitude,longitude,acq_date,frp,confidence,type\n"
+        "18.80,98.95,2026-03-14,15.5,n,0\n"
+        "18.81,98.96,2026-03-14,20.0,l,0\n"
+        "18.82,98.97,2026-03-14,18.0,h,2\n"
+        "18.83,98.98,2026-03-15,32.0,h,0\n"
+    )
+    monkeypatch.setattr(
+        fetch_daily,
+        "_get_with_retry",
+        lambda url, timeout=60: _mock_response(200, text=csv_body),
+    )
+    df_hs = fetch_daily.fetch_firms(days_back=3, api_key="VALID_TEST_KEY")
+    assert len(df_hs) == 2
+    assert set(df_hs["frp"].tolist()) == {15.5, 32.0}
+
+
+def test_append_to_master_composite_key_upsert(tmp_path: Path) -> None:
+    # 1. FIRMS daily upsert: Day D hotspot_count=0 replaced by Day D+1 update (=12)
+    firms_path = tmp_path / "firms_daily_by_province.csv"
+    day_d_initial = pd.DataFrame(
+        [
+            {"date": "2026-03-14", "Province": "Chiang Mai", "hotspot_count": 5.0, "frp_sum": 40.0, "frp_mean": 8.0},
+            {"date": "2026-03-15", "Province": "Chiang Mai", "hotspot_count": 0.0, "frp_sum": 0.0, "frp_mean": 0.0},
+        ]
+    )
+    fetch_daily.append_to_master(day_d_initial, firms_path, date_col="date", key_cols=["date", "Province"])
+
+    day_d1_update = pd.DataFrame(
+        [
+            {"date": "2026-03-15", "Province": "Chiang Mai", "hotspot_count": 12.0, "frp_sum": 180.0, "frp_mean": 15.0},
+            {"date": "2026-03-16", "Province": "Chiang Mai", "hotspot_count": 3.0, "frp_sum": 27.0, "frp_mean": 9.0},
+        ]
+    )
+    fetch_daily.append_to_master(day_d1_update, firms_path, date_col="date", key_cols=["date", "Province"])
+
+    res_firms = pd.read_csv(firms_path, parse_dates=["date"])
+    assert len(res_firms) == 3
+    row_mar15 = res_firms[res_firms["date"] == pd.Timestamp("2026-03-15")].iloc[0]
+    assert float(row_mar15["hotspot_count"]) == pytest.approx(12.0)
+    assert float(row_mar15["frp_sum"]) == pytest.approx(180.0)
+    row_mar14 = res_firms[res_firms["date"] == pd.Timestamp("2026-03-14")].iloc[0]
+    assert float(row_mar14["hotspot_count"]) == pytest.approx(5.0)
+
+    # 2. Open-Meteo hourly upsert: earlier forecast PM25 replaced by realized actual
+    meteo_path = tmp_path / "openmeteo_all_provinces.csv"
+    day1_rows = pd.DataFrame(
+        [
+            {"Datetime": "2026-03-15 06:00:00", "Province": "Nan", "PM25": 30.0},
+            {"Datetime": "2026-03-15 07:00:00", "Province": "Nan", "PM25": 31.0},  # forecast
+        ]
+    )
+    fetch_daily.append_to_master(day1_rows, meteo_path, date_col="Datetime", key_cols=["Datetime", "Province"])
+
+    day2_rows = pd.DataFrame(
+        [
+            {"Datetime": "2026-03-15 07:00:00", "Province": "Nan", "PM25": 58.4},  # realized actual
+            {"Datetime": "2026-03-15 08:00:00", "Province": "Nan", "PM25": 61.2},
+        ]
+    )
+    fetch_daily.append_to_master(day2_rows, meteo_path, date_col="Datetime", key_cols=["Datetime", "Province"])
+
+    res_meteo = pd.read_csv(meteo_path, parse_dates=["Datetime"])
+    assert len(res_meteo) == 3
+    row_07 = res_meteo[res_meteo["Datetime"] == pd.Timestamp("2026-03-15 07:00:00")].iloc[0]
+    assert float(row_07["PM25"]) == pytest.approx(58.4)
+    # Atomic write must not leave stray temp files
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_fetch_all_meteo_raises_on_partial_failure_unless_allowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fetch_daily.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        fetch_daily,
+        "NORTHERN_CITIES",
+        {
+            "Chiang Mai": {"lat": 18.7883, "lon": 98.9853},
+            "Nan": {"lat": 18.7756, "lon": 100.7730},
+        },
+    )
+
+    def fake_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
+        if province == "Nan":
+            raise requests.exceptions.ConnectionError("Simulated network error")
+        return pd.DataFrame({"Datetime": [pd.Timestamp("2026-03-15 00:00:00")], "Province": [province], "temperature_2m": [28.0]})
+
+    def fake_pm25(province: str, lat: float, lon: float) -> pd.DataFrame:
+        return pd.DataFrame({"Datetime": [pd.Timestamp("2026-03-15 00:00:00")], "Province": [province], "PM25": [25.0]})
+
+    monkeypatch.setattr(fetch_daily, "fetch_open_meteo", fake_meteo)
+    monkeypatch.setattr(fetch_daily, "fetch_pm25_open_meteo", fake_pm25)
+
+    with pytest.raises(RuntimeError, match="Nan"):
+        fetch_daily.fetch_all_meteo(allow_partial=False)
+
+    partial_df = fetch_daily.fetch_all_meteo(allow_partial=True)
+    assert list(partial_df["Province"].unique()) == ["Chiang Mai"]

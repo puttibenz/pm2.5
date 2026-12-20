@@ -622,3 +622,164 @@ def test_v3_threshold_override_calm_summary_and_cli(
     out = capsys.readouterr().out
     assert "[Dry Run]" in out and "Phayao" in out
 
+
+def test_air4thai_calm_level_thresholds() -> None:
+    assert notify._format_calm_level(15.0) == ("🔵", "ดีมาก")
+    assert notify._format_calm_level(15.1) == ("🟢", "ดี")
+    assert notify._format_calm_level(25.0) == ("🟢", "ดี")
+    assert notify._format_calm_level(25.1) == ("🟡", "ปานกลาง")
+    assert notify._format_calm_level(37.5) == ("🟡", "ปานกลาง")
+    assert notify._format_calm_level(37.6) == ("🟠", "เริ่มมีผลต่อสุขภาพ")
+    assert notify._format_calm_level(75.0) == ("🟠", "เริ่มมีผลต่อสุขภาพ")
+    assert notify._format_calm_level(75.1) == ("🔴", "มีผลต่อสุขภาพ")
+
+
+def test_send_line_messaging_retry_503_and_token_redaction(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(notify.time, "sleep", lambda _: None)
+
+    # 1. Retry on HTTP 503 then succeed on attempt 2
+    attempts = {"n": 0}
+
+    def fake_post_retry(url: str, headers: dict, json: dict, timeout: int):
+        attempts["n"] += 1
+        resp = MagicMock()
+        resp.status_code = 503 if attempts["n"] == 1 else 200
+        resp.text = "Service Unavailable"
+        resp.headers = {}
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post_retry)
+    assert send_line_messaging("Alert", "LINE_SECRET_TOKEN_XYZ", to_id="U123") is True
+    assert attempts["n"] == 2
+
+    # 2. RequestException redacts LINE secret token from logs
+    def fake_post_exc(url: str, headers: dict, json: dict, timeout: int):
+        raise requests.RequestException("Failed auth with LINE_SECRET_TOKEN_XYZ")
+
+    monkeypatch.setattr(notify.requests, "post", fake_post_exc)
+    assert send_line_messaging("Alert", "LINE_SECRET_TOKEN_XYZ", to_id="U123") is False
+    out = capsys.readouterr().out
+    assert "LINE_SECRET_TOKEN_XYZ" not in out
+    assert "***" in out
+
+
+def test_run_notify_daily_dedup_force_and_changed_tier(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(notify.time, "sleep", lambda _: None)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot_tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "chat_99")
+    monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("NOTIFY_THRESHOLD", raising=False)
+
+    data_path = tmp_path / "dashboard_data.csv"
+    state_path = tmp_path / ".notify_state.json"
+    now_th = pd.Timestamp("2026-03-15 07:00:00")
+
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 42.0,
+                "is_predicted": True,
+                "pm25_p50": 42.0,
+                "ci90_upper": 58.0,
+                "prob_gt_37_5": 0.65,
+                "prob_gt_75_0": 0.05,
+            }
+        ],
+    )
+
+    sent_msgs: list[str] = []
+
+    def fake_post(url: str, json: dict, timeout: int):
+        sent_msgs.append(json["text"])
+        resp = MagicMock()
+        resp.status_code = 200
+        return resp
+
+    monkeypatch.setattr(notify.requests, "post", fake_post)
+
+    # First run sends and records dedup state
+    assert run_notify(data_path=data_path, now_th=now_th, state_path=state_path) is True
+    assert len(sent_msgs) == 1
+    assert state_path.exists()
+
+    # Duplicate same-day payload is skipped
+    assert run_notify(data_path=data_path, now_th=now_th, state_path=state_path) is True
+    assert len(sent_msgs) == 1
+
+    # force=True bypasses dedup
+    assert run_notify(data_path=data_path, now_th=now_th, force=True, state_path=state_path) is True
+    assert len(sent_msgs) == 2
+
+    # Escalating to CONFIRMED_RED changes message hash -> dispatches immediately
+    _write_dashboard_csv(
+        data_path,
+        [
+            {
+                "Datetime": "2026-03-15 15:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 85.0,
+                "is_predicted": True,
+                "pm25_p50": 85.0,
+                "ci90_upper": 105.0,
+                "prob_gt_37_5": 0.95,
+                "prob_gt_75_0": 0.72,
+            }
+        ],
+    )
+    assert run_notify(data_path=data_path, now_th=now_th, state_path=state_path) is True
+    assert len(sent_msgs) == 3
+    assert "🔴 [Confirmed]" in sent_msgs[-1]
+
+
+def test_run_notify_missing_corrupt_and_strict_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "bot_tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "chat_99")
+    monkeypatch.delenv("LINE_CHANNEL_ACCESS_TOKEN", raising=False)
+
+    # 1. Missing CSV -> returns False
+    assert run_notify(data_path=tmp_path / "does_not_exist.csv", dry_run=True) is False
+
+    # 2. Corrupt CSV (missing required columns) -> returns False
+    corrupt_path = tmp_path / "corrupt.csv"
+    corrupt_path.write_text("col_a,col_b\n1,2\n", encoding="utf-8")
+    assert run_notify(data_path=corrupt_path, dry_run=True) is False
+
+    # 3. Stale next-24h window: default returns True, strict_freshness=True returns False
+    stale_path = tmp_path / "stale.csv"
+    _write_dashboard_csv(
+        stale_path,
+        [
+            {
+                "Datetime": "2026-01-01 12:00:00",
+                "Province": "Chiang Mai",
+                "PM25": float("nan"),
+                "predicted": 55.0,
+                "is_predicted": True,
+            }
+        ],
+    )
+    future_now = pd.Timestamp("2026-03-15 07:00:00")
+    assert run_notify(data_path=stale_path, dry_run=True, now_th=future_now) is True
+    assert (
+        run_notify(
+            data_path=stale_path,
+            dry_run=True,
+            now_th=future_now,
+            strict_freshness=True,
+        )
+        is False
+    )
+
+

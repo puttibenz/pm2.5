@@ -303,3 +303,176 @@ def test_cqr_calibrator_roundtrip_and_interval_metrics() -> None:
     pb = pinball_loss(np.array([15.0, 5.0]), np.array([10.0, 10.0]), tau=0.8)
     assert pb[0] == pytest.approx(0.8 * 5.0)
     assert pb[1] == pytest.approx(0.2 * 5.0)
+
+
+def test_delayed_feedback_aci_h7_24_single_daily_step_across_midnight() -> None:
+    """Daily 06:23 ICT run maturing h=12 (Day D 17:00) + h=24 (Day D+1 05:00) must take 1 ACI step, not 2."""
+    aci = DelayedFeedbackACI.from_calibration()
+    now_run = pd.Timestamp("2025-03-11 06:23:00")
+    df_daily_batch = pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Mai",
+                "horizon_h": 12,
+                "target_datetime": "2025-03-10 17:00:00",  # 13h23m before now -> cycle 0
+                "PM25": 88.0,
+                "pm25_p50": 50.0,
+                "ci90_lower": 35.0,
+                "ci90_upper": 70.0,
+            },
+            {
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "target_datetime": "2025-03-11 05:00:00",  # 1h23m before now -> cycle 0
+                "PM25": 92.0,
+                "pm25_p50": 52.0,
+                "ci90_lower": 36.0,
+                "ci90_upper": 72.0,
+            },
+        ]
+    )
+    updates = aci.update_from_matured_df(df_daily_batch, now_dt=now_run)
+    assert updates == 1
+    cm_state = aci.get_state("Chiang Mai", "h7_24")
+    assert cm_state["n_updates"] == 1
+    assert cm_state["last_matured_target_datetime"] == "2025-03-11T05:00:00"
+
+    # Multi-day outage catch-up (2 separate 24h cycles) still applies 2 sequential steps
+    aci_catchup = DelayedFeedbackACI.from_calibration()
+    df_two_days = pd.DataFrame(
+        [
+            {
+                "Province": "Nan",
+                "horizon_h": 24,
+                "target_datetime": "2025-03-09 05:00:00",  # cycle 2
+                "PM25": 60.0,
+                "pm25_p50": 45.0,
+                "ci90_lower": 30.0,
+                "ci90_upper": 55.0,
+            },
+            {
+                "Province": "Nan",
+                "horizon_h": 24,
+                "target_datetime": "2025-03-11 05:00:00",  # cycle 0
+                "PM25": 65.0,
+                "pm25_p50": 45.0,
+                "ci90_lower": 30.0,
+                "ci90_upper": 55.0,
+            },
+        ]
+    )
+    assert aci_catchup.update_from_matured_df(df_two_days, now_dt=now_run) == 2
+    assert aci_catchup.get_state("Nan", "h7_24")["n_updates"] == 2
+
+
+def test_delayed_feedback_aci_corrupt_json_out_of_range_horizon_and_nan_exceedance(
+    tmp_path: Path,
+) -> None:
+    # 1. Corrupt JSON recovers cleanly with 40 initialized states
+    bad_path = tmp_path / "corrupt_aci.json"
+    bad_path.write_text("{corrupt json!!!", encoding="utf-8")
+    recovered = DelayedFeedbackACI.load(bad_path)
+    total_states = sum(len(b_map) for b_map in recovered.state["provinces"].values())
+    assert total_states == 40
+
+    # 2. Out-of-range horizon_h (0, 169) safely skipped without crashing
+    df_bad_h = pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Mai",
+                "horizon_h": 0,
+                "target_datetime": "2025-03-10 05:00:00",
+                "PM25": 50.0,
+                "pm25_p50": 40.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 60.0,
+            },
+            {
+                "Province": "Chiang Mai",
+                "horizon_h": 169,
+                "target_datetime": "2025-03-10 06:00:00",
+                "PM25": 50.0,
+                "pm25_p50": 40.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 60.0,
+            },
+        ]
+    )
+    assert recovered.update_from_matured_df(df_bad_h, now_dt="2025-03-11 06:00:00") == 0
+
+    # 3. NaN knot in compute_exceedance_prob returns NaN instead of uninitialized memory
+    bands = np.array(
+        [
+            [10.0, 20.0, 37.5, 50.0, 75.0],
+            [10.0, np.nan, 37.5, 50.0, 75.0],
+        ]
+    )
+    probs = compute_exceedance_prob(bands, 37.5)
+    assert probs[0] == pytest.approx(0.50)
+    assert np.isnan(probs[1])
+
+
+def test_evaluate_daily_boundary_day_protection_preserves_full_day_metrics(tmp_path: Path) -> None:
+    from app.evaluate_daily import evaluate_predictions
+
+    metrics_path = tmp_path / "model_metrics.csv"
+    hist_path = tmp_path / "predictions_history.csv"
+    raw_path = tmp_path / "openmeteo_all_provinces.csv"
+
+    # Existing full-day metrics (8 samples for 2026-03-15, horizon_h=24)
+    pd.DataFrame(
+        [
+            {
+                "date": "2026-03-15",
+                "horizon_h": 24,
+                "n_samples": 8,
+                "mae_xgb": 3.50,
+                "rmse_xgb": 4.20,
+                "bias_xgb": -0.10,
+                "mae_persistence": 5.00,
+                "rmse_persistence": 6.10,
+                "mae_openmeteo": 4.40,
+                "rmse_openmeteo": 5.20,
+                "picp_90": 0.875,
+                "picp_50": 0.500,
+                "mpiw_90": 20.0,
+                "winkler_90": 26.0,
+            }
+        ]
+    ).to_csv(metrics_path, index=False)
+
+    # New partial run has only 1 sample for 2026-03-15 (must NOT overwrite n_samples=8)
+    pd.DataFrame(
+        [
+            {
+                "origin_datetime": "2026-03-14 05:00:00",
+                "target_datetime": "2026-03-15 05:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 40.0,
+                "openmeteo_aq_pred": 38.0,
+                "persistence_pred": 35.0,
+            }
+        ]
+    ).to_csv(hist_path, index=False)
+    pd.DataFrame(
+        [
+            {
+                "Datetime": "2026-03-15 05:00:00",
+                "Province": "Chiang Mai",
+                "PM25": 95.0,
+            }
+        ]
+    ).to_csv(raw_path, index=False)
+
+    evaluate_predictions(
+        history_path=hist_path,
+        raw_data_path=raw_path,
+        metrics_path=metrics_path,
+        now_th=pd.Timestamp("2026-03-15 12:00:00"),
+    )
+    saved = pd.read_csv(metrics_path)
+    row = saved[(saved["date"] == "2026-03-15") & (saved["horizon_h"] == 24)].iloc[0]
+    assert int(row["n_samples"]) == 8
+    assert float(row["mae_xgb"]) == pytest.approx(3.50)
+

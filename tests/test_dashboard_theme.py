@@ -921,3 +921,64 @@ def test_streamlit_apptest_v3_probabilistic_views(
     assert not at.exception
     assert not at.error
     assert at.session_state["dark_mode"] is True
+
+
+def test_pm25_level_info_nan_and_hotspot_map_nan_frp_and_border_polygons() -> None:
+    # 1. NaN / None inputs return neutral "ไม่มีข้อมูล"
+    for bad_val in (float("nan"), float("inf"), None):
+        info_l = components.pm25_level_info(bad_val, dark_mode=False)
+        info_d = components.pm25_level_info(bad_val, dark_mode=True)
+        assert info_l["label"] == "ไม่มีข้อมูล" and info_l["emoji"] == "⚪"
+        assert info_d["label"] == "ไม่มีข้อมูล" and info_d["emoji"] == "⚪"
+
+    # 2. Shapely polygon border classification: Thailand vs Shan State (Myanmar) & Bokeo (Laos)
+    pts_lat = pd.Series([18.80, 13.75, 20.20, 20.30])
+    pts_lon = pd.Series([99.00, 100.50, 99.20, 100.60])
+    labels_th = components._classify_country_series(pts_lat, pts_lon, simple_mode=True).tolist()
+    labels_en = components._classify_country_series(pts_lat, pts_lon, simple_mode=False).tolist()
+    assert labels_th == ["ในประเทศไทย", "ในประเทศไทย", "ประเทศเพื่อนบ้าน", "ประเทศเพื่อนบ้าน"]
+    assert labels_en == ["Thailand", "Thailand", "Cross-border", "Cross-border"]
+
+    # 3. plot_hotspot_priority_map tolerates NaN FRP without crashing
+    firms_nan = pd.DataFrame(
+        {
+            "acq_date": pd.to_datetime(["2026-03-14", "2026-03-14", "2026-03-14"]),
+            "latitude": [18.80, 20.20, 20.30],
+            "longitude": [99.00, 99.20, 100.60],
+            "frp": [np.nan, 25.0, float("nan")],
+        }
+    )
+    fig_map = components.plot_hotspot_priority_map(firms_nan, "Chiang Mai", dark_mode=False, simple_mode=True)
+    assert fig_map is not None and len(fig_map.data) >= 2
+
+
+def test_format_model_caption_with_load_quantiles_false_and_plotly_theme_none_ast() -> None:
+    import ast
+
+    # 1. _format_model_caption still shows + CQR-ACI when quantile_models is empty (load_quantiles=False)
+    lite_bundle = load_model_bundle(REPO_ROOT / "artifacts", load_quantiles=False)
+    assert lite_bundle["quantile_models"] == {}
+    caption = app_main._format_model_caption(lite_bundle, lite_bundle["feature_list"])
+    assert "+ CQR-ACI" in caption
+
+    # 2. AST verification: every st.plotly_chart() call in app/main.py explicitly passes theme=None
+    main_src = (REPO_ROOT / "app" / "main.py").read_text(encoding="utf-8")
+    tree = ast.parse(main_src)
+    plotly_calls: list[ast.Call] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "plotly_chart"
+        ):
+            plotly_calls.append(node)
+
+    assert len(plotly_calls) >= 13
+    for call in plotly_calls:
+        theme_kws = [kw for kw in call.keywords if kw.arg == "theme"]
+        assert len(theme_kws) == 1, f"st.plotly_chart at line {call.lineno} missing theme=None"
+        val_node = theme_kws[0].value
+        assert isinstance(val_node, ast.Constant) and val_node.value is None, (
+            f"st.plotly_chart at line {call.lineno} must pass theme=None"
+        )
+

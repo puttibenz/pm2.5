@@ -324,3 +324,99 @@ def test_daily_fetch_workflow_enforces_causal_order() -> None:
     assert positions == sorted(positions), (
         f"Workflow causal order violated: {list(zip(ordered_commands, positions))}"
     )
+
+
+def test_sanity_check_freshness_gate_pass_and_fail(tmp_path: Path) -> None:
+    paths = _create_valid_v3_sanity_bundle(tmp_path / "freshness_bundle")
+    # Origin & latest actual are at 2026-03-15 12:00:00
+    fresh_now = pd.Timestamp("2026-03-15 18:00:00")
+    stale_now = pd.Timestamp("2026-03-18 06:00:00")
+
+    assert (
+        run_sanity_checks(
+            **paths,
+            check_freshness=True,
+            max_age_hours=36.0,
+            now_th=fresh_now,
+        )
+        is True
+    )
+    assert (
+        run_sanity_checks(
+            **paths,
+            check_freshness=True,
+            max_age_hours=36.0,
+            now_th=stale_now,
+        )
+        is False
+    )
+
+
+def test_sanity_check_require_probabilistic_dashboard_metrics_and_corrupt_aci(
+    tmp_path: Path,
+) -> None:
+    # 1. Legacy bundle without probabilistic columns fails when require_probabilistic=True
+    p_leg = _create_valid_v3_sanity_bundle(
+        tmp_path / "req_prob_legacy",
+        with_prob_pred=False,
+        with_prob_hist=False,
+        with_aci=False,
+    )
+    assert (
+        run_sanity_checks(
+            pred_path=p_leg["pred_path"],
+            shap_path=p_leg["shap_path"],
+            history_path=p_leg["history_path"],
+            dashboard_path=p_leg["dashboard_path"],
+            require_probabilistic=True,
+        )
+        is False
+    )
+
+    # 2. Corrupt JSON in aci_state.json fails cleanly (no unhandled JSONDecodeError)
+    p_corrupt = _create_valid_v3_sanity_bundle(tmp_path / "corrupt_aci")
+    p_corrupt["aci_state_path"].write_text("{not valid json", encoding="utf-8")
+    assert run_sanity_checks(**p_corrupt) is False
+
+    # 3. dashboard_data.csv with non-null pm25_p50 on actual row fails
+    p_dash_act = _create_valid_v3_sanity_bundle(tmp_path / "dash_act_leak")
+    df_da = pd.read_csv(p_dash_act["dashboard_path"])
+    act_idx = df_da.index[df_da["is_predicted"] == False][0]
+    df_da.loc[act_idx, "pm25_p50"] = 25.0
+    df_da.to_csv(p_dash_act["dashboard_path"], index=False)
+    assert run_sanity_checks(**p_dash_act) is False
+
+    # 4. dashboard_data.csv with crossed forecast band fails
+    p_dash_cross = _create_valid_v3_sanity_bundle(tmp_path / "dash_fore_cross")
+    df_dc = pd.read_csv(p_dash_cross["dashboard_path"])
+    fore_idx = df_dc.index[df_dc["is_predicted"] == True][0]
+    df_dc.loc[fore_idx, "ci50_upper"] = float(df_dc.loc[fore_idx, "ci90_upper"]) + 3.0
+    df_dc.to_csv(p_dash_cross["dashboard_path"], index=False)
+    assert run_sanity_checks(**p_dash_cross) is False
+
+    # 5. model_metrics.csv valid vs invalid PICP (> 1.0)
+    p_met = _create_valid_v3_sanity_bundle(tmp_path / "metrics_check")
+    metrics_path = tmp_path / "metrics_check" / "model_metrics.csv"
+    pd.DataFrame(
+        [
+            {
+                "date": "2026-03-15",
+                "horizon_h": 24,
+                "n_samples": 8,
+                "mae_xgb": 3.5,
+                "rmse_xgb": 4.8,
+                "bias_xgb": -0.2,
+                "picp_90": 0.90,
+                "picp_50": 0.50,
+                "mpiw_90": 18.0,
+                "winkler_90": 24.0,
+            }
+        ]
+    ).to_csv(metrics_path, index=False)
+    assert run_sanity_checks(**p_met, metrics_path=metrics_path) is True
+
+    bad_met = pd.read_csv(metrics_path)
+    bad_met.loc[0, "picp_90"] = 1.25
+    bad_met.to_csv(metrics_path, index=False)
+    assert run_sanity_checks(**p_met, metrics_path=metrics_path) is False
+
