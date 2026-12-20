@@ -781,7 +781,7 @@ def plot_7day_forecast(
 
     # 8. Clean Layout
     chart_prov = f"จ.{get_province_display_name(province)}" if simple_mode else province
-    
+
     fig.update_layout(
         title=dict(
             text=f"แนวโน้มฝุ่น PM2.5 ล่วงหน้า 7 วัน — <b>{chart_prov}</b>",

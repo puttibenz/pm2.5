@@ -1,5 +1,8 @@
 # Repository Baseline Audit Summary (`puttibenz/pm2.5`)
 
+> [!WARNING]
+> **Historical Pre-v3 Snapshot (`f041f3c`, 2026-12-13):** This document records the read-only pre-upgrade repository state prior to the `v3.0.0` probabilistic upgrade and `v3.0.1` hardening pass. Legacy findings below (such as `.json` point models, missing `scipy`/local `geopandas`, legacy `±15%` bands, and old `[25, 37, 50, 90]` UI cutoffs) have since been resolved — see [PROGRESS.md](../PROGRESS.md) and [README.md](../README.md) for current `v3.0.1` status.
+
 > **Audit Date:** `2026-12-13` | **Branch:** `main` (`main...origin/main`) | **HEAD Commit:** `f041f3c` (`data/metrics: auto-fetch & evaluation 2026-12-11`)  
 > **Scope:** Read-only pre-upgrade audit conducted prior to modifying any code files.
 

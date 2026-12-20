@@ -43,8 +43,6 @@ from src.modeling.train_quantile import (  # noqa: E402
     CAL_END,
     CAL_LAST_ORIGIN,
     CAL_START_ORIGIN,
-    DEFAULT_MAX_DEPTH as QUANTILE_MAX_DEPTH,
-    CV_N_ESTIMATORS_CAP as QUANTILE_CV_CAP,
     N_CV_FOLDS_TRAIN,
     PURGE_GAP_HOURS,
     TRAIN_END,
@@ -57,6 +55,8 @@ from src.modeling.train_quantile import (  # noqa: E402
     train_quantile_models,
     tune_and_fit_calibration,
 )
+from src.modeling.train_quantile import CV_N_ESTIMATORS_CAP as QUANTILE_CV_CAP
+from src.modeling.train_quantile import DEFAULT_MAX_DEPTH as QUANTILE_MAX_DEPTH
 from src.modeling.train_xgboost import DIRECT_TRAIN_HORIZONS  # noqa: E402
 from src.preprocessing.build_features import (  # noqa: E402
     DIRECT_FEATURES,

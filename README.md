@@ -1,8 +1,8 @@
-# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.0`)
+# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.1`)
 
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)
 
-> 🌐 **Live Dashboard**: [https://5t4stradfd2gjqkwszcvyr.streamlit.app/](https://5t4stradfd2gjqkwszcvyr.streamlit.app/) (รองรับทั้ง **Light / Dark Mode** — สลับได้จาก Sidebar หรือธีมของระบบ)
+> 🌐 **Live Dashboard**: [https://5t4stradfd2gjqkwszcvyr.streamlit.app/](https://5t4stradfd2gjqkwszcvyr.streamlit.app/) (รองรับทั้ง **โหมดเข้าใจง่าย (Simple Mode) / โหมดผู้เชี่ยวชาญ (Expert Mode)** และ **Light / Dark Mode** — สลับได้จาก Sidebar)
 
 ระบบเตือนภัยล่วงหน้าค่าฝุ่น PM2.5 เชิงความน่าจะเป็น (**Distribution-Free Probabilistic Forecasting & Risk-Based Alerting**) สำหรับ **8 จังหวัดภาคเหนือ** พยากรณ์ล่วงหน้ารายชั่วโมง **7 วัน (168 ชั่วโมง)** ด้วยสถาปัตยกรรม **Dual Point + Multi-Quantile Direct Residual XGBoost (`v3.0.0`)** ร่วมกับ **Multi-Horizon Asymmetric Conformalized Quantile Regression (CQR)**, **Delayed-Feedback Adaptive Conformal Inference (ACI)** และ **Hotspot-Weighted Local Volatility Scaling** ผสานข้อมูลจุดความร้อนจาก **NASA FIRMS VIIRS** และสภาพอากาศจาก **Open-Meteo API**
 
@@ -40,8 +40,9 @@
 5. *(ไม่บังคับ)* ส่วน **Secrets** ไม่จำเป็นต้องใส่สำหรับการแสดงผล Dashboard
 6. กด **Deploy!** เมื่อได้ URL แล้ว ให้นำไปใส่ใน GitHub Secret `DASHBOARD_URL` เพื่อให้ข้อความแจ้งเตือน Telegram/LINE แนบลิงก์มายัง Dashboard โดยตรง
 
-Dashboard ประกอบด้วย 6 แท็บหลัก:
-`📊 ภาพรวม 8 จังหวัด` · `🔮 พยากรณ์ 7 วัน` · `🚨 ระบบแจ้งเตือน` · `🗺️ แผนที่จุดเสี่ยง` · `🧠 อธิบายโมเดล (SHAP)` · `📈 Model Performance`
+Dashboard รองรับ 2 โหมดการแสดงผล (สลับได้จาก Sidebar):
+- **🟢 โหมดเข้าใจง่าย (Simple Mode — ค่าเริ่มต้นสำหรับประชาชนทั่วไป):** `🌤️ วันนี้ & 7 วันข้างหน้า` · `📊 เทียบ 8 จังหวัด` · `🔥 จุดเผาไหม้ & ลม`
+- **🔬 โหมดผู้เชี่ยวชาญ (Expert Mode — 6 แท็บเชิงลึก):** `📊 ภาพรวม 8 จังหวัด` · `🔮 พยากรณ์ 7 วัน` · `🚨 ระบบแจ้งเตือน` · `🗺️ แผนที่จุดเสี่ยง` · `🧠 อธิบายโมเดล (SHAP)` · `📈 Model Performance`
 
 ---
 
@@ -51,8 +52,8 @@ Dashboard ประกอบด้วย 6 แท็บหลัก:
 pm2.5/
 ├── .github/
 │   └── workflows/
-│       ├── daily_fetch.yml                  # GitHub Actions — Pipeline รายวัน 06:23 ICT (evaluate_daily -> predict)
-│       └── ci.yml                           # GitHub Actions CI — รัน pytest -v + sanity_check.py บน Python 3.11
+│       ├── daily_fetch.yml                  # GitHub Actions — Pipeline รายวัน 06:23 ICT (evaluate_daily -> predict -> commit -> notify)
+│       └── ci.yml                           # GitHub Actions CI — ruff + artifact size gate + pytest -v + sanity_check + notify dry-run
 │
 ├── app/
 │   ├── main.py                              # Streamlit Dashboard (6 แท็บ + Fan Chart + Tab 5 Calibration & ACI views)
@@ -67,7 +68,6 @@ pm2.5/
 ├── src/
 │   ├── data_collection/
 │   │   ├── fetch_open_meteo.py              # ดึงข้อมูล PM2.5 ย้อนหลัง
-│   │   ├── fetch_forecast.py                # ดึงข้อมูลพยากรณ์อากาศ 7 วัน
 │   │   ├── fetch_nasa_firms.py              # ดึงข้อมูล Hotspot ย้อนหลังจาก NASA FIRMS
 │   │   └── merge_raw_data.py                # รวมข้อมูลจากหลายแหล่ง
 │   ├── preprocessing/
@@ -105,23 +105,27 @@ pm2.5/
 │   └── aci_state.json                       # สถานะ Delayed-Feedback ACI 40 states (8 จังหวัด × 5 horizon buckets)
 │
 ├── tests/
+│   ├── test_fetch_daily.py                  # ทดสอบ retry/redaction, 8-day forecast, FIRMS guards & composite-key upsert
 │   ├── test_conformal_aci.py                # ทดสอบ Quantile Rearrangement, CQR Bands, Zero Leakage & 40-State ACI
 │   ├── test_train_quantile.py               # ทดสอบ Blocked Temporal CV (7d purge), .json->.ubj parity & size gate
 │   ├── test_benchmark_probabilistic.py      # ทดสอบ Leak-Free 2023 Encoder, M0/M1, Wilcoxon Holm & Alerting Cost
 │   ├── test_evaluate_daily.py               # ทดสอบ Raw actuals union, PICP/Winkler metrics & causal ACI update
 │   ├── test_model_and_predict.py            # ทดสอบ v3 Bundle, Size Gate, TreeSHAP Additivity & E2E Pipeline
-│   ├── test_sanity_check_probabilistic.py   # ทดสอบ 3-Point Sanity Gate (Bands/History/ACI) & Workflow Causal Order
-│   ├── test_notify.py                       # ทดสอบ 5 Risk Tiers, Display-only P(PM2.5>T), Telegram & LINE API
-│   ├── test_dashboard_theme.py              # ทดสอบ Fan Chart Light/Dark, Tab 0/1/5 & Streamlit AppTest (v2 & v3)
+│   ├── test_sanity_check_probabilistic.py   # ทดสอบ Sanity Gates (Freshness/Probabilistic/Dashboard/ACI) & Workflow Order
+│   ├── test_notify.py                       # ทดสอบ 5 Risk Tiers, Air4Thai labels, Retry/Redaction, Dedup, Telegram & LINE API
+│   ├── test_dashboard_theme.py              # ทดสอบ Fan Chart Light/Dark, Simple/Expert Modes, Border Map & Streamlit AppTest
 │   └── test_geo_and_sanity.py               # ทดสอบ GeoJSON 8 จังหวัด, FIRMS Spatial Join & Sanity CLI
 │
 ├── docs/
-│   └── audit_summary.md                     # สรุป Audit เชิงเทคนิคก่อนอัปเกรด v3.0.0
+│   └── audit_summary.md                     # สรุป Audit เชิงเทคนิคก่อนอัปเกรด v3.0.0 (Historical Snapshot)
+├── LICENSE                                  # MIT License
+├── pyproject.toml                           # การตั้งค่า ruff lint และ pytest
 ├── MATH_SPEC.md                             # ข้อกำหนดทางคณิตศาสตร์ฉบับเต็ม (Asymmetric CQR + Delayed ACI + Volatility)
 ├── PLAN.md                                  # พิมพ์เขียวการพัฒนาแยก Phase 0–6
-├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D25) และสถานะ Verification Gates
+├── PROGRESS.md                              # บันทึกการตัดสินใจ (D1–D29) และสถานะ Verification Gates
 ├── requirements.txt                         # Dependencies สำหรับรันแอปและ pipeline
-├── requirements-dev.txt                     # Dependencies เพิ่มเติมสำหรับทดสอบ/พัฒนา
+├── requirements-dev.txt                     # Dependencies สำหรับทดสอบและ lint (pytest, ruff)
+├── requirements-notebooks.txt               # Dependencies เสริมสำหรับ Jupyter Notebooks / กราฟออฟไลน์
 └── README.md
 ```
 
@@ -149,8 +153,11 @@ venv\Scripts\activate      # Windows
 ```bash
 pip install -r requirements.txt
 
-# (ทางเลือก) หากต้องการรัน pytest หรือเปิด notebooks
+# (ทางเลือก) สำหรับรัน pytest และ ruff lint
 pip install -r requirements-dev.txt
+
+# (ทางเลือก) สำหรับรัน Jupyter Notebooks / exploratory plotting
+pip install -r requirements-notebooks.txt
 ```
 
 ### 4. ตั้งค่า Environment Variables (`.env`)
@@ -209,22 +216,19 @@ python src/modeling/benchmark_probabilistic.py
 ### รัน Daily Pipeline (ลำดับ Causal เดียวกับ GitHub Actions)
 
 ```bash
-# 1. ดึงข้อมูลวันนี้ (Open-Meteo + NASA FIRMS + GeoJSON spatial join)
+# 1. ดึงข้อมูลวันนี้ (Open-Meteo weather 8-day + PM2.5 7-day + NASA FIRMS + GeoJSON spatial join)
 python app/fetch_daily.py
 
-# 2. ดึงพยากรณ์อากาศล่วงหน้า 7 วัน
-python src/data_collection/fetch_forecast.py
-
-# 3. ประเมินผลพยากรณ์ที่ครบกำหนด & อัปเดต 40-state ACI (target_datetime <= now_th) ก่อนออกพยากรณ์ใหม่
+# 2. ประเมินผลพยากรณ์ที่ครบกำหนด & อัปเดต 40-state ACI (target_datetime <= now_th) ก่อนออกพยากรณ์ใหม่
 python app/evaluate_daily.py
 
-# 4. สร้างพยากรณ์ Point + CQR-ACI Bands + TreeSHAP 24h Peak + บันทึก predictions_history.csv
+# 3. สร้างพยากรณ์ Point + CQR-ACI Bands + TreeSHAP 24h Peak + บันทึก predictions_history.csv
 python app/predict.py
 
-# 5. ตรวจสอบความสมบูรณ์ 3 จุด: 7d bands, history, TreeSHAP additivity & aci_state.json (exit 1 หากผิดพลาด)
-python app/sanity_check.py
+# 4. ตรวจสอบความสมบูรณ์: 7d bands, dashboard_data, history, model_metrics, TreeSHAP additivity & aci_state.json
+python app/sanity_check.py --check-freshness --require-probabilistic
 
-# 6. ส่งแจ้งเตือน / สรุปความเสี่ยง 24 ชม. ข้างหน้า (เพิ่ม --dry-run หรือ --data-path <csv> ได้)
+# 5. ส่งแจ้งเตือน / สรุปความเสี่ยง 24 ชม. ข้างหน้า (เพิ่ม --dry-run, --force หรือ --data-path <csv> ได้)
 python app/notify.py --daily-summary
 ```
 
@@ -339,13 +343,23 @@ streamlit run app/main.py
 
 ---
 
-## 🆕 Changelog (`v2.0.0` → `v3.0.0`)
+## 🆕 Changelog (`v3.0.0` → `v3.0.1` Hardening)
+
+- **Pipeline & Workflow Hardening:** ยกเลิก `fetch_forecast.py` ที่ซ้ำซ้อน, ปรับ `fetch_open_meteo()` เป็น `forecast_days=8` เพื่อครอบคลุมครบ 168h, ใช้ composite-key upsert + atomic writes ใน `app/fetch_daily.py`/`predict.py`/`evaluate_daily.py`, จัดลำดับ commit & push **ก่อน** `notify.py` พร้อม `concurrency` และ `sanity_check.py --check-freshness --require-probabilistic` ใน `.github/workflows/daily_fetch.yml`
+- **ACI, Alerting & Artifact Safety:** ปรับกลุ่ม ACI เป็นรอบ 24h (`_eval_cycle`) แก้ปัญหา `h7_24` เดิน 2 ขั้นต่อวัน, เพิ่ม retry/redaction + daily deduplication + เกณฑ์ Air4Thai ใน `app/notify.py`, และปรับ `train_xgboost.py` ให้เซฟ `.ubj` โดยไม่ลบ manifest/quantile v3
+- **Dashboard UX, Border Accuracy & Performance:** แก้ Sidebar "อัปเดตล่าสุด", ป้องกัน `NaN` ใน `pm25_level_info`/`frp`, ใช้ Shapely polygon แยกจุดความร้อนไทย–ประเทศเพื่อนบ้านแม่นยำ, อัปเกรด Expert Tab 2 + KPI #2 เป็น CQR-ACI, ล็อก `theme=None` บน Plotly ทุกตัว, เพิ่ม lazy tabs (`if tab.open:`), mtime-keyed cache และข้ามการโหลด quantile `.ubj` ใน Dashboard (`load_quantiles=False`)
+- **Repo Hygiene & CI:** แยก `requirements-notebooks.txt`, เพิ่ม `pyproject.toml` (`ruff` + `pytest`), เพิ่ม `LICENSE` (MIT), และอัปเกรด `.github/workflows/ci.yml` ให้รัน `ruff check`, artifact size gate, `pytest -v`, `sanity_check.py` และ `notify.py --dry-run --daily-summary`
+
+<details>
+<summary><b>ประวัติ v2.0.0 → v3.0.0 Changelog</b></summary>
 
 - **Probabilistic Engine & Dual `.ubj` Bundle:** เพิ่ม `src/modeling/conformal.py` และ `src/modeling/train_quantile.py`, แปลง 5 Point models เป็น `.ubj` (lossless `< 1e-5`) ร่วมกับ 5 Multi-Quantile models (`reg:quantileerror`) และ `conformal_calibration.json` ภายใต้ขนาดรวม **`11.31 MiB`** (`<= 15 MiB` gate)
 - **Strict Chronological Ablation (`M0`–`M4`):** เพิ่ม `src/modeling/benchmark_probabilistic.py` พิสูจน์ความเหนือกว่าของ `M4` บน Test 2025 (`481,152` points, Wilcoxon `p_holm < 0.05` ทั้งภาพรวมและฤดูเผา)
 - **Causal Production Pipeline Reordering:** ย้าย `evaluate_daily.py` มารัน **ก่อน** `predict.py` ใน `.github/workflows/daily_fetch.yml`, รองรับ Union actuals จาก `data/raw/openmeteo_all_provinces.csv` (`Datetime < cutoff_now`), อัปเดต `predictions/aci_state.json` เฉพาะ Error ที่ครบกำหนดแล้ว และเพิ่ม 3-point validation ใน `app/sanity_check.py`
 - **Dashboard Fan Charts & Risk Alerting:** เปลี่ยนกราฟพยากรณ์ 7 วันจาก `±15%` เป็น **50%/90% Fan Chart** รอบ `pm25_p50` (Light & Dark mode), เพิ่ม Risk Badges บน Tab 0/Tab 1 และ Calibration/ACI views ใน Tab 5, และอัปเกรด `app/notify.py` เป็น **Two-Tier Conformal Risk Alerting** (`Watch` / `Confirmed` พร้อม display-only $P(\text{PM2.5} > T)$)
-- **CI Hardening & Test Expansion:** เพิ่มชุดทดสอบครบ 9 ไฟล์ครอบคลุม CQR/ACI, Size Gate, E2E Pipeline, Workflow Order, 5 Risk Tiers, v3 Fan Chart และ Streamlit `AppTest` พร้อมเพิ่ม `python app/sanity_check.py` ใน `.github/workflows/ci.yml`
+- **CI Hardening & Test Expansion:** เพิ่มชุดทดสอบครอบคลุม CQR/ACI, Size Gate, E2E Pipeline, Workflow Order, 5 Risk Tiers, v3 Fan Chart และ Streamlit `AppTest` พร้อมเพิ่ม `python app/sanity_check.py` ใน `.github/workflows/ci.yml`
+
+</details>
 
 <details>
 <summary><b>ประวัติ Phase 1 → Phase 2 Changelog (v2.0.0)</b></summary>
@@ -364,12 +378,12 @@ streamlit run app/main.py
 Pipeline รันอัตโนมัติทุกวัน **06:23 น. เวลาไทย (`23:23 UTC`)** เพื่อเลี่ยงคิวหนาแน่นช่วง `00:00 UTC` (หรือกดรันด้วยตนเองที่ **Actions → Daily PM2.5 Data Fetch → Run workflow**):
 
 ```text
-fetch_daily.py → fetch_forecast.py → evaluate_daily.py (Causal ACI Update) → predict.py → sanity_check.py → notify.py --daily-summary → commit data/ & predictions/
+fetch_daily.py → evaluate_daily.py (Causal ACI Update) → predict.py → sanity_check.py (--check-freshness --require-probabilistic) → commit & push data/processed/ & predictions/ → notify.py --daily-summary
 ```
 
 ### 2. Continuous Integration (`.github/workflows/ci.yml`)
 
-รันอัตโนมัติเมื่อมีการ `push` หรือ `pull_request` ไปยัง branch `main` บน Python `3.11` เพื่อติดตั้ง `requirements.txt` + `requirements-dev.txt`, รัน `pytest -v` ครบทั้ง 9 suites และตรวจสอบ `python app/sanity_check.py`
+รันอัตโนมัติเมื่อมีการ `push` หรือ `pull_request` ไปยัง branch `main` บน Python `3.11` เพื่อติดตั้ง `requirements.txt` + `requirements-dev.txt`, รัน `ruff check app src tests`, ตรวจสอบ Artifact Size Gate (`<= 15 MiB`), รัน `pytest -v`, รัน `python app/sanity_check.py` และตรวจสอบ `python app/notify.py --dry-run --daily-summary`
 
 ### ตั้งค่า GitHub Actions Secrets
 
@@ -411,13 +425,13 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 
 ## 📊 ระดับ PM2.5 และการแจ้งเตือนความเสี่ยงสองระดับ (`app/notify.py`)
 
-| ระดับ (Dashboard / AQI ไทย) | ค่า (µg/m³) | ความหมาย |
+| ระดับ (Air4Thai / กรมควบคุมมลพิษ) | ค่า (µg/m³) | ความหมาย |
 |---|---|---|
-| 🟢 ดีมาก | 0 – 25 | ทำกิจกรรมกลางแจ้งได้ตามปกติ |
-| 🟡 ดี | 26 – 37 | อากาศดี ไม่มีผลต่อสุขภาพ |
-| 🟠 ปานกลาง | 38 – 50 | กลุ่มเสี่ยงควรลดกิจกรรมกลางแจ้ง |
-| 🔴 เริ่มมีผลต่อสุขภาพ | 51 – 90 | ทุกคนควรลดกิจกรรมกลางแจ้ง |
-| 🟣 มีผลต่อสุขภาพ | > 90 | หยุดทุกกิจกรรมกลางแจ้ง สวมหน้ากาก N95 |
+| 🔵 ดีมาก | 0 – 15.0 | อากาศดีมาก เหมาะสำหรับกิจกรรมกลางแจ้งและการท่องเที่ยว |
+| 🟢 ดี | 15.1 – 25.0 | อากาศดี ทำกิจกรรมกลางแจ้งได้ตามปกติ |
+| 🟡 ปานกลาง | 25.1 – 37.5 | ปานกลาง กลุ่มเปราะบางควรสังเกตอาการและลดกิจกรรมหนัก |
+| 🟠 เริ่มมีผลต่อสุขภาพ | 37.6 – 75.0 | เริ่มมีผลกระทบ ควรสวมหน้ากากป้องกันฝุ่นและลดกิจกรรมกลางแจ้ง |
+| 🔴 มีผลต่อสุขภาพ | > 75.0 | มีผลต่อสุขภาพ งดกิจกรรมกลางแจ้ง สวมหน้ากาก N95 และอยู่ในอาคารปิด |
 
 ### เกณฑ์ Two-Tier Conformal Risk Alerting (24h Window Peak)
 

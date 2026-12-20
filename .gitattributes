@@ -1,2 +1,4 @@
 # Keep serialized model artifacts byte-identical across Windows and Linux CI
 artifacts/*.json text eol=lf
+*.ubj binary
+

@@ -8,14 +8,15 @@ NASA FIRMS Archive Downloader — ภาคเหนือประเทศไ�
     2. รัน: python src/data_collection/fetch_nasa_firms.py
 """
 
-import requests
-import pandas as pd
+import os
 import time
 from datetime import date, timedelta
 from io import StringIO
-from tqdm import tqdm
+
+import pandas as pd
+import requests
 from dotenv import load_dotenv
-import os
+from tqdm import tqdm
 
 load_dotenv()  # โหลดตัวแปรจาก .env
 
@@ -113,7 +114,7 @@ def main():
     result.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
 
     print(f"\n{'=' * 55}")
-    print(f"  ✅  เสร็จแล้ว!")
+    print("  ✅  เสร็จแล้ว!")
     print(f"  จุด hotspot รวม : {total_points:,} จุด")
     print(f"  บันทึกที่        : {os.path.abspath(OUTPUT_CSV)}")
     print(f"{'=' * 55}")

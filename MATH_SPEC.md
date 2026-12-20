@@ -33,8 +33,9 @@ Dataset: `data/processed/openmeteo_firms_merged.csv` (`2023-01-01 00:00` to `202
 | **Online Test (2025)** | `2025-01-01 01:00` – `2025-12-31 23:00` | `2025-01-01 00:00` – `2025-12-24 00:00` (`freq="D"`, 358 origins × 8 = 2,864 traj) | Held-out online evaluation of `M0`–`M4` (matching Phase 2 `evaluate.py` grid exactly). No hyperparameter tuning or model refitting touches 2025. |
 
 > **Leakage Safeguard for Production vs. Offline Ablation:**
-> - In **Production (`artifacts/models/`)**, the 5 Phase 2 point models (`xgb_{bucket}.ubj`, converted losslessly from `.json`) preserve exact `Predicted_PM25` and `TreeSHAP` outputs, while the 5 Multi-Quantile models (`xgb_q_{bucket}.ubj`) are trained strictly on `Train 2023` and calibrated on `Cal 2024` (zero in-sample calibration leakage).
-> - In **Offline Ablation (`M0`–`M4`)**, the point models used by `M0` (Gaussian) and `M1` (Split Conformal) are trained strictly on `Train 2023` so `Cal 2024` is 100% out-of-sample for every benchmarked method.
+> - In **Production (`artifacts/models/`)**, the 5 Phase 2 point models (`xgb_{bucket}.ubj`, converted losslessly from `.json`) preserve exact `Predicted_PM25` and `TreeSHAP` outputs, while the 5 Multi-Quantile models (`xgb_q_{bucket}.ubj`) are trained strictly on `Train 2023` and calibrated on `Cal 2024` (zero in-sample calibration leakage). Following Decision D6 (`PROGRESS.md`), production `train_quantile.py` defaults to `PROVINCE_MEAN_MAP` (`app/config.py`) so `app/predict.py` builds a single shared feature matrix `X` across point and quantile boosters; strict 2023-only target encoding (`province_mean_map_2023`) is enforced during offline ablation.
+> - In **Offline Ablation (`M0`–`M4`)**, the point models used by `M0` (Gaussian) and `M1` (Split Conformal) and the quantile models used by `M2`–`M4` are all trained strictly on `Train 2023` using `province_mean_map_2023` so `Cal 2024` is 100% out-of-sample for every benchmarked method.
+> - **Observed-Meteorology ("Perfect-Prog") Boundary:** Historical `data/processed/openmeteo_firms_merged.csv` contains realized hourly Open-Meteo meteorology rather than archived NWP forecasts; therefore offline 2025 ablation (`M0`–`M4`) evaluates forecasting under observed target-time meteorology ("perfect-prog"), whereas live operational inference (`app/predict.py`) consumes live Open-Meteo NWP forecasts and is audited separately via `predictions/model_metrics.csv`. Future-day FIRMS features strictly use the causal 3-day trailing mean proxy in both offline and live modes.
 
 ---
 
@@ -63,7 +64,7 @@ On calibration set $\mathcal{D}_{\text{cal}}^{(b)}$ of size $n_b$, define the fi
 $$\hat{Q}\!\left(\{s_i\}_{i=1}^{n_b};\; 1 - \beta\right) = s_{\left(\min\left(n_b,\;\max\left(1,\;\lceil (n_b + 1)(1 - \beta) \rceil\right)\right)\right)}$$
 where $s_{(1)} \le \dots \le s_{(n_b)}$ are the sorted calibration scores.
 
-> **Tail Safety (No Infinite Intervals):** When adaptive $\beta_t \le \frac{1}{n_b + 1}$, $\hat{Q}$ smoothly caps at $s_{(n_b)}$ (with optional bounded linear tail cushion $\le 1.25\,s_{(n_b)}$ if $\beta_t$ hits $\alpha_{\min}$), preventing degenerate $\pm\infty$ intervals in production.
+> **Tail Safety (No Infinite Intervals):** When adaptive $\beta_t \le \frac{1}{n_b + 1}$ (or $\beta_t \le \alpha_{\min}$), $\hat{Q}$ applies a bounded linear tail cushion rather than diverging to $\pm\infty$: when $s_{(n_b)} > 0$, it scales smoothly up to $1.10\,s_{(n_b)}$ (i.e., `tail_cushion_cap = 1.10` in `src/modeling/conformal.py`, strictly within the $\le 1.25\,s_{(n_b)}$ design ceiling); when $s_{(n_b)} \le 0$ (all calibration residuals lie inside the raw quantile), it adds an additive safety margin up to $0.10 \cdot \max(|s_{(n_b)}|,\; 1.0)$ so the tail cushion still expands conservatively under extreme miscoverage.
 
 ### 3.4 Conformal Interval Construction & Monotonic Nesting
 Given current side miscoverage targets $(\alpha_{p,b,\text{lo}}^{(t_0)},\; \alpha_{p,b,\text{hi}}^{(t_0)})$ and scale $\hat{\sigma}_{p,t_0,b}$:
@@ -104,7 +105,9 @@ To capture heteroscedasticity across calm monsoon months vs. intense burning-sea
 
 3. **Combined Volatility Multiplier:**
    $$\hat{\sigma}_{p,t_0,b} = \operatorname{clip}\!\left(\left(w_v\, r_{p,t_0,b}^{\text{vol}} + (1 - w_v)\right)\cdot \left(1 + \lambda_b\, H_{p,t_0}\right),\; \sigma_{\min},\; \sigma_{\max}\right)$$
-   with $w_v \in [0, 1]$ (default $0.5$ or tuned on `Cal 2024`), $\lambda_b \ge 0$ tuned strictly on `Cal 2024` (minimizing Calibration 90% Winkler Score subject to PICP $\ge 0.89$), and bounds $[\sigma_{\min}, \sigma_{\max}] = [0.5, 3.0]$.
+   with $w_v \in [0, 1]$ (default $0.5$) and $(\lambda_b, \gamma_b)$ jointly grid-searched strictly on `Cal 2024` via 4-fold Quarterly Out-of-Fold Blocked Temporal CV (7-day purge gap, Decision D7) minimizing the penalized calibration objective:
+   $$J(\lambda_b, \gamma_b) = \text{Winkler}_{90}^{\text{OOF}} + 50.0 \cdot \left|\text{PICP}_{90}^{\text{OOF}} - 0.90\right|$$
+   with scale bounds $[\sigma_{\min}, \sigma_{\max}] = [0.5, 3.0]$.
    - For `M2` and `M3`, set $\hat{\sigma}_{p,t_0,b} \equiv 1.0$.
 
 ---
@@ -122,7 +125,7 @@ $$\mathcal{M}_{p,b}(t_0) = \left\{(t_{\text{orig}}, h) : b(h) = b,\; t_{\text{la
 - **Delay Structure:** A `h1_6` forecast matures within 1–6 hours; a `h73_168` forecast matures 3–7 days later. Thus at origin $t_0$, ACI updates strictly rely on matured errors $\text{err}_{t-h}^{(h)}$ and NEVER use any observation with timestamp $> t_0$.
 
 ### 5.3 Asymmetric Delayed-Feedback Update Rule
-Because hourly forecasts within the same origin and horizon bucket are temporally correlated, we aggregate matured miscoverage indicators per newly matured batch (grouped by target date / origin) before taking one ACI gradient step:
+Because hourly forecasts within the same origin and horizon bucket are temporally correlated — and because a daily `06:23 ICT` operational run can simultaneously mature horizons spanning two calendar dates (e.g., `h=12` at Day $D$ `17:00` and `h=24` at Day $D+1$ `05:00` inside `h7_24`) — we group newly matured records into **24-hour evaluation cycles anchored backwards from `now_ts`** (`_eval_cycle = floor((now_ts - target_datetime) / 24h)`, processed oldest cycle first) before taking one ACI gradient step per cycle. This guarantees at most one ACI step per `(province, bucket)` on a regular daily run while still applying sequential daily catch-up steps cleanly after multi-day outages:
 $$\overline{\text{err}}_{p,b,\text{lo}} = \frac{1}{|\mathcal{M}_{p,b}(t_0)|} \sum_{(t_{\text{orig}}, h) \in \mathcal{M}_{p,b}(t_0)} \mathbf{1}\!\left\{Y_{p, t_{\text{orig}}+h} < \text{ci90\_lower}_{p, t_{\text{orig}}, h}\right\}$$
 $$\overline{\text{err}}_{p,b,\text{hi}} = \frac{1}{|\mathcal{M}_{p,b}(t_0)|} \sum_{(t_{\text{orig}}, h) \in \mathcal{M}_{p,b}(t_0)} \mathbf{1}\!\left\{Y_{p, t_{\text{orig}}+h} > \text{ci90\_upper}_{p, t_{\text{orig}}, h}\right\}$$
 Update both tails independently (asymmetric ACI):

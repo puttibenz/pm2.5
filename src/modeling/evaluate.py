@@ -215,7 +215,6 @@ def evaluate_direct_one_step(
     prepared = prep if prep is not None else prepare_direct_feature_arrays(df)
     dt_index: pd.DatetimeIndex = prepared["dt_index"]
     provs: list[str] = list(prepared["provs"])
-    n_prov = len(provs)
     cm_idx = provs.index("Chiang Mai")
 
     # For target step t0 + 1, target timestamp is dt_index[orig_pos + 1]

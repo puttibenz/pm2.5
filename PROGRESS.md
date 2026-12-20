@@ -1,6 +1,6 @@
 # PROGRESS.md — Probabilistic PM2.5 Upgrade Tracker
 
-> Active Branch: `main` | Baseline Commit: `f041f3c` | Last Updated: `2026-12-13`
+> Active Branch: `main` | Baseline Commit: `f041f3c` | Last Updated: `2026-12-20`
 
 ---
 
@@ -33,6 +33,10 @@
 | D23 | Phase 6 Targeted Gaps & CI Gate | Avoid duplicating Phase 2–5 tests; add only (1) v3 `AppTest` in `tests/test_dashboard_theme.py` via cache-keyed optional env path overrides in `app/main.py`, (2) plain-text causal order test for `daily_fetch.yml` in `tests/test_sanity_check_probabilistic.py`, and (3) `python app/sanity_check.py` step in `.github/workflows/ci.yml` | 2026-12-13 |
 | D24 | Phase 6 `README.md` `v3.0.0` Sync | Upgrade `README.md` to `v3.0.0` (preserve Phase 2 point tables + add verified `M0`–`M4` Overall/Regime/Season/Wilcoxon/Cost-Sensitive Alerting tables, `.ubj` `11.31 MiB` tree, causal pipeline order, two-tier alerting, `v2→v3` changelog, and links to `MATH_SPEC.md`, `docs/audit_summary.md`, `PROGRESS.md`) | 2026-12-13 |
 | D25 | Phase 6 Release Commit & Push Policy | Keep live repo CSVs untouched (D17); finish with local commit `chore(release): ...` on `main` (no auto `git push`), report all 7 commits & Exit Gate results for user approval before pushing and triggering GitHub Actions daily workflow | 2026-12-13 |
+| D26 | `v3.0.1` Hardening — No Retrain Policy | Keep `artifacts/*.ubj` (`11,855,122 B`), `conformal_calibration.json`, and `probabilistic_backtest_metrics.json` 100% untouched; defer next model retrain (`Train 2023–2024 / Cal 2025 / Test 2026`) to `v3.1` after full 2026 data closes | 2026-12-20 |
+| D27 | `v3.0.1` Pipeline & ACI Stability | Remove redundant `fetch_forecast.py`, bump `fetch_open_meteo()` to `forecast_days=8`, upsert composite keys + atomic CSV writes, commit & push before `notify.py`, and group matured ACI errors by 24h `_eval_cycle` anchored to `now_ts` | 2026-12-20 |
+| D28 | `v3.0.1` UI Parity, Border Map & Perf | Upgrade Expert Tab 2 + KPI #2 to CQR-ACI, add WCAG AA Light/Dark palettes & `theme=None` on all Plotly charts, replace rectangular border heuristic with Shapely polygon check, add `if tab.open:` lazy tabs, mtime-keyed cache, and `load_quantiles=False` in dashboard | 2026-12-20 |
+| D29 | `v3.0.1` Repo Hygiene & CI Gates | Split `requirements-notebooks.txt`, add `pyproject.toml` (`ruff` + `pytest`) & `LICENSE` (MIT), ignore local `docs/` thesis drafts, and expand `ci.yml` with `ruff check`, artifact size gate, `pytest -v`, `sanity_check.py`, and `notify.py --dry-run --daily-summary` | 2026-12-20 |
 
 ---
 
@@ -82,6 +86,13 @@
 - [x] Add `python app/sanity_check.py` step to `.github/workflows/ci.yml`
 - [x] Sync `README.md` to `v3.0.0` (verified `M0`–`M4` tables, `.ubj` `11.31 MiB` architecture, causal pipeline order, two-tier alerting, `v2→v3` changelog, spec links)
 - [x] Run all Exit Gates (`python -m pytest -v`: `65 passed` across all 9 suites, artifact size `11.31 MiB`, `sanity_check.py`, `notify.py --dry-run --daily-summary`), mark `PROGRESS.md` green, and create local commit `chore(release): ...` (do not `git push`)
+
+### `v3.0.1` Hardening Pass (5-Phase Audit Remediation — Zero Model Retrain)
+- [x] **H1 — Pipeline & Daily Workflow (`ecb3380`):** Hardened `daily_fetch.yml` (concurrency, timeout, commit-before-notify, `--check-freshness --require-probabilistic`, deleted redundant `fetch_forecast.py`), upgraded `fetch_daily.py` (`forecast_days=8`, composite-key upsert, atomic writes, retry/redaction, partial-province & FIRMS guards), fixed `predict.py` causal 3-day hotspot proxy & missing quantile/calibration guards
+- [x] **H2 — ACI, Alerting & Modeling Guards (`e7f4fb6`):** Fixed `h7_24` daily ACI double-stepping (`_eval_cycle`), added NaN/corrupt-JSON/horizon guards in `conformal.py`, protected `model_metrics.csv` full-day counts in `evaluate_daily.py`, added freshness/dashboard/metrics gates to `sanity_check.py`, aligned Air4Thai levels + retry/redaction + daily dedup in `notify.py`, updated `train_xgboost.py` to `.ubj` with v3 manifest preservation, fixed bool JSON serialization in `benchmark_probabilistic.py`
+- [x] **H3 — Streamlit UI, Theme Parity & Performance (`3235b73`):** Added `load_quantiles=False`, fixed Sidebar actual timestamp & >24h staleness banner, upgraded Expert Tab 2 + KPI #2 + Simple watch callouts, added WCAG AA Light/Dark palettes & `theme=None` on all 13 Plotly charts, replaced rectangle border check with Shapely polygon check, fixed `NaN` crashes, fixed Tab 5 live merge precedence, and added `if tab.open:` lazy tabs + mtime-keyed cache
+- [x] **H4 — Repo Hygiene, CI Gates & Docs Sync:** Cleaned orphaned bytecode, split `requirements-notebooks.txt`, added `pyproject.toml` (`ruff` + `pytest`), `LICENSE` (MIT), `.gitattributes` (`*.ubj binary`), hardened `ci.yml`, and synchronized `README.md`, `MATH_SPEC.md`, `PLAN.md`, `PROGRESS.md`, `docs/audit_summary.md`
+- [ ] **H5 — Expanded QA Suite & Final Verification:** Add `tests/test_fetch_daily.py` and expand `test_sanity_check_probabilistic.py`, `test_conformal_aci.py`, `test_notify.py`, `test_model_and_predict.py`, `test_dashboard_theme.py`; run full verification gates (`ruff`, `pytest -v`, artifact size gate, `sanity_check.py`, `notify.py --dry-run --daily-summary`)
 
 ---
 

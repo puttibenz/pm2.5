@@ -542,6 +542,7 @@ def test_probabilistic_metrics_and_legacy_10col_upsert(tmp_path: Path) -> None:
 
 def test_causal_aci_state_update_and_zero_update_no_rewrite(tmp_path: Path) -> None:
     import json
+
     from src.modeling.conformal import DelayedFeedbackACI
 
     hist_path = tmp_path / "predictions_history.csv"

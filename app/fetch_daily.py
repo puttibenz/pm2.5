@@ -127,17 +127,13 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
-    from app.config import (
-        PROVINCE_COORDS as NORTHERN_CITIES,
-        PROVINCES as TARGET_PROVINCES,
-        TIMEZONE,
-    )
+    from app.config import PROVINCE_COORDS as NORTHERN_CITIES
+    from app.config import PROVINCES as TARGET_PROVINCES
+    from app.config import TIMEZONE
 except ImportError:  # pragma: no cover
-    from config import (
-        PROVINCE_COORDS as NORTHERN_CITIES,
-        PROVINCES as TARGET_PROVINCES,
-        TIMEZONE,
-    )
+    from config import PROVINCE_COORDS as NORTHERN_CITIES
+    from config import PROVINCES as TARGET_PROVINCES
+    from config import TIMEZONE
 
 FIRMS_API_KEY = os.getenv("MAP_KEY")
 

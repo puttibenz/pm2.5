@@ -14,8 +14,6 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from sklearn.metrics import mean_absolute_error, mean_squared_error
-
 from components import (
     PROVINCE_COORDS,
     clean_html,
@@ -36,6 +34,8 @@ from components import (
     summarize_nearby_hotspots,
     wind_deg_to_thai,
 )
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
 try:
     from app.config import get_province_display_name
 except ImportError:  # pragma: no cover
@@ -1892,12 +1892,12 @@ else:
                     position: relative;
                     overflow: hidden;">
             <!-- Decorative subtle background glow -->
-            <div style="position: absolute; top: -50%; right: -15%; width: 260px; height: 260px; 
+            <div style="position: absolute; top: -50%; right: -15%; width: 260px; height: 260px;
                         background: rgba(255, 255, 255, 0.12); border-radius: 50%; filter: blur(45px); pointer-events: none;"></div>
-        
+
             <div style="display: flex; align-items: center; gap: 20px;">
-                <div style="font-size: 42px; background: rgba(255, 255, 255, 0.15); width: 76px; height: 76px; 
-                            display: flex; align-items: center; justify-content: center; border-radius: 16px; 
+                <div style="font-size: 42px; background: rgba(255, 255, 255, 0.15); width: 76px; height: 76px;
+                            display: flex; align-items: center; justify-content: center; border-radius: 16px;
                             backdrop-filter: blur(8px); border: 1px solid rgba(255, 255, 255, 0.25); box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.15);">
                     🌫️
                 </div>
