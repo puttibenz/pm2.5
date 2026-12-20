@@ -16,9 +16,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from app.config import PROVINCES  # noqa: E402
 from src.modeling.conformal import (  # noqa: E402
-    AsymmetricCQRCalibrator,
     DelayedFeedbackACI,
-    HotspotVolatilityScaler,
     build_score_grid,
     compute_exceedance_prob,
     compute_fire_intensity,
@@ -241,20 +239,6 @@ def test_hotspot_volatility_scaling_and_exceedance_prob() -> None:
     assert (sig_high > 1.0).all()
     assert (sig_high <= 3.0).all()
 
-    # Scaler fit & residual update
-    scaler = HotspotVolatilityScaler.fit(
-        y_true=np.array([20.0, 30.0, 40.0, 50.0]),
-        q50_pred=np.array([18.0, 26.0, 39.0, 45.0]),
-        provinces=["Chiang Mai", "Chiang Mai", "Nan", "Nan"],
-        buckets=["h1_6", "h1_6", "h1_6", "h1_6"],
-        hs_roll_72h=np.array([0.0, 5.0, 2.0, 10.0]),
-        frp_roll_72h=np.array([0.0, 30.0, 10.0, 80.0]),
-        lambda_by_bucket={"h1_6": 0.25},
-    )
-    assert scaler.get_v_cal("Chiang Mai", "h1_6") == pytest.approx(3.0)
-    v_next = scaler.update_residual(3.0, np.array([7.0, 9.0]))
-    assert v_next == pytest.approx(0.85 * 3.0 + 0.15 * 8.0)
-
     # Exceedance probability with normal, extreme, and tied knots
     bands = np.array([
         [10.0, 20.0, 37.5, 50.0, 75.0],  # T=37.5 at median -> 0.50; T=75.0 at q95 -> 0.05
@@ -276,20 +260,31 @@ def test_hotspot_volatility_scaling_and_exceedance_prob() -> None:
     assert p37[3] == pytest.approx(0.95)
 
 
-def test_cqr_calibrator_roundtrip_and_interval_metrics() -> None:
+def test_fit_cqr_bucket_calibration_and_interval_metrics() -> None:
     rng = np.random.default_rng(7)
     y = rng.uniform(10.0, 60.0, size=200)
     q = rearrange_quantiles(y[:, None] + np.array([-8.0, -3.0, 0.0, 3.0, 8.0]))
-    cal = AsymmetricCQRCalibrator.fit({"h1_6": {"y_true": y, "q_rearranged": q}})
+    bucket_cal = fit_cqr_bucket_calibration(y, q, sigma=np.ones(len(y)), grid_size=1001)
+    assert bucket_cal["n_cal"] == 200
+    assert len(bucket_cal["scores_90_lo_grid"]) == 1001
+    assert len(bucket_cal["scores_90_hi_grid"]) == 1001
+    assert len(bucket_cal["scores_50_lo_grid"]) == 1001
+    assert len(bucket_cal["scores_50_hi_grid"]) == 1001
 
-    payload = {
-        "alpha_target": 0.10,
-        "prob_grid_size": 1001,
-        "aci": {"alpha_min": 0.0025},
-        "buckets": cal.to_dict(),
-    }
-    cal2 = AsymmetricCQRCalibrator.from_dict(payload)
-    bands = cal2.calibrate_bands("h1_6", q[:20], sigma=1.0)
+    bands = construct_conformal_bands(
+        q[:20],
+        bucket_cal,
+        sigma=1.0,
+        alpha_lo=0.05,
+        alpha_hi=0.05,
+        alpha_target=0.10,
+    )
+    assert (bands["ci90_lower"] >= 0.0).all()
+    assert (bands["ci90_lower"] <= bands["ci50_lower"] + 1e-12).all()
+    assert (bands["ci50_lower"] <= bands["pm25_p50"] + 1e-12).all()
+    assert (bands["pm25_p50"] <= bands["ci50_upper"] + 1e-12).all()
+    assert (bands["ci50_upper"] <= bands["ci90_upper"] + 1e-12).all()
+
     summary = summarize_interval_metrics(y[:20], bands)
     assert summary["n_samples"] == 20
     assert 0.0 <= summary["picp_90"] <= 1.0
