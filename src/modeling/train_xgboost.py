@@ -335,7 +335,7 @@ def _measure_artifact_bytes(models_payload: Mapping[str, XGBRegressor], feature_
         )
         total += feat_p.stat().st_size
         for name, model in models_payload.items():
-            m_p = tmp / f"xgb_{name}.json"
+            m_p = tmp / f"xgb_{name}.ubj"
             model.save_model(str(m_p))
             total += m_p.stat().st_size
         return total
@@ -349,19 +349,32 @@ def save_promoted_artifacts(
     *,
     clean_stale: bool = True,
 ) -> dict[str, Any]:
-    """Save winning model JSON(s), feature_list.json, and model_manifest.json to output_dir."""
+    """Save winning point model(s) in compact .ubj format while preserving v3 probabilistic artifacts."""
     resolved_dir = _resolve_output_dir(output_dir)
     resolved_dir.mkdir(parents=True, exist_ok=True)
     is_default_artifacts = resolved_dir.resolve() == DEFAULT_OUTPUT_DIR.resolve()
     prefix = "artifacts/" if is_default_artifacts else ""
 
-    # Clean stale artifacts when promoting
+    manifest_path = resolved_dir / "model_manifest.json"
+    existing_manifest: dict[str, Any] = {}
+    if manifest_path.exists():
+        try:
+            loaded_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_m, dict):
+                existing_manifest = loaded_m
+        except Exception:
+            existing_manifest = {}
+
+    # Clean stale legacy JSON point artifacts only (never delete v3 xgb_q_*.ubj or calibration)
     if clean_stale:
         stale_single = resolved_dir / "xgb_pm25.json"
         stale_models_dir = resolved_dir / "models"
         if model_type == "direct_residual":
             if stale_single.exists():
                 stale_single.unlink()
+            if stale_models_dir.exists():
+                for stale_json in stale_models_dir.glob("xgb_*.json"):
+                    stale_json.unlink()
         else:
             if stale_models_dir.exists():
                 shutil.rmtree(stale_models_dir)
@@ -375,7 +388,7 @@ def save_promoted_artifacts(
         models_dir = resolved_dir / "models"
         models_dir.mkdir(parents=True, exist_ok=True)
         for b_name, model in models_payload.items():
-            file_name = f"xgb_{b_name}.json"
+            file_name = f"xgb_{b_name}.ubj"
             m_path = models_dir / file_name
             model.save_model(str(m_path))
             models_rel[b_name] = f"{prefix}models/{file_name}"
@@ -386,9 +399,9 @@ def save_promoted_artifacts(
         ]
     else:
         single_model = next(iter(models_payload.values()))
-        m_path = resolved_dir / "xgb_pm25.json"
+        m_path = resolved_dir / "xgb_pm25.ubj"
         single_model.save_model(str(m_path))
-        models_rel["default"] = f"{prefix}xgb_pm25.json"
+        models_rel["default"] = f"{prefix}xgb_pm25.ubj"
         architecture = (
             "residual_recursive_1step_xgboost"
             if model_type == "residual_recursive"
@@ -396,7 +409,6 @@ def save_promoted_artifacts(
         )
         buckets_meta = []
 
-    manifest_path = resolved_dir / "model_manifest.json"
     manifest: dict[str, Any] = {
         "model_type": model_type,
         "architecture": architecture,
@@ -406,6 +418,28 @@ def save_promoted_artifacts(
         "promoted_at_utc": datetime.now(timezone.utc).isoformat(),
         "artifact_size_bytes": 0,
     }
+
+    # Preserve existing v3 probabilistic manifest fields when updating direct_residual point models
+    if model_type == "direct_residual" and (
+        int(existing_manifest.get("schema_version", 0) or 0) >= 3
+        or existing_manifest.get("quantile_models")
+    ):
+        preserved: dict[str, Any] = {
+            "schema_version": int(existing_manifest.get("schema_version", 3)),
+            "model_type": model_type,
+            "architecture": existing_manifest.get(
+                "architecture", "direct_multi_horizon_residual_xgboost_cqr_aci"
+            ),
+            "feature_list_path": f"{prefix}feature_list.json",
+            "horizon_buckets": buckets_meta,
+            "models": models_rel,
+        }
+        for v3_key in ("quantiles", "quantile_models", "calibration_path"):
+            if v3_key in existing_manifest:
+                preserved[v3_key] = existing_manifest[v3_key]
+        preserved["promoted_at_utc"] = manifest["promoted_at_utc"]
+        preserved["artifact_size_bytes"] = 0
+        manifest = preserved
 
     # Two-pass write so artifact_size_bytes matches exact on-disk total size including manifest
     for _ in range(3):

@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -15,9 +17,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 try:
-    from app.config import PROVINCES
+    from app.config import HISTORY_HORIZONS, PROVINCES, TIMEZONE
 except ImportError:  # pragma: no cover - fallback when app/ is directly on sys.path
-    from config import PROVINCES
+    from config import HISTORY_HORIZONS, PROVINCES, TIMEZONE
 
 from src.modeling.conformal import PROBABILISTIC_PRED_COLS  # noqa: E402
 from src.preprocessing.build_features import HORIZON_BUCKETS  # noqa: E402
@@ -26,9 +28,20 @@ DEFAULT_PRED_PATH = REPO_ROOT / "predictions" / "predictions_7d.csv"
 DEFAULT_SHAP_PATH = REPO_ROOT / "data" / "processed" / "shap_latest.csv"
 DEFAULT_HISTORY_PATH = REPO_ROOT / "predictions" / "predictions_history.csv"
 DEFAULT_DASHBOARD_PATH = REPO_ROOT / "data" / "processed" / "dashboard_data.csv"
+DEFAULT_METRICS_PATH = REPO_ROOT / "predictions" / "model_metrics.csv"
 DEFAULT_FEATURE_LIST_PATH = REPO_ROOT / "artifacts" / "feature_list.json"
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "artifacts" / "model_manifest.json"
 DEFAULT_ACI_STATE_PATH = REPO_ROOT / "predictions" / "aci_state.json"
+
+MIN_PRED_ROWS_PER_PROVINCE = 144
+REQUIRED_METRICS_COLS = [
+    "date",
+    "horizon_h",
+    "n_samples",
+    "mae_xgb",
+    "rmse_xgb",
+    "bias_xgb",
+]
 
 MONOTONIC_BAND_COLS: tuple[str, ...] = (
     "ci90_lower",
@@ -114,6 +127,24 @@ REQUIRED_HISTORY_COLS = [
 REQUIRED_DASHBOARD_COLS = ["Datetime", "Province", "PM25", "is_predicted"]
 
 
+def _resolve_now_bangkok_naive(
+    now_th: pd.Timestamp | datetime | str | None = None,
+) -> pd.Timestamp:
+    if now_th is None:
+        return pd.Timestamp(datetime.now(ZoneInfo(TIMEZONE)).replace(tzinfo=None))
+    ts = pd.Timestamp(now_th)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(ZoneInfo(TIMEZONE)).tz_localize(None)
+    return ts
+
+
+def _to_bangkok_naive_series(series: pd.Series) -> pd.Series:
+    dt = pd.to_datetime(series, errors="coerce")
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_convert(ZoneInfo(TIMEZONE)).dt.tz_localize(None)
+    return dt
+
+
 def _is_false_mask(series: pd.Series) -> pd.Series:
     if pd.api.types.is_bool_dtype(series):
         return series == False  # noqa: E712
@@ -123,27 +154,39 @@ def _is_false_mask(series: pd.Series) -> pd.Series:
 def _get_recent_actual_flags(
     dashboard_path: Path,
     errors: list[str],
-) -> dict[str, bool]:
+    *,
+    require_probabilistic: bool = False,
+) -> tuple[dict[str, bool], pd.Timestamp | None, str | None]:
     recent_gt2: dict[str, bool] = {}
     if not dashboard_path.exists():
         errors.append(f"dashboard_data.csv not found: {dashboard_path}")
-        return recent_gt2
+        return recent_gt2, None, None
 
     try:
         dash_df = pd.read_csv(dashboard_path)
     except Exception as exc:
         errors.append(f"Failed to read dashboard_data.csv ({dashboard_path}): {exc}")
-        return recent_gt2
+        return recent_gt2, None, None
 
     missing_cols = [c for c in REQUIRED_DASHBOARD_COLS if c not in dash_df.columns]
     if missing_cols:
         errors.append(f"dashboard_data.csv missing required columns: {missing_cols}")
-        return recent_gt2
+        return recent_gt2, None, None
 
-    dash_df["Datetime"] = pd.to_datetime(dash_df["Datetime"], errors="coerce")
+    dash_df["Datetime"] = _to_bangkok_naive_series(dash_df["Datetime"])
     dash_df["PM25"] = pd.to_numeric(dash_df["PM25"], errors="coerce")
 
-    actual_df = dash_df[_is_false_mask(dash_df["is_predicted"]) & dash_df["PM25"].notna()]
+    present_provs = set(dash_df["Province"].dropna().unique())
+    missing_provs = [p for p in PROVINCES if p not in present_provs]
+    if missing_provs:
+        errors.append(f"dashboard_data.csv missing provinces: {missing_provs}")
+
+    is_actual = _is_false_mask(dash_df["is_predicted"])
+    actual_df = dash_df[is_actual & dash_df["PM25"].notna() & dash_df["Datetime"].notna()]
+    latest_actual_dt: pd.Timestamp | None = (
+        pd.Timestamp(actual_df["Datetime"].max()) if not actual_df.empty else None
+    )
+
     for prov in PROVINCES:
         prov_act = actual_df[actual_df["Province"] == prov].sort_values("Datetime")
         if prov_act.empty:
@@ -152,7 +195,52 @@ def _get_recent_actual_flags(
             recent_mean = float(prov_act["PM25"].tail(24).mean())
             recent_gt2[prov] = recent_mean > 2.0
 
-    return recent_gt2
+    # Validate probabilistic contract on dashboard_data.csv when present or required
+    present_prob = [c for c in PROBABILISTIC_PRED_COLS if c in dash_df.columns]
+    dash_prob_tag = ""
+    if require_probabilistic and not present_prob:
+        errors.append(
+            f"dashboard_data.csv missing required probabilistic columns: {list(PROBABILISTIC_PRED_COLS)}"
+        )
+    elif present_prob:
+        missing_prob = [c for c in PROBABILISTIC_PRED_COLS if c not in dash_df.columns]
+        if missing_prob:
+            errors.append(f"dashboard_data.csv missing probabilistic columns: {missing_prob}")
+        else:
+            act_rows = dash_df[is_actual]
+            if not act_rows.empty:
+                non_null_act = [
+                    c for c in PROBABILISTIC_PRED_COLS if act_rows[c].notna().any()
+                ]
+                if non_null_act:
+                    errors.append(
+                        f"dashboard_data.csv historical actual rows must have NaN for probabilistic columns, "
+                        f"found non-null in: {non_null_act}"
+                    )
+
+            fore_rows = dash_df[~is_actual]
+            if not fore_rows.empty:
+                bands_ok = _validate_monotonic_bands(
+                    fore_rows, "dashboard_data.csv (forecast rows)", errors
+                )
+                p37 = pd.to_numeric(fore_rows["prob_gt_37_5"], errors="coerce").to_numpy(dtype=float)
+                p75 = pd.to_numeric(fore_rows["prob_gt_75_0"], errors="coerce").to_numpy(dtype=float)
+                for pname, parr in (("prob_gt_37_5", p37), ("prob_gt_75_0", p75)):
+                    if not np.isfinite(parr).all():
+                        errors.append(f"dashboard_data.csv column '{pname}' has non-finite values on forecast rows")
+                    elif ((parr < 0.05 - 1e-9) | (parr > 0.95 + 1e-9)).any():
+                        errors.append(
+                            f"dashboard_data.csv column '{pname}' has values outside [0.05, 0.95] on forecast rows"
+                        )
+                if np.isfinite(p37).all() and np.isfinite(p75).all() and (p75 > p37 + 1e-9).any():
+                    errors.append("dashboard_data.csv violated prob_gt_75_0 <= prob_gt_37_5 on forecast rows")
+                if bands_ok:
+                    dash_prob_tag = ", probabilistic=v3"
+
+    summary = (
+        f"dashboard_data: {len(dash_df)} rows, latest_actual={latest_actual_dt}{dash_prob_tag}"
+    )
+    return recent_gt2, latest_actual_dt, summary
 
 
 def _validate_monotonic_bands(
@@ -197,6 +285,10 @@ def _check_predictions_7d(
     pred_path: Path,
     recent_gt2: dict[str, bool],
     errors: list[str],
+    *,
+    require_probabilistic: bool = False,
+    check_freshness: bool = False,
+    now_ts: pd.Timestamp | None = None,
 ) -> str | None:
     if not pred_path.exists():
         errors.append(f"predictions_7d.csv not found: {pred_path}")
@@ -226,9 +318,20 @@ def _check_predictions_7d(
         if prov not in present_provs:
             continue
         cnt = int((pred_df["Province"] == prov).sum())
-        if cnt < 100:
+        if cnt < MIN_PRED_ROWS_PER_PROVINCE:
             errors.append(
-                f"predictions_7d.csv has only {cnt} rows for {prov} (expected >= 100)"
+                f"predictions_7d.csv has only {cnt} rows for {prov} "
+                f"(expected >= {MIN_PRED_ROWS_PER_PROVINCE})"
+            )
+        elif cnt < 168:
+            print(f"  [WARN] predictions_7d.csv has {cnt} rows (< 168h full 7d) for {prov}")
+
+    if check_freshness and now_ts is not None:
+        pred_dt = _to_bangkok_naive_series(pred_df["Datetime"])
+        next_24h = pred_df[(pred_dt > now_ts) & (pred_dt <= now_ts + pd.Timedelta(hours=24))]
+        if next_24h.empty:
+            errors.append(
+                f"predictions_7d.csv has no forecast rows in the next 24h after {now_ts}"
             )
 
     vals = pd.to_numeric(pred_df["Predicted_PM25"], errors="coerce").to_numpy(dtype=float)
@@ -267,7 +370,11 @@ def _check_predictions_7d(
 
     prob_suffix = ""
     present_prob = [c for c in PROBABILISTIC_PRED_COLS if c in pred_df.columns]
-    if present_prob:
+    if require_probabilistic and not present_prob:
+        errors.append(
+            f"predictions_7d.csv missing required probabilistic columns: {list(PROBABILISTIC_PRED_COLS)}"
+        )
+    elif present_prob:
         missing_prob = [c for c in PROBABILISTIC_PRED_COLS if c not in pred_df.columns]
         if missing_prob:
             errors.append(f"predictions_7d.csv missing probabilistic columns: {missing_prob}")
@@ -455,6 +562,11 @@ def _check_shap_latest(
 def _check_predictions_history(
     history_path: Path,
     errors: list[str],
+    *,
+    require_probabilistic: bool = False,
+    check_freshness: bool = False,
+    max_age_hours: float = 36.0,
+    now_ts: pd.Timestamp | None = None,
 ) -> str | None:
     if not history_path.exists():
         errors.append(f"predictions_history.csv not found: {history_path}")
@@ -475,8 +587,8 @@ def _check_predictions_history(
         errors.append("predictions_history.csv is empty (0 rows)")
         return None
 
-    hist_df["origin_datetime"] = pd.to_datetime(hist_df["origin_datetime"], errors="coerce")
-    hist_df["target_datetime"] = pd.to_datetime(hist_df["target_datetime"], errors="coerce")
+    hist_df["origin_datetime"] = _to_bangkok_naive_series(hist_df["origin_datetime"])
+    hist_df["target_datetime"] = _to_bangkok_naive_series(hist_df["target_datetime"])
     hist_df["horizon_h"] = pd.to_numeric(hist_df["horizon_h"], errors="coerce")
     hist_df["predicted_pm25"] = pd.to_numeric(hist_df["predicted_pm25"], errors="coerce")
 
@@ -494,11 +606,26 @@ def _check_predictions_history(
         errors.append("predictions_history.csv latest origin slice is empty")
         return None
 
+    if check_freshness and now_ts is not None:
+        age_hours = (now_ts - latest_origin).total_seconds() / 3600.0
+        if age_hours > float(max_age_hours):
+            errors.append(
+                f"predictions_history.csv latest origin ({latest_origin}) is stale "
+                f"({age_hours:.1f}h > {float(max_age_hours):.1f}h)"
+            )
+
     n_horizons = int(latest["horizon_h"].nunique(dropna=True))
     if n_horizons < 4:
         errors.append(
             f"predictions_history.csv latest origin ({latest_origin}) has only {n_horizons} distinct horizon_h values (expected >= 4)"
         )
+    if require_probabilistic:
+        present_h = {int(h) for h in latest["horizon_h"].dropna().unique()}
+        missing_h = [h for h in HISTORY_HORIZONS if h not in present_h]
+        if missing_h:
+            errors.append(
+                f"predictions_history.csv latest origin ({latest_origin}) missing expected horizons: {missing_h}"
+            )
 
     if latest["predicted_pm25"].nunique(dropna=True) <= 1:
         errors.append(
@@ -517,7 +644,12 @@ def _check_predictions_history(
 
     hist_prob_num_cols = [*MONOTONIC_BAND_COLS, "alpha_lo_used", "alpha_hi_used", "sigma_used"]
     present_hist_prob = [c for c in hist_prob_num_cols if c in latest.columns]
-    if present_hist_prob and latest[present_hist_prob].notna().any().any():
+    has_prob_values = bool(present_hist_prob and latest[present_hist_prob].notna().any().any())
+    if require_probabilistic and not has_prob_values:
+        errors.append(
+            f"predictions_history.csv latest origin ({latest_origin}) missing required probabilistic band values"
+        )
+    elif has_prob_values:
         req_hist_prob = ["horizon_bucket", *hist_prob_num_cols]
         missing_hp = [c for c in req_hist_prob if c not in latest.columns]
         if missing_hp:
@@ -548,6 +680,63 @@ def _check_predictions_history(
         f"predictions_history: {len(hist_df)} rows, latest_origin={latest_origin}, "
         f"horizons={n_horizons}"
     )
+
+
+def _check_model_metrics(
+    metrics_path: Path,
+    errors: list[str],
+) -> str | None:
+    if not metrics_path.exists() or metrics_path.stat().st_size == 0:
+        return None
+
+    try:
+        m_df = pd.read_csv(metrics_path)
+    except Exception as exc:
+        errors.append(f"Failed to read model_metrics.csv ({metrics_path}): {exc}")
+        return None
+
+    if m_df.empty:
+        return None
+
+    missing_cols = [c for c in REQUIRED_METRICS_COLS if c not in m_df.columns]
+    if missing_cols:
+        errors.append(f"model_metrics.csv missing required columns: {missing_cols}")
+        return None
+
+    n_arr = pd.to_numeric(m_df["n_samples"], errors="coerce").to_numpy(dtype=float)
+    if not np.isfinite(n_arr).all() or (n_arr < 1.0).any():
+        errors.append("model_metrics.csv has invalid or non-positive n_samples")
+
+    for col in ("mae_xgb", "rmse_xgb"):
+        arr = pd.to_numeric(m_df[col], errors="coerce").to_numpy(dtype=float)
+        if not np.isfinite(arr).all() or (arr < 0.0).any():
+            errors.append(f"model_metrics.csv has non-finite or negative '{col}'")
+
+    bias_arr = pd.to_numeric(m_df["bias_xgb"], errors="coerce").to_numpy(dtype=float)
+    if not np.isfinite(bias_arr).all():
+        errors.append("model_metrics.csv has non-finite 'bias_xgb'")
+
+    for picp_col in ("picp_90", "picp_50"):
+        if picp_col in m_df.columns:
+            raw_non_null = m_df[picp_col].dropna()
+            if not raw_non_null.empty:
+                p_arr = pd.to_numeric(raw_non_null, errors="coerce").to_numpy(dtype=float)
+                if not np.isfinite(p_arr).all() or ((p_arr < 0.0) | (p_arr > 1.0)).any():
+                    errors.append(
+                        f"model_metrics.csv column '{picp_col}' has values outside [0.0, 1.0]"
+                    )
+
+    for nonneg_col in ("mpiw_90", "winkler_90"):
+        if nonneg_col in m_df.columns:
+            raw_non_null = m_df[nonneg_col].dropna()
+            if not raw_non_null.empty:
+                v_arr = pd.to_numeric(raw_non_null, errors="coerce").to_numpy(dtype=float)
+                if not np.isfinite(v_arr).all() or (v_arr < 0.0).any():
+                    errors.append(
+                        f"model_metrics.csv column '{nonneg_col}' has non-finite or negative values"
+                    )
+
+    return f"model_metrics: {len(m_df)} rows"
 
 
 def _check_aci_state(
@@ -653,10 +842,15 @@ def run_sanity_checks(
     feature_list_path: Path | str | None = None,
     manifest_path: Path | str | None = None,
     aci_state_path: Path | str | None = None,
+    metrics_path: Path | str | None = None,
+    check_freshness: bool = False,
+    max_age_hours: float = 36.0,
+    require_probabilistic: bool = False,
+    now_th: pd.Timestamp | datetime | str | None = None,
 ) -> bool:
     """
     Validate predictions_7d.csv, shap_latest.csv, predictions_history.csv, dashboard_data.csv,
-    and (when present or explicitly provided) predictions/aci_state.json.
+    model_metrics.csv (when present), and predictions/aci_state.json.
     Returns True if all checks pass, False otherwise (printing diagnostics).
     """
     pred_p = Path(pred_path) if pred_path is not None else DEFAULT_PRED_PATH
@@ -665,6 +859,7 @@ def run_sanity_checks(
     dashboard_p = (
         Path(dashboard_path) if dashboard_path is not None else DEFAULT_DASHBOARD_PATH
     )
+    now_ts = _resolve_now_bangkok_naive(now_th) if check_freshness else None
 
     n_features = (
         int(expected_n_features)
@@ -676,19 +871,56 @@ def run_sanity_checks(
     )
 
     errors: list[str] = []
-    recent_gt2 = _get_recent_actual_flags(dashboard_p, errors)
-    pred_summary = _check_predictions_7d(pred_p, recent_gt2, errors)
+    recent_gt2, latest_actual_dt, dash_summary = _get_recent_actual_flags(
+        dashboard_p,
+        errors,
+        require_probabilistic=require_probabilistic,
+    )
+    if check_freshness and now_ts is not None:
+        if latest_actual_dt is None:
+            errors.append("dashboard_data.csv has no valid actual timestamps for freshness check")
+        else:
+            act_age_h = (now_ts - latest_actual_dt).total_seconds() / 3600.0
+            if act_age_h > float(max_age_hours):
+                errors.append(
+                    f"dashboard_data.csv latest actual ({latest_actual_dt}) is stale "
+                    f"({act_age_h:.1f}h > {float(max_age_hours):.1f}h)"
+                )
+
+    pred_summary = _check_predictions_7d(
+        pred_p,
+        recent_gt2,
+        errors,
+        require_probabilistic=require_probabilistic,
+        check_freshness=check_freshness,
+        now_ts=now_ts,
+    )
     shap_summary = _check_shap_latest(
         shap_p,
         recent_gt2,
         errors,
         expected_n_features=n_features,
     )
-    hist_summary = _check_predictions_history(history_p, errors)
+    hist_summary = _check_predictions_history(
+        history_p,
+        errors,
+        require_probabilistic=require_probabilistic,
+        check_freshness=check_freshness,
+        max_age_hours=max_age_hours,
+        now_ts=now_ts,
+    )
+
+    metrics_summary: str | None = None
+    if metrics_path is not None:
+        metrics_summary = _check_model_metrics(Path(metrics_path), errors)
+    elif pred_path is None and history_path is None and DEFAULT_METRICS_PATH.exists():
+        metrics_summary = _check_model_metrics(DEFAULT_METRICS_PATH, errors)
 
     aci_summary: str | None = None
     if aci_state_path is not None:
         aci_summary = _check_aci_state(Path(aci_state_path), errors, require_exists=True)
+    elif require_probabilistic:
+        aci_summary = _check_aci_state(DEFAULT_ACI_STATE_PATH, errors, require_exists=True)
     elif pred_path is None and history_path is None and DEFAULT_ACI_STATE_PATH.exists():
         aci_summary = _check_aci_state(DEFAULT_ACI_STATE_PATH, errors, require_exists=False)
 
@@ -699,7 +931,7 @@ def run_sanity_checks(
         return False
 
     print("Sanity check PASSED:")
-    for item in (pred_summary, shap_summary, hist_summary, aci_summary):
+    for item in (dash_summary, pred_summary, shap_summary, hist_summary, metrics_summary, aci_summary):
         if item:
             print(f"  [PASS] {item}")
     return True
@@ -713,9 +945,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--shap-path", type=Path, default=None)
     parser.add_argument("--history-path", type=Path, default=None)
     parser.add_argument("--dashboard-path", type=Path, default=None)
+    parser.add_argument("--metrics-path", type=Path, default=None)
     parser.add_argument("--feature-list-path", type=Path, default=None)
     parser.add_argument("--manifest-path", type=Path, default=None)
     parser.add_argument("--aci-state-path", type=Path, default=None)
+    parser.add_argument(
+        "--check-freshness",
+        action="store_true",
+        help="Fail if latest actual/origin lags current Bangkok time beyond --max-age-hours.",
+    )
+    parser.add_argument(
+        "--max-age-hours",
+        type=float,
+        default=36.0,
+        help="Maximum allowed age in hours when --check-freshness is enabled (default: 36).",
+    )
+    parser.add_argument(
+        "--require-probabilistic",
+        action="store_true",
+        help="Fail if v3 probabilistic columns, horizons, or aci_state.json are missing.",
+    )
     args = parser.parse_args(argv)
 
     passed = run_sanity_checks(
@@ -723,9 +972,13 @@ def main(argv: list[str] | None = None) -> int:
         shap_path=args.shap_path,
         history_path=args.history_path,
         dashboard_path=args.dashboard_path,
+        metrics_path=args.metrics_path,
         feature_list_path=args.feature_list_path,
         manifest_path=args.manifest_path,
         aci_state_path=args.aci_state_path,
+        check_freshness=args.check_freshness,
+        max_age_hours=args.max_age_hours,
+        require_probabilistic=args.require_probabilistic,
     )
     return 0 if passed else 1
 

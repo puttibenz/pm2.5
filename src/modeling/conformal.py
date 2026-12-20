@@ -130,11 +130,26 @@ def compute_fire_intensity(
     clip_max: float = DEFAULT_FIRE_CLIP_MAX,
 ) -> np.ndarray:
     """Compute causal normalized 72h fire intensity H_{p,t0} in [0, clip_max]."""
-    hs_arr = np.maximum(np.nan_to_num(np.asarray(hs_roll_72h, dtype=float), nan=0.0), 0.0)
-    frp_arr = np.maximum(np.nan_to_num(np.asarray(frp_roll_72h, dtype=float), nan=0.0), 0.0)
-    h_hs = np.log1p(hs_arr) / max(float(s_hs_cal), 1e-6)
-    h_frp = np.log1p(frp_arr) / max(float(s_frp_cal), 1e-6)
-    return np.asarray(np.clip(0.5 * (h_hs + h_frp), 0.0, float(clip_max)), dtype=float)
+    hs_arr = np.maximum(
+        np.nan_to_num(np.asarray(hs_roll_72h, dtype=float), nan=0.0, posinf=0.0, neginf=0.0),
+        0.0,
+    )
+    frp_arr = np.maximum(
+        np.nan_to_num(np.asarray(frp_roll_72h, dtype=float), nan=0.0, posinf=0.0, neginf=0.0),
+        0.0,
+    )
+    s_hs_val = float(s_hs_cal)
+    s_frp_val = float(s_frp_cal)
+    clip_val = float(clip_max)
+    if not math.isfinite(s_hs_val) or s_hs_val <= 0.0:
+        s_hs_val = 1.0
+    if not math.isfinite(s_frp_val) or s_frp_val <= 0.0:
+        s_frp_val = 1.0
+    if not math.isfinite(clip_val) or clip_val < 0.0:
+        clip_val = DEFAULT_FIRE_CLIP_MAX
+    h_hs = np.log1p(hs_arr) / max(s_hs_val, 1e-6)
+    h_frp = np.log1p(frp_arr) / max(s_frp_val, 1e-6)
+    return np.asarray(np.clip(0.5 * (h_hs + h_frp), 0.0, clip_val), dtype=float)
 
 
 def compute_local_sigma(
@@ -150,14 +165,41 @@ def compute_local_sigma(
 ) -> np.ndarray:
     """Combine causal residual volatility ratio and NASA FIRMS fire intensity into local scale."""
     eps = float(eps_v)
-    v_cur_arr = np.maximum(np.nan_to_num(np.asarray(v_current, dtype=float), nan=eps), eps)
-    v_cal_arr = np.maximum(np.nan_to_num(np.asarray(v_cal, dtype=float), nan=eps), eps)
+    if not math.isfinite(eps) or eps <= 0.0:
+        eps = DEFAULT_EPS_V
+    v_cur_arr = np.maximum(
+        np.nan_to_num(np.asarray(v_current, dtype=float), nan=eps, posinf=eps, neginf=eps),
+        eps,
+    )
+    v_cal_arr = np.maximum(
+        np.nan_to_num(np.asarray(v_cal, dtype=float), nan=eps, posinf=eps, neginf=eps),
+        eps,
+    )
     r_vol = v_cur_arr / v_cal_arr
-    fi_arr = np.maximum(np.nan_to_num(np.asarray(fire_intensity, dtype=float), nan=0.0), 0.0)
+    fi_arr = np.maximum(
+        np.nan_to_num(
+            np.asarray(fire_intensity, dtype=float),
+            nan=0.0,
+            posinf=DEFAULT_FIRE_CLIP_MAX,
+            neginf=0.0,
+        ),
+        0.0,
+    )
     w = float(w_vol)
-    lam = max(float(lambda_b), 0.0)
+    if not math.isfinite(w):
+        w = DEFAULT_W_VOL
+    lam = float(lambda_b)
+    if not math.isfinite(lam):
+        lam = 0.0
+    lam = max(lam, 0.0)
+    s_min = float(sigma_min)
+    if not math.isfinite(s_min) or s_min <= 0.0:
+        s_min = DEFAULT_SIGMA_MIN
+    s_max = float(sigma_max)
+    if not math.isfinite(s_max) or s_max < s_min:
+        s_max = max(DEFAULT_SIGMA_MAX, s_min)
     sigma = (w * r_vol + (1.0 - w)) * (1.0 + lam * fi_arr)
-    return np.asarray(np.clip(sigma, float(sigma_min), float(sigma_max)), dtype=float)
+    return np.asarray(np.clip(sigma, s_min, s_max), dtype=float)
 
 
 class HotspotVolatilityScaler:
@@ -424,6 +466,10 @@ def construct_conformal_bands(
         sig = np.full(n_rows, float(sig), dtype=float)
     elif sig.shape != (n_rows,):
         raise ValueError(f"sigma shape {sig.shape} does not match rows ({n_rows},)")
+    if not np.isfinite(sig).all() or (sig <= 0.0).any():
+        raise ValueError("sigma must be strictly positive and finite.")
+    if not (math.isfinite(float(alpha_lo)) and math.isfinite(float(alpha_hi))):
+        raise ValueError("alpha_lo and alpha_hi must be finite.")
 
     n_cal = int(bucket_cal["n_cal"])
     q90_lo = lookup_conformal_quantile(
@@ -553,11 +599,19 @@ def compute_exceedance_prob(bands_matrix: np.ndarray, threshold: float) -> np.nd
     if arr.ndim != 2 or arr.shape[1] != 5:
         raise ValueError(f"bands_matrix must have shape (N, 5) or (5,), got {arr.shape}")
 
-    q = np.sort(arr, axis=1)
+    probs = np.full(len(arr), np.nan, dtype=float)
     t = float(threshold)
+    if not math.isfinite(t) or len(arr) == 0:
+        return probs
+
+    valid_rows = np.isfinite(arr).all(axis=1)
+    if not valid_rows.any():
+        return probs
+
+    q = np.sort(arr[valid_rows], axis=1)
     taus = np.array(QUANTILE_LEVELS, dtype=float)
 
-    cdf = np.empty(len(q), dtype=float)
+    cdf = np.full(len(q), np.nan, dtype=float)
     below_mask = t < q[:, 0]
     above_mask = t > q[:, 4]
     cdf[below_mask] = taus[0]
@@ -569,7 +623,7 @@ def compute_exceedance_prob(bands_matrix: np.ndarray, threshold: float) -> np.nd
         eq_mask = q_mid == t
         has_eq = eq_mask.any(axis=1)
 
-        cdf_mid = np.empty(len(q_mid), dtype=float)
+        cdf_mid = np.full(len(q_mid), np.nan, dtype=float)
         if has_eq.any():
             # For tied knots, take the highest quantile index matching T so F(T) is right-continuous
             rev_argmax = np.argmax(eq_mask[has_eq][:, ::-1], axis=1)
@@ -579,7 +633,7 @@ def compute_exceedance_prob(bands_matrix: np.ndarray, threshold: float) -> np.nd
         strict_mask = ~has_eq
         if strict_mask.any():
             q_s = q_mid[strict_mask]
-            cdf_s = np.empty(len(q_s), dtype=float)
+            cdf_s = np.full(len(q_s), np.nan, dtype=float)
             for k in range(4):
                 in_iv = (q_s[:, k] < t) & (t < q_s[:, k + 1])
                 if in_iv.any():
@@ -589,7 +643,7 @@ def compute_exceedance_prob(bands_matrix: np.ndarray, threshold: float) -> np.nd
 
         cdf[mid_mask] = cdf_mid
 
-    probs = np.clip(1.0 - cdf, 0.05, 0.95)
+    probs[valid_rows] = np.clip(1.0 - cdf, 0.05, 0.95)
     return probs
 
 
@@ -766,7 +820,14 @@ class DelayedFeedbackACI:
         if not p.exists() or p.stat().st_size == 0:
             return base
 
-        loaded = json.loads(p.read_text(encoding="utf-8"))
+        try:
+            loaded = json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            print(
+                f"WARN: Failed to parse ACI state JSON {p} ({exc}); "
+                "falling back to fresh calibration-initialized state."
+            )
+            return base
         if not isinstance(loaded, dict):
             return base
 
@@ -776,7 +837,12 @@ class DelayedFeedbackACI:
                 merged[key] = loaded[key]
         if isinstance(loaded.get("gamma_by_bucket"), Mapping):
             for b_name, val in loaded["gamma_by_bucket"].items():
-                merged["gamma_by_bucket"][str(b_name)] = float(val)
+                try:
+                    fval = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fval):
+                    merged["gamma_by_bucket"][str(b_name)] = fval
 
         loaded_provs = loaded.get("provinces", {})
         if isinstance(loaded_provs, Mapping):
@@ -852,23 +918,27 @@ class DelayedFeedbackACI:
         for col in ("PM25", "pm25_p50", "ci90_lower", "ci90_upper"):
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
-        # Resolve horizon_bucket from column or horizon_h
+        def _safe_bucket_from_h(h_val: Any) -> str | None:
+            if pd.isna(h_val):
+                return None
+            try:
+                return get_horizon_bucket(int(h_val), HORIZON_BUCKETS)
+            except (TypeError, ValueError):
+                return None
+
+        # Resolve horizon_bucket from column or horizon_h (safely skipping out-of-range horizons)
         if "horizon_bucket" not in df.columns:
             if "horizon_h" not in df.columns:
                 raise ValueError("matched_df must provide either 'horizon_bucket' or 'horizon_h'.")
             df["horizon_h"] = pd.to_numeric(df["horizon_h"], errors="coerce")
             df = df[df["horizon_h"].notna()].copy()
-            df["horizon_bucket"] = df["horizon_h"].astype(int).map(
-                lambda h: get_horizon_bucket(h, HORIZON_BUCKETS)
-            )
+            df["horizon_bucket"] = df["horizon_h"].map(_safe_bucket_from_h)
         else:
             missing_b = df["horizon_bucket"].isna()
             if missing_b.any():
                 if "horizon_h" in df.columns:
                     h_vals = pd.to_numeric(df.loc[missing_b, "horizon_h"], errors="coerce")
-                    df.loc[missing_b, "horizon_bucket"] = h_vals.map(
-                        lambda h: get_horizon_bucket(int(h), HORIZON_BUCKETS) if pd.notna(h) else np.nan
-                    )
+                    df.loc[missing_b, "horizon_bucket"] = h_vals.map(_safe_bucket_from_h)
 
         # Strict maturity & validity filter: NEVER consume target_datetime > now_ts
         valid_mask = (
@@ -902,7 +972,11 @@ class DelayedFeedbackACI:
                 continue
 
             sub = sub.sort_values("target_datetime").copy()
-            sub["_target_date"] = sub["target_datetime"].dt.normalize()
+            # Group matured rows into 24-hour evaluation cycles anchored to now_ts so each daily
+            # run performs exactly 1 ACI step per (province, bucket) even when h=12 (Day D 17:00)
+            # and h=24 (Day D+1 05:00) straddle midnight, while multi-day catch-ups remain sequential.
+            age_hours = (now_ts - sub["target_datetime"]).dt.total_seconds() / 3600.0
+            sub["_eval_cycle"] = -(np.floor(np.maximum(age_hours, 0.0) / 24.0).astype(int))
 
             gamma_b = float(gamma_map.get(str(b_name), DEFAULT_GAMMA_BY_BUCKET.get(str(b_name), 0.01)))
             a_lo = float(st_entry["alpha_lo"])
@@ -911,7 +985,7 @@ class DelayedFeedbackACI:
             r_picp = st_entry.get("rolling_picp_90")
             n_upd = int(st_entry.get("n_updates", 0))
 
-            for _, day_grp in sub.groupby("_target_date", sort=True):
+            for _, day_grp in sub.groupby("_eval_cycle", sort=True):
                 y_true = day_grp["PM25"].to_numpy(dtype=float)
                 p50 = day_grp["pm25_p50"].to_numpy(dtype=float)
                 lo90 = day_grp["ci90_lower"].to_numpy(dtype=float)

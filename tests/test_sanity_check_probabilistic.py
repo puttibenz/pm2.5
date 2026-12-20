@@ -39,22 +39,33 @@ def _create_valid_v3_sanity_bundle(
     aci_path = base_dir / "aci_state.json"
 
     origin_dt = pd.Timestamp("2026-03-15 12:00:00")
-    fore_times = pd.date_range(origin_dt + pd.Timedelta(hours=1), periods=120, freq="h")
+    fore_times = pd.date_range(origin_dt + pd.Timedelta(hours=1), periods=168, freq="h")
     act_times = pd.date_range(origin_dt - pd.Timedelta(hours=23), periods=24, freq="h")
 
     pred_rows = []
     dash_rows = []
     for p_idx, prov in enumerate(PROVINCES):
         for h_i, dt in enumerate(act_times):
-            dash_rows.append(
-                {
-                    "Datetime": dt,
-                    "Province": prov,
-                    "PM25": 25.0 + p_idx + 0.2 * h_i,
-                    "predicted": 25.0 + p_idx + 0.2 * h_i,
-                    "is_predicted": False,
-                }
-            )
+            act_rec: dict = {
+                "Datetime": dt,
+                "Province": prov,
+                "PM25": 25.0 + p_idx + 0.2 * h_i,
+                "predicted": 25.0 + p_idx + 0.2 * h_i,
+                "is_predicted": False,
+            }
+            if with_prob_pred:
+                act_rec.update(
+                    {
+                        "pm25_p50": np.nan,
+                        "ci50_lower": np.nan,
+                        "ci50_upper": np.nan,
+                        "ci90_lower": np.nan,
+                        "ci90_upper": np.nan,
+                        "prob_gt_37_5": np.nan,
+                        "prob_gt_75_0": np.nan,
+                    }
+                )
+            dash_rows.append(act_rec)
         for f_i, dt in enumerate(fore_times):
             p50 = 20.0 + p_idx * 1.5 + 3.0 * np.sin(f_i / 6.0)
             rec: dict = {
@@ -62,28 +73,27 @@ def _create_valid_v3_sanity_bundle(
                 "Datetime": dt,
                 "Predicted_PM25": p50,
             }
+            dash_rec: dict = {
+                "Datetime": dt,
+                "Province": prov,
+                "PM25": np.nan,
+                "predicted": p50,
+                "is_predicted": True,
+            }
             if with_prob_pred:
-                rec.update(
-                    {
-                        "pm25_p50": p50,
-                        "ci50_lower": max(0.0, p50 - 4.0),
-                        "ci50_upper": p50 + 5.0,
-                        "ci90_lower": max(0.0, p50 - 9.0),
-                        "ci90_upper": p50 + 12.0,
-                        "prob_gt_37_5": 0.25,
-                        "prob_gt_75_0": 0.05,
-                    }
-                )
-            pred_rows.append(rec)
-            dash_rows.append(
-                {
-                    "Datetime": dt,
-                    "Province": prov,
-                    "PM25": np.nan,
-                    "predicted": p50,
-                    "is_predicted": True,
+                prob_fields = {
+                    "pm25_p50": p50,
+                    "ci50_lower": max(0.0, p50 - 4.0),
+                    "ci50_upper": p50 + 5.0,
+                    "ci90_lower": max(0.0, p50 - 9.0),
+                    "ci90_upper": p50 + 12.0,
+                    "prob_gt_37_5": 0.25,
+                    "prob_gt_75_0": 0.05,
                 }
-            )
+                rec.update(prob_fields)
+                dash_rec.update(prob_fields)
+            pred_rows.append(rec)
+            dash_rows.append(dash_rec)
 
     pd.DataFrame(pred_rows).to_csv(pred_path, index=False)
     pd.DataFrame(dash_rows).to_csv(dashboard_path, index=False)

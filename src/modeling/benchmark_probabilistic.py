@@ -557,7 +557,7 @@ def _sanitize_for_json(obj: Any, *, allow_non_finite_as_null: bool = True) -> An
         return [_sanitize_for_json(v, allow_non_finite_as_null=allow_non_finite_as_null) for v in obj]
     if isinstance(obj, np.ndarray):
         return _sanitize_for_json(obj.tolist(), allow_non_finite_as_null=allow_non_finite_as_null)
-    if isinstance(obj, np.bool_):
+    if isinstance(obj, (bool, np.bool_)):
         return bool(obj)
     if isinstance(obj, (np.integer, int)):
         return int(obj)

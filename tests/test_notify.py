@@ -369,9 +369,9 @@ def test_daily_summary_mode_and_threshold_override(
     assert summary_msg is not None
     assert "🌤️ สรุปพยากรณ์ PM2.5 ภาคเหนือ [09 Dec 2026]" in summary_msg
     assert "ไม่เกิน 50 µg/m³" in summary_msg
-    assert "🟠 Nan: 42.1 µg/m³ (ปานกลาง)" in summary_msg
-    assert "🟡 Phrae: 36.7 µg/m³ (ดี)" in summary_msg
-    assert "🟢 Chiang Mai: 23.0 µg/m³ (ดีมาก)" in summary_msg
+    assert "🟠 Nan: 42.1 µg/m³ (เริ่มมีผลต่อสุขภาพ)" in summary_msg
+    assert "🟡 Phrae: 36.7 µg/m³ (ปานกลาง)" in summary_msg
+    assert "🟢 Chiang Mai: 23.0 µg/m³ (ดี)" in summary_msg
     assert summary_msg.index("Nan") < summary_msg.index("Phrae") < summary_msg.index("Chiang Mai")
     assert "https://dash.example.org" in summary_msg
 

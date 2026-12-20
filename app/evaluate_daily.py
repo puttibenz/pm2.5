@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -60,6 +62,32 @@ def _read_csv_safe(path: Path) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    """Atomically write DataFrame to CSV via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            df.to_csv(tmp, index=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
 def _parse_naive_bangkok_datetime(series: pd.Series) -> pd.Series:
     dt = pd.to_datetime(series, errors="coerce")
     if getattr(dt.dt, "tz", None) is not None:
@@ -81,7 +109,10 @@ def _resolve_cutoff_now(now_th: pd.Timestamp | datetime | str | None = None) -> 
     return ts.floor("h")
 
 
-def _load_dashboard_actuals(data_p: Path) -> pd.DataFrame:
+def _load_dashboard_actuals(
+    data_p: Path,
+    cutoff_now: pd.Timestamp | None = None,
+) -> pd.DataFrame:
     if not data_p.exists():
         print(f"No actual data found at {data_p}. Skipping evaluation.")
         return pd.DataFrame()
@@ -98,7 +129,10 @@ def _load_dashboard_actuals(data_p: Path) -> pd.DataFrame:
     is_actual = df["is_predicted"].astype(str).str.strip().str.lower().isin(["false", "0", "0.0"])
     df["Datetime"] = _parse_naive_bangkok_datetime(df["Datetime"])
     df["PM25"] = pd.to_numeric(df["PM25"], errors="coerce")
-    df = df[is_actual & df["PM25"].notna() & df["Datetime"].notna()].copy()
+    mask = is_actual & df["PM25"].notna() & df["Datetime"].notna()
+    if cutoff_now is not None:
+        mask = mask & (df["Datetime"] < cutoff_now)
+    df = df[mask].copy()
     df = df.drop_duplicates(subset=["Province", "Datetime"], keep="last")
     return df[["Province", "Datetime", "PM25"]].reset_index(drop=True)
 
@@ -134,7 +168,7 @@ def _load_actuals(
         return _load_raw_actuals(Path(raw_data_path), cutoff_now)
 
     if _paths_equal(data_p, DEFAULT_DATA_PATH) and DEFAULT_RAW_DATA_PATH.exists():
-        dash_act = _load_dashboard_actuals(data_p) if data_p.exists() else pd.DataFrame()
+        dash_act = _load_dashboard_actuals(data_p, cutoff_now) if data_p.exists() else pd.DataFrame()
         raw_act = _load_raw_actuals(DEFAULT_RAW_DATA_PATH, cutoff_now)
         frames = [df for df in (dash_act, raw_act) if not df.empty]
         if not frames:
@@ -144,7 +178,7 @@ def _load_actuals(
             drop=True
         )
 
-    return _load_dashboard_actuals(data_p)
+    return _load_dashboard_actuals(data_p, cutoff_now)
 
 
 def _load_calibration_dict(calibration_path: Path | str | None) -> dict[str, Any] | None:
@@ -328,18 +362,30 @@ def evaluate_predictions(
                 existing[col] = np.nan
         existing["date"] = existing["date"].astype(str)
         existing["horizon_h"] = pd.to_numeric(existing["horizon_h"], errors="coerce")
+        existing["n_samples"] = pd.to_numeric(existing["n_samples"], errors="coerce").fillna(0)
         existing = existing[existing["horizon_h"].notna()].copy()
         existing["horizon_h"] = existing["horizon_h"].astype(int)
-        combined = pd.concat([existing[METRICS_COLUMNS], new_metrics], ignore_index=True)
+        existing["n_samples"] = existing["n_samples"].astype(int)
+        existing_clean = existing[METRICS_COLUMNS].copy()
+        existing_clean["_source_order"] = 0
+        new_clean = new_metrics[METRICS_COLUMNS].copy()
+        new_clean["_source_order"] = 1
+        combined = pd.concat([existing_clean, new_clean], ignore_index=True)
+        # Protect full-day rows: keep larger n_samples; tie-break to newest recomputation
+        combined = (
+            combined.sort_values(["date", "horizon_h", "n_samples", "_source_order"])
+            .drop_duplicates(subset=["date", "horizon_h"], keep="last")
+            .drop(columns=["_source_order"])
+            .sort_values(["date", "horizon_h"])
+            .reset_index(drop=True)
+        )
     else:
-        combined = new_metrics.copy()
-
-    combined = (
-        combined.drop_duplicates(subset=["date", "horizon_h"], keep="last")
-        .sort_values(["date", "horizon_h"])
-        .reset_index(drop=True)
-    )
-    combined[METRICS_COLUMNS].to_csv(metrics_p, index=False)
+        combined = (
+            new_metrics.drop_duplicates(subset=["date", "horizon_h"], keep="last")
+            .sort_values(["date", "horizon_h"])
+            .reset_index(drop=True)
+        )
+    _atomic_write_csv(combined[METRICS_COLUMNS], metrics_p)
 
     # Causal Delayed-Feedback ACI update strictly for matured target_datetime <= cutoff_now
     target_aci_path: Path | None = (

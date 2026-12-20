@@ -152,7 +152,7 @@ def _create_valid_sanity_bundle(
     dashboard_path = base_dir / "dashboard_data.csv"
 
     origin_dt = pd.Timestamp("2026-03-15 12:00:00")
-    fore_times = pd.date_range(origin_dt + pd.Timedelta(hours=1), periods=120, freq="h")
+    fore_times = pd.date_range(origin_dt + pd.Timedelta(hours=1), periods=168, freq="h")
     act_times = pd.date_range(origin_dt - pd.Timedelta(hours=23), periods=24, freq="h")
 
     # 1. predictions_7d.csv & dashboard_data.csv

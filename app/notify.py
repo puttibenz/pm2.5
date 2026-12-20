@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import math
 import os
 import sys
+import tempfile
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -35,11 +40,79 @@ except ImportError:  # pragma: no cover
 load_dotenv()
 
 DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "dashboard_data.csv"
+DEFAULT_NOTIFY_STATE_PATH = REPO_ROOT / "predictions" / ".notify_state.json"
 HTTP_TIMEOUT = 15
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+DEFAULT_RETRY_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF = 0.5
+MAX_ERROR_TEXT_LEN = 300
 
 
-def send_telegram(message: str, bot_token: str, chat_id: str) -> bool:
-    """Send notification message via Telegram Bot API."""
+def _sanitize_error_text(text: str, secret: str, max_len: int = MAX_ERROR_TEXT_LEN) -> str:
+    safe = str(text)
+    if secret:
+        safe = safe.replace(secret, "***")
+    if len(safe) > max_len:
+        return safe[:max_len] + "...(truncated)"
+    return safe
+
+
+def _parse_retry_after(raw_val: str | None) -> float | None:
+    if raw_val is None:
+        return None
+    try:
+        secs = float(str(raw_val).strip())
+        if math.isfinite(secs) and secs >= 0.0:
+            return min(secs, 30.0)
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _load_notify_state(path: Path) -> dict:
+    if not path.exists() or path.stat().st_size == 0:
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except (json.JSONDecodeError, OSError, ValueError):
+        return {}
+
+
+def _save_notify_state(path: Path, state: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(state, tmp, indent=2, ensure_ascii=False)
+            tmp.write("\n")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def send_telegram(
+    message: str,
+    bot_token: str,
+    chat_id: str,
+    *,
+    retries: int = DEFAULT_RETRY_ATTEMPTS,
+    backoff: float = DEFAULT_RETRY_BACKOFF,
+) -> bool:
+    """Send notification message via Telegram Bot API with retry and token redaction."""
     token = (bot_token or "").strip()
     target_chat = (chat_id or "").strip()
     if not token or not target_chat:
@@ -48,32 +121,61 @@ def send_telegram(message: str, bot_token: str, chat_id: str) -> bool:
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     payload = {"chat_id": target_chat, "text": message}
+    max_attempts = max(int(retries), 1)
 
-    try:
-        response = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
-        if response.status_code == 200:
-            print("  Success: Telegram notification sent.")
-            return True
-        print(
-            f"  Error: Telegram API failed ({response.status_code}): {response.text}"
-        )
-        return False
-    except requests.RequestException as exc:
-        safe_err = str(exc).replace(token, "***")
-        print(f"  Error: Failed to send Telegram notification: {safe_err}")
-        return False
-    except Exception as exc:
-        safe_err = str(exc).replace(token, "***")
-        print(f"  Error: Unexpected error sending Telegram notification: {safe_err}")
-        return False
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.post(url, json=payload, timeout=HTTP_TIMEOUT)
+            if response.status_code == 200:
+                print("  Success: Telegram notification sent.")
+                return True
+            safe_body = _sanitize_error_text(getattr(response, "text", ""), token)
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
+                headers = getattr(response, "headers", None)
+                retry_after = _parse_retry_after(
+                    headers.get("Retry-After") if hasattr(headers, "get") else None
+                )
+                wait = retry_after if retry_after is not None else backoff * (2 ** (attempt - 1))
+                print(
+                    f"  WARN: Telegram API HTTP {response.status_code} "
+                    f"(attempt {attempt}/{max_attempts}), retrying in {wait:.1f}s..."
+                )
+                time.sleep(wait)
+                continue
+            print(f"  Error: Telegram API failed ({response.status_code}): {safe_body}")
+            return False
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            safe_err = _sanitize_error_text(str(exc), token)
+            if attempt < max_attempts:
+                wait = backoff * (2 ** (attempt - 1))
+                print(
+                    f"  WARN: Telegram transient error (attempt {attempt}/{max_attempts}): "
+                    f"{safe_err}; retrying in {wait:.1f}s..."
+                )
+                time.sleep(wait)
+                continue
+            print(f"  Error: Failed to send Telegram notification: {safe_err}")
+            return False
+        except requests.RequestException as exc:
+            safe_err = _sanitize_error_text(str(exc), token)
+            print(f"  Error: Failed to send Telegram notification: {safe_err}")
+            return False
+        except Exception as exc:
+            safe_err = _sanitize_error_text(str(exc), token)
+            print(f"  Error: Unexpected error sending Telegram notification: {safe_err}")
+            return False
+    return False
 
 
 def send_line_messaging(
     message: str,
     channel_token: str,
     to_id: str | None = None,
+    *,
+    retries: int = DEFAULT_RETRY_ATTEMPTS,
+    backoff: float = DEFAULT_RETRY_BACKOFF,
 ) -> bool:
-    """Send notification message via LINE Messaging API (push if to_id else broadcast)."""
+    """Send notification message via LINE Messaging API (push if to_id else broadcast) with retry."""
     token = (channel_token or "").strip()
     if not token:
         print("  Error: LINE channel_token is missing.")
@@ -99,33 +201,67 @@ def send_line_messaging(
         }
         mode = "broadcast"
 
-    try:
-        response = requests.post(
-            url, headers=headers, json=payload, timeout=HTTP_TIMEOUT
-        )
-        if response.status_code == 200:
-            print(f"  Success: LINE Messaging ({mode}) sent.")
-            return True
-        print(
-            f"  Error: LINE Messaging ({mode}) failed "
-            f"({response.status_code}): {response.text}"
-        )
-        return False
-    except requests.RequestException as exc:
-        print(f"  Error: Failed to send LINE Messaging ({mode}): {exc}")
-        return False
-    except Exception as exc:
-        print(f"  Error: Unexpected error sending LINE Messaging ({mode}): {exc}")
-        return False
+    max_attempts = max(int(retries), 1)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = requests.post(
+                url, headers=headers, json=payload, timeout=HTTP_TIMEOUT
+            )
+            if response.status_code == 200:
+                print(f"  Success: LINE Messaging ({mode}) sent.")
+                return True
+            safe_body = _sanitize_error_text(getattr(response, "text", ""), token)
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < max_attempts:
+                resp_headers = getattr(response, "headers", None)
+                retry_after = _parse_retry_after(
+                    resp_headers.get("Retry-After") if hasattr(resp_headers, "get") else None
+                )
+                wait = retry_after if retry_after is not None else backoff * (2 ** (attempt - 1))
+                print(
+                    f"  WARN: LINE Messaging ({mode}) HTTP {response.status_code} "
+                    f"(attempt {attempt}/{max_attempts}), retrying in {wait:.1f}s..."
+                )
+                time.sleep(wait)
+                continue
+            print(
+                f"  Error: LINE Messaging ({mode}) failed "
+                f"({response.status_code}): {safe_body}"
+            )
+            return False
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            safe_err = _sanitize_error_text(str(exc), token)
+            if attempt < max_attempts:
+                wait = backoff * (2 ** (attempt - 1))
+                print(
+                    f"  WARN: LINE Messaging ({mode}) transient error "
+                    f"(attempt {attempt}/{max_attempts}): {safe_err}; retrying in {wait:.1f}s..."
+                )
+                time.sleep(wait)
+                continue
+            print(f"  Error: Failed to send LINE Messaging ({mode}): {safe_err}")
+            return False
+        except requests.RequestException as exc:
+            safe_err = _sanitize_error_text(str(exc), token)
+            print(f"  Error: Failed to send LINE Messaging ({mode}): {safe_err}")
+            return False
+        except Exception as exc:
+            safe_err = _sanitize_error_text(str(exc), token)
+            print(f"  Error: Unexpected error sending LINE Messaging ({mode}): {safe_err}")
+            return False
+    return False
 
 
 def _format_calm_level(val: float) -> tuple[str, str]:
-    """Return Thailand AQI emoji and label for forecast values within normal range."""
+    """Return official Thailand PCD Air4Thai PM2.5 emoji and label."""
+    if val <= 15.0:
+        return "🔵", "ดีมาก"
     if val <= 25.0:
-        return "🟢", "ดีมาก"
+        return "🟢", "ดี"
     if val <= 37.5:
-        return "🟡", "ดี"
-    return "🟠", "ปานกลาง"
+        return "🟡", "ปานกลาง"
+    if val <= 75.0:
+        return "🟠", "เริ่มมีผลต่อสุขภาพ"
+    return "🔴", "มีผลต่อสุขภาพ"
 
 
 def _resolve_threshold(
@@ -313,26 +449,31 @@ def _build_probabilistic_alert_message(
     return "\n".join(lines)
 
 
-def build_alert_message(
+def _evaluate_alert_message(
     data_path: Path = DEFAULT_DATA_PATH,
     dashboard_url: str | None = None,
     now_th: pd.Timestamp | None = None,
     daily_summary: bool | None = None,
     threshold: float | None = None,
-) -> str | None:
-    """Build PM2.5 alert (or daily summary) message for the next 24h."""
+) -> tuple[str | None, str]:
+    """Evaluate 24h alert message and return (message, status_code)."""
     data_p = Path(data_path)
     if not data_p.exists():
         print(f"  Error: {data_p.name} not found ({data_p}).")
-        return None
+        return None, "missing_file"
 
-    df = pd.read_csv(data_p, parse_dates=["Datetime"])
+    try:
+        df = pd.read_csv(data_p, parse_dates=["Datetime"])
+    except Exception as exc:
+        print(f"  Error: Failed to parse {data_p.name} ({exc}).")
+        return None, "corrupt_file"
+
     base_required = {"Datetime", "Province", "is_predicted"}
     has_pred_col = "predicted" in df.columns
     has_prob_cols = {"pm25_p50", "ci90_upper"}.issubset(df.columns)
     if df.empty or not base_required.issubset(df.columns) or not (has_pred_col or has_prob_cols):
-        print("  Info: dashboard_data.csv is empty or missing required columns.")
-        return None
+        print("  Error: dashboard_data.csv is empty or missing required columns.")
+        return None, "corrupt_file"
 
     if getattr(df["Datetime"].dt, "tz", None) is not None:
         df["Datetime"] = (
@@ -357,8 +498,8 @@ def build_alert_message(
     ]
 
     if fore_24h.empty:
-        print("  Info: No forecast data found for next 24h.")
-        return None
+        print("  WARN: No forecast data found for next 24h (data may be stale).")
+        return None, "stale_or_empty_window"
 
     today_str = now_th.strftime("%d %b %Y")
     resolved_url = (
@@ -375,17 +516,18 @@ def build_alert_message(
         has_prob = bool((p50_num.notna() & u90_num.notna()).any())
 
     if has_prob:
-        return _build_probabilistic_alert_message(
+        msg = _build_probabilistic_alert_message(
             fore_24h=fore_24h,
             today_str=today_str,
             resolved_url=resolved_url,
             include_summary=include_summary,
             threshold=threshold,
         )
+        return msg, ("ok" if msg is not None else "no_alert")
 
     if not has_pred_col:
-        print("  Info: No valid predicted values found for next 24h.")
-        return None
+        print("  WARN: No valid predicted values found for next 24h.")
+        return None, "stale_or_empty_window"
 
     ranking = (
         fore_24h.dropna(subset=["predicted"])
@@ -395,8 +537,8 @@ def build_alert_message(
         .sort_values("predicted", ascending=False)
     )
     if ranking.empty:
-        print("  Info: No valid predicted values found for next 24h.")
-        return None
+        print("  WARN: No valid predicted values found for next 24h.")
+        return None, "stale_or_empty_window"
 
     effective_threshold = _resolve_threshold(threshold)
     alerts = ranking[ranking["predicted"] > effective_threshold]
@@ -404,7 +546,7 @@ def build_alert_message(
     if alerts.empty:
         if not include_summary:
             print("  Info: No provinces exceed the notification threshold.")
-            return None
+            return None, "no_alert"
 
         thresh_label = f"{effective_threshold:g}"
         lines = [
@@ -422,7 +564,7 @@ def build_alert_message(
         if resolved_url:
             lines.append("")
             lines.append(f"ดูรายละเอียด:\n{resolved_url}")
-        return "\n".join(lines)
+        return "\n".join(lines), "ok"
 
     lines = [
         f"🚨 แจ้งเตือน PM2.5 ภาคเหนือ [{today_str}]",
@@ -445,7 +587,25 @@ def build_alert_message(
         lines.append("")
         lines.append(f"ดูรายละเอียด:\n{resolved_url}")
 
-    return "\n".join(lines)
+    return "\n".join(lines), "ok"
+
+
+def build_alert_message(
+    data_path: Path = DEFAULT_DATA_PATH,
+    dashboard_url: str | None = None,
+    now_th: pd.Timestamp | None = None,
+    daily_summary: bool | None = None,
+    threshold: float | None = None,
+) -> str | None:
+    """Build PM2.5 alert (or daily summary) message for the next 24h."""
+    msg, _ = _evaluate_alert_message(
+        data_path=data_path,
+        dashboard_url=dashboard_url,
+        now_th=now_th,
+        daily_summary=daily_summary,
+        threshold=threshold,
+    )
+    return msg
 
 
 def run_notify(
@@ -454,6 +614,11 @@ def run_notify(
     daily_summary: bool | None = None,
     threshold: float | None = None,
     now_th: pd.Timestamp | None = None,
+    *,
+    strict_freshness: bool = False,
+    force: bool = False,
+    dedup: bool = True,
+    state_path: Path | None = None,
 ) -> bool:
     """Evaluate 24h forecast alerts and dispatch to all configured channels."""
     telegram_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -471,7 +636,7 @@ def run_notify(
     telegram_configured = bool(telegram_token and telegram_chat_id)
     line_configured = bool(line_token)
 
-    if not dry_run and not telegram_configured and not line_configured:
+    if not dry_run and not strict_freshness and not telegram_configured and not line_configured:
         print(
             "  Info: No notification channels configured "
             "(TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID or LINE_CHANNEL_ACCESS_TOKEN). "
@@ -479,14 +644,18 @@ def run_notify(
         )
         return True
 
-    target_path = data_path or DEFAULT_DATA_PATH
-    msg = build_alert_message(
+    target_path = Path(data_path) if data_path is not None else DEFAULT_DATA_PATH
+    msg, status = _evaluate_alert_message(
         data_path=target_path,
         dashboard_url=DASHBOARD_URL,
         now_th=now_th,
         daily_summary=daily_summary,
         threshold=threshold,
     )
+    if status in {"missing_file", "corrupt_file"}:
+        return False
+    if status == "stale_or_empty_window":
+        return not strict_freshness
     if msg is None:
         return True
 
@@ -495,13 +664,64 @@ def run_notify(
         print(msg)
         return True
 
+    if not telegram_configured and not line_configured:
+        print(
+            "  Info: No notification channels configured "
+            "(TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID or LINE_CHANNEL_ACCESS_TOKEN). "
+            "Skipping notification."
+        )
+        return True
+
+    now_ref = (
+        pd.Timestamp.now(tz=TIMEZONE).tz_localize(None)
+        if now_th is None
+        else (
+            now_th.tz_convert(TIMEZONE).tz_localize(None)
+            if now_th.tzinfo is not None
+            else pd.Timestamp(now_th)
+        )
+    )
+    today_ict = now_ref.strftime("%Y-%m-%d")
+    msg_hash = hashlib.sha256(msg.encode("utf-8")).hexdigest()
+    resolved_state_path = (
+        Path(state_path)
+        if state_path is not None
+        else (
+            DEFAULT_NOTIFY_STATE_PATH
+            if data_path is None
+            else target_path.parent / ".notify_state.json"
+        )
+    )
+
+    if dedup and not force:
+        prev_state = _load_notify_state(resolved_state_path)
+        if (
+            prev_state.get("last_notified_date_ict") == today_ict
+            and prev_state.get("last_message_hash") == msg_hash
+        ):
+            print(
+                f"  Info: Duplicate notification for {today_ict} already dispatched; "
+                "skipping (pass --force to resend)."
+            )
+            return True
+
     results: list[bool] = []
     if telegram_configured:
         results.append(send_telegram(msg, telegram_token, telegram_chat_id))
     if line_configured:
         results.append(send_line_messaging(msg, line_token, line_to_id))
 
-    return all(results)
+    all_ok = all(results)
+    if all_ok and dedup:
+        _save_notify_state(
+            resolved_state_path,
+            {
+                "last_notified_date_ict": today_ict,
+                "last_message_hash": msg_hash,
+                "last_sent_utc": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+    return all_ok
 
 
 if __name__ == "__main__":
@@ -524,6 +744,27 @@ if __name__ == "__main__":
         default=None,
         help="Optional path to dashboard_data.csv (defaults to data/processed/dashboard_data.csv).",
     )
+    parser.add_argument(
+        "--state-path",
+        type=Path,
+        default=None,
+        help="Optional path to notification deduplication state JSON.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force sending notification even if an identical message was already sent today.",
+    )
+    parser.add_argument(
+        "--no-dedup",
+        action="store_true",
+        help="Disable daily duplicate notification suppression.",
+    )
+    parser.add_argument(
+        "--strict-freshness",
+        action="store_true",
+        help="Exit non-zero if no forecast rows exist in the next 24h window.",
+    )
     args = parser.parse_args()
 
     print("\nChecking for provinces needing notification...")
@@ -531,6 +772,10 @@ if __name__ == "__main__":
         data_path=args.data_path,
         dry_run=args.dry_run,
         daily_summary=True if args.daily_summary else None,
+        strict_freshness=args.strict_freshness,
+        force=args.force,
+        dedup=not args.no_dedup,
+        state_path=args.state_path,
     )
     print("Done.")
     sys.exit(0 if ok else 1)
