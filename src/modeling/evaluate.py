@@ -51,6 +51,7 @@ from src.preprocessing.build_features import (  # noqa: E402
     load_model_bundle,
     load_native_model,
     prepare_direct_feature_arrays,
+    resolve_merged_dataset_path,
 )
 
 TRAIN_END = "2024-06-30 23:00:00"
@@ -58,7 +59,7 @@ VAL_END = "2024-12-31 23:00:00"
 TEST_START = "2025-01-01 00:00:00"
 HORIZON_HOURS = 168
 
-DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "openmeteo_firms_merged.csv"
+DEFAULT_DATA_PATH = resolve_merged_dataset_path(REPO_ROOT)
 DEFAULT_OUTPUT_JSON = REPO_ROOT / "data" / "processed" / "backtest_metrics.json"
 DEFAULT_ARTIFACTS_DIR = REPO_ROOT / "artifacts"
 
@@ -931,7 +932,7 @@ def run_evaluation(
         "metadata": {
             "evaluated_at_utc": datetime.now(timezone.utc).isoformat(),
             **meta_extra,
-            "data_path": "data/processed/openmeteo_firms_merged.csv",
+            "data_path": "data/processed/openmeteo_firms_merged.csv.gz",
             "train_end": TRAIN_END,
             "val_end": VAL_END,
             "provinces": sorted(PROVINCES),

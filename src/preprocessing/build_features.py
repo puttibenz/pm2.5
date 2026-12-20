@@ -1196,3 +1196,13 @@ def build_direct_matrix_from_arrays(
         X[:, i] = np.nan_to_num(feat_map[col], nan=0.0).astype(dtype, copy=False)
 
     return X, y_res.astype(float), y_true.astype(float), diurnal_base.astype(float)
+
+
+def resolve_merged_dataset_path(repo_root: Path | None = None) -> Path:
+    """Resolve the merged training dataset path, preferring compressed ``.csv.gz`` over ``.csv``."""
+    base = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[2]
+    gz_path = base / "data" / "processed" / "openmeteo_firms_merged.csv.gz"
+    if gz_path.exists():
+        return gz_path
+    return base / "data" / "processed" / "openmeteo_firms_merged.csv"
+

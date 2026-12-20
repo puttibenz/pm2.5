@@ -63,9 +63,10 @@ from src.preprocessing.build_features import (  # noqa: E402
     HORIZON_BUCKETS,
     build_direct_matrix_from_arrays,
     prepare_direct_feature_arrays,
+    resolve_merged_dataset_path,
 )
 
-DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "openmeteo_firms_merged.csv"
+DEFAULT_DATA_PATH = resolve_merged_dataset_path(REPO_ROOT)
 DEFAULT_OUTPUT_JSON = REPO_ROOT / "data" / "processed" / "probabilistic_backtest_metrics.json"
 
 TEST_START_ORIGIN = "2025-01-01 00:00:00"

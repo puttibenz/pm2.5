@@ -54,9 +54,10 @@ from src.preprocessing.build_features import (  # noqa: E402
     build_direct_matrix_from_arrays,
     build_features_batch,
     prepare_direct_feature_arrays,
+    resolve_merged_dataset_path,
 )
 
-DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "openmeteo_firms_merged.csv"
+DEFAULT_DATA_PATH = resolve_merged_dataset_path(REPO_ROOT)
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "artifacts"
 MAX_ARTIFACT_BYTES = 15 * 1024 * 1024  # 15 MiB promotion gate
 
@@ -654,7 +655,7 @@ def run_benchmark(
                 "horizon_buckets": manifest["horizon_buckets"],
                 "models": manifest["models"],
                 "artifact_size_bytes": int(manifest["artifact_size_bytes"]),
-                "data_path": "data/processed/openmeteo_firms_merged.csv",
+                "data_path": "data/processed/openmeteo_firms_merged.csv.gz",
                 "train_end": TRAIN_END,
                 "val_end": VAL_END,
                 "provinces": sorted(PROVINCES),

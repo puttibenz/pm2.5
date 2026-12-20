@@ -67,9 +67,10 @@ from src.preprocessing.build_features import (  # noqa: E402
     load_model_bundle,
     load_native_model,
     prepare_direct_feature_arrays,
+    resolve_merged_dataset_path,
 )
 
-DEFAULT_DATA_PATH = REPO_ROOT / "data" / "processed" / "openmeteo_firms_merged.csv"
+DEFAULT_DATA_PATH = resolve_merged_dataset_path(REPO_ROOT)
 DEFAULT_OUTPUT_DIR = REPO_ROOT / "artifacts"
 DEFAULT_ACI_STATE_PATH = REPO_ROOT / "predictions" / "aci_state.json"
 
