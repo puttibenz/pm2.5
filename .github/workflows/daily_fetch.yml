@@ -1,4 +1,3 @@
-
 # .github/workflows/daily_fetch.yml
 # วาง file นี้ที่ path: .github/workflows/daily_fetch.yml ใน repo
 
@@ -13,11 +12,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write    
+  contents: write
+
+concurrency:
+  group: daily-fetch
+  cancel-in-progress: false
 
 jobs:
   fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       # 1. โหลด code จาก repo
@@ -29,6 +33,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       # 3. ติดตั้ง dependencies
       - name: Install dependencies
@@ -36,29 +41,41 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # 4. รัน fetch script
+      # 4. รัน fetch script (Weather 8d + AQ 7d + FIRMS 5d พร้อม composite-key upsert)
       # MAP_KEY เก็บใน GitHub Secrets (Settings → Secrets → Actions)
       - name: Fetch daily data
         env:
           MAP_KEY: ${{ secrets.MAP_KEY }}
         run: python app/fetch_daily.py
 
-      - name: Fetch 7-day forecast
-        run: python src/data_collection/fetch_forecast.py
-
       # 5. ประเมินผลพยากรณ์ที่ครบกำหนดและอัปเดต ACI state แบบ Causal ก่อนพยากรณ์รอบใหม่
       - name: Evaluate realized predictions & update ACI
         run: python app/evaluate_daily.py
 
-      # 6. รัน predict script (ใช้ ACI state ล่าสุด) และตรวจ sanity check
+      # 6. รัน predict script (ใช้ ACI state ล่าสุด) และตรวจ sanity check + freshness
       - name: Run predictions
         run: python app/predict.py
 
       - name: Sanity check predictions, SHAP & ACI
-        run: python app/sanity_check.py
+        run: python app/sanity_check.py --check-freshness --require-probabilistic
 
-      # 7. ส่งแจ้งเตือน / สรุปรายเช้า (Telegram / LINE Messaging API)
+      # 7. Commit และ push ไฟล์ CSV และ aci_state.json กลับเข้า repo ก่อนส่งแจ้งเตือน
+      - name: Commit updated data
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add data/processed/ predictions/
+          if ! git diff --cached --quiet; then
+            COMMIT_DATE="$(TZ=Asia/Bangkok date +%Y-%m-%d)"
+            git commit -m "data/metrics: auto-fetch & evaluation ${COMMIT_DATE}"
+            git pull --rebase --autostash origin main
+            git push
+          fi
+
+      # 8. ส่งแจ้งเตือน / สรุปรายเช้า (Telegram / LINE Messaging API)
+      # รันหลัง push พร้อม continue-on-error เพื่อไม่ให้ปัญหาแจ้งเตือนทำข้อมูลรายวันและ ACI state หาย
       - name: Send notifications
+        continue-on-error: true
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -67,13 +84,3 @@ jobs:
           DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
           NOTIFY_DAILY_SUMMARY: "true"
         run: python app/notify.py --daily-summary
-
-      # 8. Commit และ push ไฟล์ CSV และ aci_state.json กลับเข้า repo
-      - name: Commit updated data
-        run: |
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/ predictions/
-          git diff --cached --quiet || git commit -m "data/metrics: auto-fetch & evaluation $(date +%Y-%m-%d)"
-          git push
-      

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Mapping
@@ -80,6 +82,40 @@ HISTORY_COLUMNS = LEGACY_HISTORY_COLUMNS + list(PROBABILISTIC_HISTORY_COLS)
 def _now_bangkok_naive() -> pd.Timestamp:
     """Return current Asia/Bangkok wall-clock time as a naive Timestamp."""
     return pd.Timestamp(datetime.now(ZoneInfo(TIMEZONE)).replace(tzinfo=None))
+
+
+def _to_bangkok_naive_series(series: pd.Series) -> pd.Series:
+    """Parse datetime series and normalize any tz-aware values to naive Asia/Bangkok time."""
+    dt = pd.to_datetime(series, errors="coerce")
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_convert(ZoneInfo(TIMEZONE)).dt.tz_localize(None)
+    return dt
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    """Atomically write DataFrame to CSV via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            df.to_csv(tmp, index=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def _is_bundle(model_or_bundle: Any) -> bool:
@@ -180,43 +216,53 @@ def load_data(
         now_th = now_th.floor("h")
         cutoff = now_th - pd.Timedelta(days=10)
 
-    # 1. โหลดข้อมูลอดีต (Meteo + PM2.5)
+    # 1. โหลดข้อมูลอดีต + พยากรณ์อากาศจาก openmeteo_all_provinces.csv (8 วันล่วงหน้า)
     meteo_path = base_data_dir / "raw" / "openmeteo_all_provinces.csv"
     if not meteo_path.exists():
         raise FileNotFoundError(f"ไม่พบไฟล์ {meteo_path.name}")
 
-    hist_df = pd.read_csv(meteo_path, parse_dates=["Datetime"])
+    hist_df = pd.read_csv(meteo_path)
+    hist_df["Datetime"] = _to_bangkok_naive_series(hist_df["Datetime"])
+    hist_df = hist_df.dropna(subset=["Datetime"]).copy()
     # เอาแค่ 10 วันล่าสุดเพื่อทำ Lag/Rolling
     hist_df = hist_df[hist_df["Datetime"] >= cutoff].copy()
 
-    # เก็บค่า Open-Meteo AQ forecast ในอนาคตไว้เปรียบเทียบก่อนเคลียร์ PM2.5 เพื่อทำนายแบบ Recursive
+    # เก็บค่า Open-Meteo AQ forecast ในอนาคตไว้เปรียบเทียบก่อนเคลียร์ PM2.5 เพื่อทำนาย
     hist_df["openmeteo_aq_pred"] = hist_df["PM25"]
     hist_df.loc[hist_df["Datetime"] >= now_th, "PM25"] = np.nan
 
-    # 2. โหลดข้อมูลพยากรณ์อากาศ (ที่สร้างใหม่)
+    # 2. โหลดข้อมูลพยากรณ์อากาศเสริม (optional — รองรับ test fixtures เดิม โดยไม่เตือนเมื่อไม่มี)
     forecast_path = base_data_dir / "raw" / "openmeteo_forecast_7d.csv"
     if forecast_path.exists():
-        forecast_df = pd.read_csv(forecast_path, parse_dates=["Datetime"])
-        print(f"  Loaded forecast: {len(forecast_df)} rows")
+        forecast_df = pd.read_csv(forecast_path)
+        forecast_df["Datetime"] = _to_bangkok_naive_series(forecast_df["Datetime"])
+        forecast_df = forecast_df.dropna(subset=["Datetime"]).copy()
+        print(f"  Loaded optional forecast supplement: {len(forecast_df)} rows")
     else:
-        print("  WARN: ไม่พบ openmeteo_forecast_7d.csv — จะใช้ข้อมูลจาก fetch_daily (3 วัน) แทน")
-        forecast_df = hist_df[
-            hist_df["Datetime"] > hist_df["Datetime"].max() - pd.Timedelta(hours=1)
-        ].copy()
+        forecast_df = pd.DataFrame(columns=hist_df.columns)
 
-    # 3. โหลด Hotspot
+    # 3. โหลด Hotspot (Strict causality: ไม่ใช้ข้อมูลวันที่หลัง now_th)
     hotspot_path = base_data_dir / "processed" / "firms_daily_by_province.csv"
     if hotspot_path.exists():
-        hotspot = pd.read_csv(hotspot_path, parse_dates=["date"])
+        hotspot = pd.read_csv(hotspot_path)
+        hotspot["date"] = _to_bangkok_naive_series(hotspot["date"]).dt.normalize()
+        hotspot = hotspot.dropna(subset=["date"]).copy()
+        hotspot = hotspot[hotspot["date"] <= now_th.normalize()].copy()
+        hotspot = (
+            hotspot.drop_duplicates(subset=["date", "Province"], keep="last")
+            .sort_values(["date", "Province"])
+            .reset_index(drop=True)
+        )
     else:
         hotspot = pd.DataFrame(
             columns=["date", "Province", "hotspot_count", "frp_sum", "frp_mean"]
         )
 
-    # สำหรับ Forecast เราจะสมมติ Hotspot = ค่าเฉลี่ย 3 วันล่าสุด
+    # สำหรับ Forecast อนาคต: ใช้ค่าเฉลี่ย 3 วันล่าสุดจริง (latest-2, latest-1, latest)
     if not hotspot.empty:
+        latest_hs_date = hotspot["date"].max()
         recent_hotspot = hotspot[
-            hotspot["date"] >= hotspot["date"].max() - pd.Timedelta(days=3)
+            hotspot["date"] > latest_hs_date - pd.Timedelta(days=3)
         ]
         hotspot_proxy = (
             recent_hotspot.groupby("Province")[["hotspot_count", "frp_sum", "frp_mean"]]
@@ -228,18 +274,22 @@ def load_data(
             columns=["Province", "hotspot_count", "frp_sum", "frp_mean"]
         )
 
-    # เตรียม Dataframe หลัก: รวม Historical + Forecast
-    full_meteo = pd.concat([hist_df, forecast_df], ignore_index=True).drop_duplicates(
-        ["Datetime", "Province"]
-    )
+    # เตรียม Dataframe หลัก: รวม Historical + Forecast supplement (ถ้ามี)
+    if not forecast_df.empty:
+        full_meteo = pd.concat([hist_df, forecast_df], ignore_index=True).drop_duplicates(
+            ["Datetime", "Province"], keep="first"
+        )
+    else:
+        full_meteo = hist_df.drop_duplicates(["Datetime", "Province"], keep="last").copy()
     full_meteo = full_meteo.sort_values(["Province", "Datetime"]).reset_index(drop=True)
 
     full_meteo["date"] = full_meteo["Datetime"].dt.normalize()
     df = full_meteo.merge(hotspot, on=["date", "Province"], how="left")
 
-    # เติม Hotspot อนาคตด้วย Proxy
+    # เติม Hotspot Proxy เฉพาะแถวอนาคต (>= now_th) เท่านั้น ไม่ย้อนกลับไปเติมช่องว่างในอดีต
+    future_mask = df["Datetime"] >= now_th
     for prov in PROVINCES:
-        mask = (df["Province"] == prov) & (df["hotspot_count"].isna())
+        mask = (df["Province"] == prov) & future_mask & (df["hotspot_count"].isna())
         prov_proxy = hotspot_proxy[hotspot_proxy["Province"] == prov]
         if not prov_proxy.empty:
             df.loc[mask, "hotspot_count"] = prov_proxy["hotspot_count"].values[0]
@@ -248,7 +298,7 @@ def load_data(
 
     df[["hotspot_count", "frp_sum", "frp_mean"]] = df[
         ["hotspot_count", "frp_sum", "frp_mean"]
-    ].fillna(0)
+    ].fillna(0.0)
     return df
 
 
@@ -359,6 +409,12 @@ def run_direct_predict(
     q_models = bundle.get("quantile_models") or {}
     cal = bundle.get("calibration")
     has_prob = bool(q_models) and isinstance(cal, Mapping) and bool(cal.get("buckets"))
+    manifest = bundle.get("manifest") if isinstance(bundle.get("manifest"), Mapping) else {}
+    if manifest.get("quantile_models") and not has_prob:
+        raise ValueError(
+            "Probabilistic quantile models are declared in model_manifest.json, "
+            "but quantile_models or conformal calibration artifacts were not loaded."
+        )
 
     resolved_aci: DelayedFeedbackACI | None = None
     vol_cfg: Mapping[str, Any] = {}
@@ -483,7 +539,12 @@ def run_direct_predict(
             res_pred = np.asarray(models[b_name].predict(X_prov.iloc[mask]), dtype=float)
             preds[mask] = np.clip(diurnal_base[mask] + res_pred, 0.0, None)
 
-            if has_prob and resolved_aci is not None and b_name in q_models and b_name in cal_buckets:
+            if has_prob and resolved_aci is not None:
+                if b_name not in q_models or b_name not in cal_buckets:
+                    raise KeyError(
+                        f"Missing probabilistic artifact for bucket {b_name!r} "
+                        f"(quantile_model={b_name in q_models}, calibration={b_name in cal_buckets})"
+                    )
                 q_res = np.asarray(q_models[b_name].predict(X_prov.iloc[mask]), dtype=float)
                 q_rearr = rearrange_quantiles(diurnal_base[mask, None] + q_res)
                 st = resolved_aci.get_state(prov, b_name)
@@ -632,10 +693,9 @@ def save_predictions(
 ):
     df_out = df_final.copy()
 
-    # บันทึกเป็น CSV สำหรับแสดงผลพยากรณ์ 7 วัน
+    # บันทึกเป็น CSV สำหรับแสดงผลพยากรณ์ 7 วัน (atomic)
     pred_out_path = Path(out_path) if out_path is not None else OUTPUT_DIR / "predictions_7d.csv"
-    pred_out_path.parent.mkdir(parents=True, exist_ok=True)
-    results.to_csv(pred_out_path, index=False)
+    _atomic_write_csv(results, pred_out_path)
     print(f"  Saved → {pred_out_path}")
 
     # บันทึกไฟล์สำหรับ Dashboard (รวมประวัติย้อนหลัง + พยากรณ์)
@@ -644,10 +704,9 @@ def save_predictions(
         if dashboard_path is not None
         else DATA_DIR / "processed" / "dashboard_data.csv"
     )
-    dash_out_path.parent.mkdir(parents=True, exist_ok=True)
 
     if df_out.empty:
-        df_out.to_csv(dash_out_path, index=False)
+        _atomic_write_csv(df_out, dash_out_path)
         print(f"  Saved → {dash_out_path} (0 rows)")
         return
 
@@ -691,7 +750,7 @@ def save_predictions(
     cutoff = max_dt - timedelta(days=14)
     dashboard_df = df_out[df_out["Datetime"] >= cutoff].copy()
 
-    dashboard_df[save_cols].to_csv(dash_out_path, index=False)
+    _atomic_write_csv(dashboard_df[save_cols], dash_out_path)
     print(f"  Saved → {dash_out_path} ({len(dashboard_df)} rows)")
 
 
@@ -837,8 +896,7 @@ def compute_shap_values(
         if out_path is not None
         else DATA_DIR / "processed" / "shap_latest.csv"
     )
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    shap_df.to_csv(target_path, index=False)
+    _atomic_write_csv(shap_df, target_path)
     print(f"  Saved SHAP → {target_path}")
     return shap_df
 
@@ -943,7 +1001,7 @@ def save_prediction_history(
             .reset_index(drop=True)
         )
 
-    combined[HISTORY_COLUMNS].to_csv(target_path, index=False)
+    _atomic_write_csv(combined[HISTORY_COLUMNS], target_path)
     print(f"  Saved history → {target_path} ({len(combined)} rows)")
     return combined
 

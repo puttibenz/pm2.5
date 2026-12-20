@@ -1,39 +1,124 @@
 """Daily Open-Meteo and NASA FIRMS VIIRS ingestion for all 8 northern Thai provinces (scheduled 23:23 UTC / 06:23 ICT)."""
 
+from __future__ import annotations
+
+import argparse
 import os
 import sys
-import requests
-import pandas as pd
-from datetime import datetime, timedelta
+import tempfile
+import time
+from datetime import datetime
+from io import StringIO
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from dotenv import load_dotenv
-import time
+
 import geopandas as gpd
+import pandas as pd
+import requests
+from dotenv import load_dotenv
 from shapely.geometry import Point
 
 load_dotenv()  # โหลดตัวแปรสภาพแวดล้อมจาก .env
 
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
+FIRMS_REQUIRED_COLUMNS = {"acq_date", "latitude", "longitude", "frp", "confidence"}
+FIRMS_RECENT_COLUMNS = ["acq_date", "latitude", "longitude", "frp", "confidence", "type"]
+
+
+def _redact_secret(text: str, secret: str | None = None) -> str:
+    """Redact API keys from log and exception messages."""
+    redacted = str(text)
+    candidates = [secret, FIRMS_API_KEY, os.getenv("MAP_KEY")]
+    for cand in candidates:
+        if cand and isinstance(cand, str) and cand.strip():
+            redacted = redacted.replace(cand.strip(), "***")
+    return redacted
+
+
+def _atomic_write_csv(df: pd.DataFrame, path: Path) -> None:
+    """Atomically write a DataFrame to CSV via a sibling temp file + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            df.to_csv(tmp, index=False)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _parse_retry_after(raw_value: str | None) -> float | None:
+    """Parse numeric Retry-After header seconds if valid and non-negative."""
+    if raw_value is None:
+        return None
+    try:
+        secs = float(str(raw_value).strip())
+        if secs >= 0.0:
+            return min(secs, 300.0)
+    except (TypeError, ValueError):
+        return None
+    return None
+
 
 def _get_with_retry(
     url: str,
-    params: dict = None,
+    params: dict | None = None,
     timeout: int = 120,
     retries: int = 5,
     backoff: float = 5.0,
 ) -> requests.Response:
-    """GET request with retry on timeout / connection errors (exponential backoff)."""
+    """GET request with exponential-backoff retry on timeout, connection error, HTTP 429 and 5xx."""
+    safe_url = _redact_secret(url)
     for attempt in range(1, retries + 1):
         try:
             r = requests.get(url, params=params, timeout=timeout)
-            r.raise_for_status()
+            if r.status_code in RETRYABLE_STATUS_CODES:
+                if attempt == retries:
+                    try:
+                        r.raise_for_status()
+                    except requests.exceptions.HTTPError as exc:
+                        raise requests.exceptions.HTTPError(
+                            _redact_secret(str(exc)), response=r
+                        ) from None
+                retry_after = _parse_retry_after(r.headers.get("Retry-After"))
+                wait = retry_after if retry_after is not None else backoff * (2 ** (attempt - 1))
+                print(
+                    f"    Attempt {attempt} returned HTTP {r.status_code} for {safe_url}, "
+                    f"retrying in {wait:.1f}s..."
+                )
+                time.sleep(wait)
+                continue
+            try:
+                r.raise_for_status()
+            except requests.exceptions.HTTPError as exc:
+                raise requests.exceptions.HTTPError(
+                    _redact_secret(str(exc)), response=r
+                ) from None
             return r
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as exc:
+            redacted_msg = _redact_secret(str(exc))
             if attempt == retries:
-                raise
+                raise type(exc)(redacted_msg) from None
             wait = backoff * (2 ** (attempt - 1))  # 5, 10, 20, 40 …
-            print(f"    Attempt {attempt} failed ({exc}), retrying in {wait:.0f}s...")
+            print(f"    Attempt {attempt} failed ({redacted_msg}), retrying in {wait:.0f}s...")
             time.sleep(wait)
+
+    raise RuntimeError(f"_get_with_retry exhausted {retries} attempts for {safe_url}")
+
 
 # ── config ────────────────────────────────────────────────────
 APP_ROOT = Path(__file__).resolve().parent
@@ -64,14 +149,11 @@ PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
 GEO_PATH = REPO_ROOT / "data" / "geo" / "northern_8_provinces.geojson"
 BANGKOK_TZ = ZoneInfo(TIMEZONE)
 
-TODAY = datetime.now(BANGKOK_TZ).date()
-YESTERDAY = TODAY - timedelta(days=1)
-
 # ══════════════════════════════════════════════════════════════
-# 1. Open Meteo — ดึงข้อมูลอุตุนิยมวิทยา + PM2.5 ย้อนหลัง 3 วัน
+# 1. Open Meteo — ดึงข้อมูลอุตุนิยมวิทยา (8 วันล่วงหน้า) + PM2.5 (7 วันล่วงหน้า)
 # ══════════════════════════════════════════════════════════════
 def fetch_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
-    """ดึงข้อมูลรายชั่วโมงย้อนหลัง 10 วัน + ล่วงหน้า 7 วัน (forecast)"""
+    """ดึงข้อมูลรายชั่วโมงย้อนหลัง 10 วัน + ล่วงหน้า 8 วัน (ครอบคลุม horizon_h = 168 ครบถ้วน)"""
 
     url = "https://api.open-meteo.com/v1/forecast"
     params = {
@@ -86,7 +168,7 @@ def fetch_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
             "wind_direction_10m",
         ]),
         "past_days": 10,
-        "forecast_days": 7,
+        "forecast_days": 8,
         "timezone": "Asia/Bangkok",
     }
 
@@ -101,7 +183,7 @@ def fetch_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
 
 
 def fetch_pm25_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
-    """ดึง PM2.5 จาก air quality endpoint (ย้อนหลัง 10 วัน + ล่วงหน้า 7 วัน)"""
+    """ดึง PM2.5 จาก air quality endpoint (ย้อนหลัง 10 วัน + ล่วงหน้า 7 วัน — คงที่ตามข้อจำกัด AQ API)"""
 
     url = "https://air-quality-api.open-meteo.com/v1/air-quality"
     params = {
@@ -122,8 +204,8 @@ def fetch_pm25_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame
     return df
 
 
-def fetch_all_meteo() -> pd.DataFrame:
-    """รวบรวมข้อมูลทุกจังหวัด"""
+def fetch_all_meteo(allow_partial: bool = False) -> pd.DataFrame:
+    """รวบรวมข้อมูลทุกจังหวัด (จะ raise RuntimeError หากมีจังหวัดล้มเหลว เว้นแต่ allow_partial=True)"""
     meteo_frames = []
     failed = []
 
@@ -137,7 +219,7 @@ def fetch_all_meteo() -> pd.DataFrame:
             meteo_frames.append(combined)
             time.sleep(0.5)  # rate limit
         except Exception as e:
-            print(f"  ERROR {province}: {e}")
+            print(f"  ERROR {province}: {_redact_secret(str(e))}")
             failed.append(province)
 
     if not meteo_frames:
@@ -146,7 +228,10 @@ def fetch_all_meteo() -> pd.DataFrame:
             "ตรวจสอบ network / API endpoint แล้วลองใหม่"
         )
     if failed:
-        print(f"  WARNING: ข้อมูลไม่ครบ — ขาดจังหวัด: {', '.join(failed)}")
+        msg = f"fetch_all_meteo: ข้อมูลไม่ครบ — ขาดจังหวัด: {', '.join(failed)}"
+        if not allow_partial:
+            raise RuntimeError(msg)
+        print(f"  WARNING: {msg}")
 
     return pd.concat(meteo_frames, ignore_index=True)
 
@@ -154,24 +239,52 @@ def fetch_all_meteo() -> pd.DataFrame:
 # ══════════════════════════════════════════════════════════════
 # 2. NASA FIRMS — ดึง Fire Hotspot วันล่าสุด
 # ══════════════════════════════════════════════════════════════
-def fetch_firms(days_back: int = 3) -> pd.DataFrame:
+def fetch_firms(days_back: int = 3, api_key: str | None = None) -> pd.DataFrame:
     """
     ดึง VIIRS hotspot ย้อนหลัง N วัน
-    bounding box ครอบภาคเหนือไทย: 17-21N, 97-102E
+    bounding box ครอบภูมิภาค GMS: 13-26N, 92-106E
     """
+    resolved_key = api_key if api_key is not None else FIRMS_API_KEY
+    key = resolved_key.strip() if isinstance(resolved_key, str) else ""
+    if not key:
+        raise ValueError("MAP_KEY env var is missing or empty")
+
     # FIRMS API: CSV format, ระบุ bbox และจำนวนวัน
     url = (
         f"https://firms.modaps.eosdis.nasa.gov/api/area/csv"
-        f"/{FIRMS_API_KEY}/VIIRS_SNPP_NRT"
+        f"/{key}/VIIRS_SNPP_NRT"
         f"/92.0,13.0,106.0,26.0"  # GMS bbox: west,south,east,north
         f"/{days_back}"           # ย้อนหลังกี่วัน
     )
 
     r = _get_with_retry(url, timeout=60)
+    body = (r.text or "").strip()
+    if not body:
+        raise ValueError("FIRMS returned an empty response body")
 
-    from io import StringIO
-    df = pd.read_csv(StringIO(r.text))
-    df["acq_date"] = pd.to_datetime(df["acq_date"])
+    first_line = body.splitlines()[0].strip()
+    lower_first = first_line.lower()
+    if (
+        "," not in first_line
+        or "invalid map_key" in lower_first
+        or lower_first.startswith("invalid")
+        or lower_first.startswith("error")
+        or "<html" in lower_first
+        or "exceeded" in lower_first
+    ):
+        raise ValueError(
+            f"FIRMS API returned error payload: {_redact_secret(first_line[:200], key)}"
+        )
+
+    df = pd.read_csv(StringIO(body))
+    missing_cols = FIRMS_REQUIRED_COLUMNS - set(df.columns)
+    if missing_cols:
+        raise ValueError(
+            f"FIRMS response missing required columns: {sorted(missing_cols)}"
+        )
+
+    df["acq_date"] = pd.to_datetime(df["acq_date"], errors="coerce")
+    df = df.dropna(subset=["acq_date"]).copy()
 
     # clean เหมือนขั้นตอนก่อนหน้า
     mask = df["confidence"] != "l"
@@ -291,56 +404,88 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ══════════════════════════════════════════════════════════════
-# 3. Append to master CSV (ไม่ overwrite ข้อมูลเก่า)
+# 3. Composite-key Upsert to master CSV (atomic write)
 # ══════════════════════════════════════════════════════════════
-def append_to_master(new_df: pd.DataFrame, path: Path, date_col: str):
+def append_to_master(
+    new_df: pd.DataFrame,
+    path: Path,
+    date_col: str,
+    key_cols: list[str] | None = None,
+) -> None:
     """
-    ต่อท้ายข้อมูลใหม่เข้าไฟล์ master
-    ถ้ามีวันนั้นอยู่แล้ว → ข้าม (idempotent)
+    Upsert incoming rows into master CSV using composite keys (keep="last").
+    - Ensures Day D FIRMS rows updated on Day D+1 replace early 0-hotspot rows.
+    - Ensures realized Open-Meteo actuals overwrite older forecast rows on re-runs.
     """
-    if path.exists():
-        master = pd.read_csv(path, parse_dates=[date_col])
-        existing_dates = set(master[date_col].dt.date)
-        new_dates = set(pd.to_datetime(new_df[date_col]).dt.date)
-        truly_new = new_df[
-            pd.to_datetime(new_df[date_col]).dt.date.apply(
-                lambda d: d not in existing_dates
-            )
-        ]
-        if truly_new.empty:
-            print(f"  {path.name}: ไม่มีข้อมูลใหม่ ข้ามไป")
-            return
-        combined = pd.concat([master, truly_new], ignore_index=True)
-    else:
-        combined = new_df
+    if new_df is None or new_df.empty:
+        print(f"  {path.name}: ไม่มีข้อมูลใหม่ ข้ามไป")
+        return
 
-    combined.to_csv(path, index=False)
+    dedup_cols = list(key_cols) if key_cols is not None else [date_col, "Province"]
+    incoming = new_df.copy()
+    incoming[date_col] = pd.to_datetime(incoming[date_col], errors="coerce")
+    if getattr(incoming[date_col].dt, "tz", None) is not None:
+        incoming[date_col] = incoming[date_col].dt.tz_convert(BANGKOK_TZ).dt.tz_localize(None)
+    incoming = incoming.dropna(subset=[date_col]).copy()
+    if incoming.empty:
+        print(f"  {path.name}: ไม่มีแถวที่เวลาถูกต้อง ข้ามไป")
+        return
+
+    if path.exists() and path.stat().st_size > 0:
+        master = pd.read_csv(path, parse_dates=[date_col])
+        master[date_col] = pd.to_datetime(master[date_col], errors="coerce")
+        if getattr(master[date_col].dt, "tz", None) is not None:
+            master[date_col] = master[date_col].dt.tz_convert(BANGKOK_TZ).dt.tz_localize(None)
+        combined = pd.concat([master, incoming], ignore_index=True)
+        combined = combined.drop_duplicates(subset=dedup_cols, keep="last")
+    else:
+        combined = incoming.drop_duplicates(subset=dedup_cols, keep="last")
+
+    sort_cols = [c for c in dedup_cols if c in combined.columns]
+    if sort_cols:
+        combined = combined.sort_values(sort_cols).reset_index(drop=True)
+    else:
+        combined = combined.reset_index(drop=True)
+
+    _atomic_write_csv(combined, path)
     print(f"  Saved -> {path.name} ({len(combined)} rows total)")
 
 
 # ══════════════════════════════════════════════════════════════
 # 4. Main
 # ══════════════════════════════════════════════════════════════
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Fetch daily Open-Meteo and NASA FIRMS data.")
+    parser.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="Allow partial province ingestion instead of failing if one province errors.",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
+    args = _parse_args()
     print(f"[{datetime.now(BANGKOK_TZ).strftime('%Y-%m-%d %H:%M')} ICT] Starting daily fetch...")
 
     # Open Meteo
     print("\nOpen Meteo + PM2.5:")
-    meteo_df = fetch_all_meteo()
+    meteo_df = fetch_all_meteo(allow_partial=args.allow_partial)
     append_to_master(
         meteo_df,
         RAW_DATA_DIR / "openmeteo_all_provinces.csv",
-        date_col="Datetime"
+        date_col="Datetime",
+        key_cols=["Datetime", "Province"],
     )
 
     # FIRMS — ดึง 5 วัน (max ที่ FIRMS API รองรับ: 1-5) เพื่อให้แผนที่ใน dashboard มีข้อมูล
     print("\nNASA FIRMS:")
+    hotspot_path = PROCESSED_DATA_DIR / "firms_recent_hotspots.csv"
     try:
         firms_raw = fetch_firms(days_back=5)
 
-        # บันทึก raw hotspots สำหรับแผนที่ใน Streamlit (overwrite ทุกวัน)
-        hotspot_path = PROCESSED_DATA_DIR / "firms_recent_hotspots.csv"
-        firms_raw.to_csv(hotspot_path, index=False)
+        # บันทึก raw hotspots สำหรับแผนที่ใน Streamlit (overwrite ทุกวันแบบ atomic)
+        _atomic_write_csv(firms_raw, hotspot_path)
         print(f"  Saved -> firms_recent_hotspots.csv  ({len(firms_raw):,} rows)")
 
         # aggregate สำหรับ predict.py ใช้ต่อ
@@ -348,16 +493,13 @@ if __name__ == "__main__":
         append_to_master(
             firms_df,
             PROCESSED_DATA_DIR / "firms_daily_by_province.csv",
-            date_col="date"
+            date_col="date",
+            key_cols=["date", "Province"],
         )
     except Exception as e:
-        print(f"  WARNING: FIRMS fetch ล้มเหลว ({e})")
-        print("  ข้ามขั้นตอน FIRMS — predict.py จะใช้ hotspot=0 แทน")
-        # สร้าง empty file เพื่อให้ dashboard ไม่ crash
-        hotspot_path = PROCESSED_DATA_DIR / "firms_recent_hotspots.csv"
-        if not hotspot_path.exists():
-            pd.DataFrame(columns=["acq_date", "latitude", "longitude", "frp",
-                                   "confidence", "type"]).to_csv(hotspot_path, index=False)
-            print("  Created empty firms_recent_hotspots.csv")
+        print(f"  WARNING: FIRMS fetch ล้มเหลว ({_redact_secret(str(e))})")
+        print("  ข้ามขั้นตอน FIRMS — เขียนไฟล์ hotspot ว่างแทนเพื่อไม่ให้ข้อมูลเก่าค้าง")
+        empty_hotspots = pd.DataFrame(columns=FIRMS_RECENT_COLUMNS)
+        _atomic_write_csv(empty_hotspots, hotspot_path)
 
     print("\nDone.")

@@ -289,19 +289,24 @@ def test_sanity_check_fails_on_corrupted_aci_state(tmp_path: Path) -> None:
 
 
 def test_daily_fetch_workflow_enforces_causal_order() -> None:
-    """Lock causal workflow order in daily_fetch.yml without external YAML dependencies."""
+    """Lock causal & commit-before-notify workflow order in daily_fetch.yml."""
     wf_path = REPO_ROOT / ".github" / "workflows" / "daily_fetch.yml"
     assert wf_path.exists()
     content = wf_path.read_text(encoding="utf-8")
 
+    assert "fetch_forecast.py" not in content, "Retired fetch_forecast.py must not be in daily_fetch.yml"
+    assert "concurrency:" in content, "daily_fetch.yml must define a concurrency group"
+    assert "git pull --rebase --autostash" in content, "daily_fetch.yml must rebase before push"
+    assert "continue-on-error: true" in content, "notify step must not abort after commit/push"
+
     ordered_commands = [
         "python app/fetch_daily.py",
-        "python src/data_collection/fetch_forecast.py",
         "python app/evaluate_daily.py",
         "python app/predict.py",
-        "python app/sanity_check.py",
+        "python app/sanity_check.py --check-freshness --require-probabilistic",
+        "git add data/processed/ predictions/",
+        "git push",
         "python app/notify.py --daily-summary",
-        "git add data/ predictions/",
     ]
     positions = [content.find(cmd) for cmd in ordered_commands]
     for cmd, pos in zip(ordered_commands, positions):
