@@ -1143,3 +1143,71 @@ def test_firms_window_helpers_and_hotspot_tabs_dynamic_sliders(
         assert not at.exception
         assert not at.error
 
+
+def test_live_metrics_n_samples_prob_weighting_and_h1_openmeteo_mask() -> None:
+    """Verify _compute_live_metrics_from_joined emits n_samples_prob and masks h=1 Open-Meteo AQ."""
+    from app.ui.data_loader import _compute_live_metrics_from_joined, _weighted_mean
+
+    joined = pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Mai",
+                "target_datetime": pd.Timestamp("2026-12-15 06:00:00"),
+                "horizon_h": 1,
+                "PM25": 25.0,
+                "predicted_pm25": 27.0,
+                "persistence_pred": 24.0,
+                "openmeteo_aq_pred": 25.0,
+                "ci90_lower": 20.0,
+                "ci90_upper": 35.0,
+                "ci50_lower": 23.0,
+                "ci50_upper": 30.0,
+            },
+            {
+                "Province": "Chiang Mai",
+                "target_datetime": pd.Timestamp("2026-12-15 10:00:00"),
+                "horizon_h": 24,
+                "PM25": 30.0,
+                "predicted_pm25": 31.0,
+                "persistence_pred": 28.0,
+                "openmeteo_aq_pred": 33.0,
+                "ci90_lower": np.nan,
+                "ci90_upper": np.nan,
+                "ci50_lower": np.nan,
+                "ci50_upper": np.nan,
+            },
+            {
+                "Province": "Nan",
+                "target_datetime": pd.Timestamp("2026-12-15 10:00:00"),
+                "horizon_h": 24,
+                "PM25": 40.0,
+                "predicted_pm25": 39.0,
+                "persistence_pred": 35.0,
+                "openmeteo_aq_pred": 42.0,
+                "ci90_lower": 32.0,
+                "ci90_upper": 48.0,
+                "ci50_lower": 36.0,
+                "ci50_upper": 43.0,
+            },
+        ]
+    )
+    out = _compute_live_metrics_from_joined(joined)
+    assert "n_samples_prob" in out.columns
+    r1 = out[out["horizon_h"] == 1].iloc[0]
+    assert pd.isna(r1["mae_openmeteo"]) and pd.isna(r1["rmse_openmeteo"])
+    assert r1["n_samples_prob"] == 1
+
+    r24 = out[out["horizon_h"] == 24].iloc[0]
+    assert r24["n_samples"] == 2
+    assert r24["n_samples_prob"] == 1
+    assert r24["mae_openmeteo"] == pytest.approx(2.5)
+
+    # Mixed transition weighting: n_samples_prob (8 vs 8) instead of n_samples (16 vs 8)
+    mix = pd.DataFrame(
+        [
+            {"n_samples": 16, "n_samples_prob": 8, "picp_90": 0.50},
+            {"n_samples": 8, "n_samples_prob": 8, "picp_90": 1.00},
+        ]
+    )
+    assert _weighted_mean(mix, "picp_90", w_col="n_samples_prob") == pytest.approx(0.75)
+

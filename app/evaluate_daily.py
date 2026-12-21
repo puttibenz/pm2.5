@@ -50,6 +50,7 @@ METRICS_COLUMNS = [
     "mae_openmeteo",
     "rmse_openmeteo",
     *PROBABILISTIC_METRICS_COLS,
+    "n_samples_prob",
 ]
 
 
@@ -291,7 +292,8 @@ def evaluate_predictions(
             mae_persistence = np.nan
             rmse_persistence = np.nan
 
-        valid_om = grp[grp["openmeteo_aq_pred"].notna()]
+        # Exclude h <= 1 from Open-Meteo AQ comparison (CAMS analysis-time leakage at current hour)
+        valid_om = grp[grp["openmeteo_aq_pred"].notna()] if int(horizon_h) > 1 else grp.iloc[0:0]
         if not valid_om.empty:
             y_true_om = valid_om["PM25"].to_numpy(dtype=float)
             y_om = valid_om["openmeteo_aq_pred"].to_numpy(dtype=float)
@@ -345,6 +347,7 @@ def evaluate_predictions(
                 "picp_50": picp_50,
                 "mpiw_90": mpiw_90,
                 "winkler_90": winkler_90,
+                "n_samples_prob": int(len(valid_90)),
             }
         )
 
@@ -363,6 +366,7 @@ def evaluate_predictions(
         existing["date"] = existing["date"].astype(str)
         existing["horizon_h"] = pd.to_numeric(existing["horizon_h"], errors="coerce")
         existing["n_samples"] = pd.to_numeric(existing["n_samples"], errors="coerce").fillna(0)
+        existing["n_samples_prob"] = pd.to_numeric(existing["n_samples_prob"], errors="coerce")
         existing = existing[existing["horizon_h"].notna()].copy()
         existing["horizon_h"] = existing["horizon_h"].astype(int)
         existing["n_samples"] = existing["n_samples"].astype(int)

@@ -630,3 +630,152 @@ def test_causal_aci_state_update_and_zero_update_no_rewrite(tmp_path: Path) -> N
     after_second = json.loads(aci_path.read_text(encoding="utf-8"))
     assert after_second["updated_at_utc"] == first_ts
     assert after_second["provinces"]["Chiang Mai"]["h7_24"]["n_updates"] == 1
+
+
+def test_n_samples_prob_and_h1_openmeteo_mask_and_legacy_14col_upsert(tmp_path: Path) -> None:
+    hist_path = tmp_path / "predictions_history.csv"
+    data_path = tmp_path / "dashboard_data.csv"
+    metrics_path = tmp_path / "model_metrics.csv"
+
+    # Seed legacy 14-column CSV (missing n_samples_prob)
+    legacy_14_cols = METRICS_COLUMNS[:14]
+    pd.DataFrame(
+        [
+            {
+                "date": "2026-03-14",
+                "horizon_h": 24,
+                "n_samples": 8,
+                "mae_xgb": 4.0,
+                "rmse_xgb": 5.0,
+                "bias_xgb": 0.0,
+                "mae_persistence": 6.0,
+                "rmse_persistence": 7.0,
+                "mae_openmeteo": 4.5,
+                "rmse_openmeteo": 5.5,
+                "picp_90": 0.88,
+                "picp_50": 0.50,
+                "mpiw_90": 20.0,
+                "winkler_90": 30.0,
+            }
+        ],
+        columns=legacy_14_cols,
+    ).to_csv(metrics_path, index=False)
+
+    # Mixed v2/v3 batch on 2026-03-15 h=24 (4 total rows, 2 with prob bands) + h=1 (Open-Meteo masked)
+    pd.DataFrame(
+        [
+            # h=1 row with exact 0.0 Open-Meteo error (analysis-time leakage must be masked to NaN)
+            {
+                "origin_datetime": "2026-03-15 05:00:00",
+                "target_datetime": "2026-03-15 06:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 1,
+                "predicted_pm25": 32.0,
+                "openmeteo_aq_pred": 30.0,
+                "persistence_pred": 29.0,
+                "horizon_bucket": "h1_6",
+                "pm25_p50": 32.0,
+                "ci50_lower": 28.0,
+                "ci50_upper": 36.0,
+                "ci90_lower": 22.0,
+                "ci90_upper": 42.0,
+            },
+            # h=24: 2 legacy rows (NaN prob bands) + 2 v3 rows
+            {
+                "origin_datetime": "2026-03-14 05:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Chiang Mai",
+                "horizon_h": 24,
+                "predicted_pm25": 31.0,
+                "openmeteo_aq_pred": 34.0,
+                "persistence_pred": 28.0,
+                "horizon_bucket": "",
+                "pm25_p50": np.nan,
+                "ci50_lower": np.nan,
+                "ci50_upper": np.nan,
+                "ci90_lower": np.nan,
+                "ci90_upper": np.nan,
+            },
+            {
+                "origin_datetime": "2026-03-14 05:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Chiang Rai",
+                "horizon_h": 24,
+                "predicted_pm25": 29.0,
+                "openmeteo_aq_pred": 30.0,
+                "persistence_pred": 27.0,
+                "horizon_bucket": "",
+                "pm25_p50": np.nan,
+                "ci50_lower": np.nan,
+                "ci50_upper": np.nan,
+                "ci90_lower": np.nan,
+                "ci90_upper": np.nan,
+            },
+            {
+                "origin_datetime": "2026-03-14 05:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Nan",
+                "horizon_h": 24,
+                "predicted_pm25": 40.0,
+                "openmeteo_aq_pred": 42.0,
+                "persistence_pred": 38.0,
+                "horizon_bucket": "h7_24",
+                "pm25_p50": 40.0,
+                "ci50_lower": 35.0,
+                "ci50_upper": 45.0,
+                "ci90_lower": 30.0,
+                "ci90_upper": 50.0,
+            },
+            {
+                "origin_datetime": "2026-03-14 05:00:00",
+                "target_datetime": "2026-03-15 10:00:00",
+                "Province": "Lampang",
+                "horizon_h": 24,
+                "predicted_pm25": 35.0,
+                "openmeteo_aq_pred": 37.0,
+                "persistence_pred": 33.0,
+                "horizon_bucket": "h7_24",
+                "pm25_p50": 35.0,
+                "ci50_lower": 30.0,
+                "ci50_upper": 40.0,
+                "ci90_lower": 25.0,
+                "ci90_upper": 45.0,
+            },
+        ]
+    ).to_csv(hist_path, index=False)
+
+    _write_actuals(
+        data_path,
+        [
+            {"Datetime": "2026-03-15 06:00:00", "Province": "Chiang Mai", "PM25": 30.0, "is_predicted": False},
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Mai", "PM25": 30.0, "is_predicted": False},
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Chiang Rai", "PM25": 28.0, "is_predicted": False},
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Nan", "PM25": 41.0, "is_predicted": False},
+            {"Datetime": "2026-03-15 10:00:00", "Province": "Lampang", "PM25": 36.0, "is_predicted": False},
+        ],
+    )
+
+    res = evaluate_predictions(
+        history_path=hist_path,
+        data_path=data_path,
+        metrics_path=metrics_path,
+        now_th="2026-03-15 12:00:00",
+    )
+    assert list(res.columns) == METRICS_COLUMNS
+
+    row_h1 = res[res["horizon_h"] == 1].iloc[0]
+    assert pd.isna(row_h1["mae_openmeteo"])
+    assert pd.isna(row_h1["rmse_openmeteo"])
+    assert row_h1["n_samples"] == 1
+    assert row_h1["n_samples_prob"] == 1
+
+    row_h24 = res[res["horizon_h"] == 24].iloc[0]
+    assert row_h24["n_samples"] == 4
+    assert row_h24["n_samples_prob"] == 2
+    assert row_h24["mae_openmeteo"] == pytest.approx((4.0 + 2.0 + 1.0 + 1.0) / 4.0)
+
+    saved = pd.read_csv(metrics_path)
+    assert list(saved.columns) == METRICS_COLUMNS
+    assert len(saved) == 3
+    old_row = saved[saved["date"] == "2026-03-14"].iloc[0]
+    assert pd.isna(old_row["n_samples_prob"])

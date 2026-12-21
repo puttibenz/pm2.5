@@ -179,6 +179,7 @@ def _load_model_metrics_cached(path_str: str, mtime: float) -> pd.DataFrame:
         "mae_openmeteo",
         "rmse_openmeteo",
         *PROBABILISTIC_METRICS_COLS,
+        "n_samples_prob",
     ):
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -326,6 +327,7 @@ def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
         "mae_persistence", "rmse_persistence",
         "mae_openmeteo", "rmse_openmeteo",
         *PROBABILISTIC_METRICS_COLS,
+        "n_samples_prob",
     ]
     if joined.empty:
         return pd.DataFrame(columns=cols)
@@ -344,7 +346,8 @@ def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
         mae_p = float(mean_absolute_error(valid_p["PM25"], valid_p["persistence_pred"])) if not valid_p.empty else np.nan
         rmse_p = float(np.sqrt(mean_squared_error(valid_p["PM25"], valid_p["persistence_pred"]))) if not valid_p.empty else np.nan
 
-        valid_om = grp[grp["openmeteo_aq_pred"].notna()]
+        # Exclude h <= 1 from Open-Meteo AQ comparison (CAMS analysis-time leakage at current hour)
+        valid_om = grp[grp["openmeteo_aq_pred"].notna()] if int(horizon_h) > 1 else grp.iloc[0:0]
         mae_om = float(mean_absolute_error(valid_om["PM25"], valid_om["openmeteo_aq_pred"])) if not valid_om.empty else np.nan
         rmse_om = float(np.sqrt(mean_squared_error(valid_om["PM25"], valid_om["openmeteo_aq_pred"]))) if not valid_om.empty else np.nan
 
@@ -391,6 +394,7 @@ def _compute_live_metrics_from_joined(joined: pd.DataFrame) -> pd.DataFrame:
             "picp_50": picp_50,
             "mpiw_90": mpiw_90,
             "winkler_90": winkler_90,
+            "n_samples_prob": int(len(valid_90)),
         })
     return pd.DataFrame(records, columns=cols).sort_values(["date", "horizon_h"]).reset_index(drop=True)
 

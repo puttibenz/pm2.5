@@ -610,14 +610,15 @@ def render_expert_dashboard(
                         .sort_values(["date", "horizon_h"])
                         .reset_index(drop=True)
                     )
-                    # Backfill probabilistic metrics from live_eval_from_hist only when missing in CSV
-                    prob_src = live_eval_from_hist[["date", "horizon_h", *PROBABILISTIC_METRICS_COLS]].drop_duplicates(
+                    # Backfill probabilistic metrics & n_samples_prob from live_eval_from_hist when missing in CSV
+                    backfill_prob_cols = [*PROBABILISTIC_METRICS_COLS, "n_samples_prob"]
+                    prob_src = live_eval_from_hist[["date", "horizon_h", *backfill_prob_cols]].drop_duplicates(
                         subset=["date", "horizon_h"], keep="last"
                     )
                     merged_eval = merged_eval.merge(
                         prob_src, on=["date", "horizon_h"], how="left", suffixes=("", "_live")
                     )
-                    for p_col in PROBABILISTIC_METRICS_COLS:
+                    for p_col in backfill_prob_cols:
                         live_col = f"{p_col}_live"
                         if live_col in merged_eval.columns:
                             merged_eval[p_col] = merged_eval[p_col].fillna(merged_eval[live_col])
@@ -627,6 +628,10 @@ def render_expert_dashboard(
                     eval_df = metrics_df.sort_values(["date", "horizon_h"]).reset_index(drop=True)
                 else:
                     eval_df = live_eval_from_hist
+                # Defensively mask h <= 1 Open-Meteo AQ on pre-fix CSV rows (CAMS analysis-time leakage)
+                if not eval_df.empty and {"horizon_h", "mae_openmeteo", "rmse_openmeteo"}.issubset(eval_df.columns):
+                    eval_df = eval_df.copy()
+                    eval_df.loc[eval_df["horizon_h"] <= 1, ["mae_openmeteo", "rmse_openmeteo"]] = np.nan
 
                 st.markdown("### 📡 Live Forecast Evaluation")
                 if eval_df.empty:
@@ -765,6 +770,11 @@ def render_expert_dashboard(
                         _style_plotly_fig(fig_rmse_h, pal)
                         st.plotly_chart(fig_rmse_h, width="stretch", theme=None)
 
+                    st.caption(
+                        "ℹ️ หมายเหตุ: ไม่แสดงแท่ง Open-Meteo AQ ที่ `1h` เนื่องจากค่า CAMS ณ ชั่วโมงปัจจุบันเป็นค่า analysis "
+                        "(ไม่ใช่การพยากรณ์ล่วงหน้าจริง) และไม่แสดงที่ `120h–168h` เนื่องจากเกินขอบเขตพยากรณ์ของ Open-Meteo AQ API"
+                    )
+
                     # Daily MAE trend chart
                     avail_horizons = sorted(eval_df["horizon_h"].unique().tolist())
                     default_idx = avail_horizons.index(focus_h) if focus_h in avail_horizons else 0
@@ -857,10 +867,18 @@ def render_expert_dashboard(
                     prob_kpi_src = prob_focus_df if not prob_focus_df.empty else prob_all_df
                     if not prob_kpi_src.empty:
                         scope_label = f"{focus_h}h" if not prob_focus_df.empty else "ทุก Horizon"
-                        live_picp90 = _weighted_mean(prob_kpi_src, "picp_90")
-                        live_picp50 = _weighted_mean(prob_kpi_src, "picp_50")
-                        live_mpiw90 = _weighted_mean(prob_kpi_src, "mpiw_90")
-                        live_wink90 = _weighted_mean(prob_kpi_src, "winkler_90")
+                        prob_kpi_src = prob_kpi_src.copy()
+                        if "n_samples_prob" in prob_kpi_src.columns:
+                            prob_kpi_src["_prob_weight"] = prob_kpi_src["n_samples_prob"].where(
+                                prob_kpi_src["n_samples_prob"].notna() & (prob_kpi_src["n_samples_prob"] > 0),
+                                prob_kpi_src["n_samples"],
+                            )
+                        else:
+                            prob_kpi_src["_prob_weight"] = prob_kpi_src["n_samples"]
+                        live_picp90 = _weighted_mean(prob_kpi_src, "picp_90", w_col="_prob_weight")
+                        live_picp50 = _weighted_mean(prob_kpi_src, "picp_50", w_col="_prob_weight")
+                        live_mpiw90 = _weighted_mean(prob_kpi_src, "mpiw_90", w_col="_prob_weight")
+                        live_wink90 = _weighted_mean(prob_kpi_src, "winkler_90", w_col="_prob_weight")
 
                         pm1, pm2, pm3, pm4 = st.columns(4)
                         if live_picp90 is not None:
