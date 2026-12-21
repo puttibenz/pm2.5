@@ -360,6 +360,91 @@ def test_delayed_feedback_aci_h7_24_single_daily_step_across_midnight() -> None:
     assert aci_catchup.get_state("Nan", "h7_24")["n_updates"] == 2
 
 
+def test_delayed_feedback_aci_h1_6_single_daily_step_and_jitter_resilience() -> None:
+    """Daily run maturing h=1 (D-1 06:00) + h=6 (D-1 11:00) must take 1 ACI step even under cron jitter."""
+    df_h1_6 = pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Mai",
+                "horizon_h": 1,
+                "target_datetime": "2025-03-10 06:00:00",  # age 24h at 06:00, 25.5h at 07:30
+                "PM25": 42.0,
+                "pm25_p50": 35.0,
+                "ci90_lower": 25.0,
+                "ci90_upper": 45.0,
+            },
+            {
+                "Province": "Chiang Mai",
+                "horizon_h": 6,
+                "target_datetime": "2025-03-10 11:00:00",  # age 19h at 06:00, 20.5h at 07:30
+                "PM25": 58.0,
+                "pm25_p50": 40.0,
+                "ci90_lower": 28.0,
+                "ci90_upper": 52.0,
+            },
+        ]
+    )
+
+    # 1. Standard 06:00 cutoff (h=1 is exactly 24h old)
+    aci_std = DelayedFeedbackACI.from_calibration()
+    assert aci_std.update_from_matured_df(df_h1_6, now_dt=pd.Timestamp("2025-03-11 06:00:00")) == 1
+    cm_h1_6 = aci_std.get_state("Chiang Mai", "h1_6")
+    assert cm_h1_6["n_updates"] == 1
+    assert cm_h1_6["last_matured_target_datetime"] == "2025-03-10T11:00:00"
+
+    # 2. Cron jitter 07:30 cutoff (h=1 is 25.5h old, h=6 is 20.5h old)
+    aci_jitter = DelayedFeedbackACI.from_calibration()
+    assert aci_jitter.update_from_matured_df(df_h1_6, now_dt=pd.Timestamp("2025-03-11 07:30:00")) == 1
+    assert aci_jitter.get_state("Chiang Mai", "h1_6")["n_updates"] == 1
+
+    # 3. Idempotency: re-running same matured rows produces 0 updates
+    assert aci_jitter.update_from_matured_df(df_h1_6, now_dt=pd.Timestamp("2025-03-11 08:00:00")) == 0
+    assert aci_jitter.get_state("Chiang Mai", "h1_6")["n_updates"] == 1
+
+    # 4. h73_168 sharing target_datetime (h=120 from D-5 + h=168 from D-7) -> 1 step
+    aci_long = DelayedFeedbackACI.from_calibration()
+    df_h73_168 = pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Rai",
+                "horizon_h": 120,
+                "target_datetime": "2025-03-11 05:00:00",
+                "PM25": 48.0,
+                "pm25_p50": 40.0,
+                "ci90_lower": 25.0,
+                "ci90_upper": 55.0,
+            },
+            {
+                "Province": "Chiang Rai",
+                "horizon_h": 168,
+                "target_datetime": "2025-03-11 05:00:00",
+                "PM25": 48.0,
+                "pm25_p50": 39.0,
+                "ci90_lower": 24.0,
+                "ci90_upper": 54.0,
+            },
+        ]
+    )
+    assert aci_long.update_from_matured_df(df_h73_168, now_dt=pd.Timestamp("2025-03-11 06:00:00")) == 1
+    assert aci_long.get_state("Chiang Rai", "h73_168")["n_updates"] == 1
+
+    # 5. Multi-day catch-up for h1_6 (2 consecutive days) -> 2 sequential steps
+    aci_catchup = DelayedFeedbackACI.from_calibration()
+    df_two_days_h1_6 = pd.concat(
+        [
+            df_h1_6.assign(
+                target_datetime=["2025-03-09 06:00:00", "2025-03-09 11:00:00"],
+            ),
+            df_h1_6,
+        ],
+        ignore_index=True,
+    )
+    assert aci_catchup.update_from_matured_df(
+        df_two_days_h1_6, now_dt=pd.Timestamp("2025-03-11 06:00:00")
+    ) == 2
+    assert aci_catchup.get_state("Chiang Mai", "h1_6")["n_updates"] == 2
+
+
 def test_delayed_feedback_aci_corrupt_json_out_of_range_horizon_and_nan_exceedance(
     tmp_path: Path,
 ) -> None:

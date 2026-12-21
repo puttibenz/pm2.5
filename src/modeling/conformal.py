@@ -728,11 +728,13 @@ class DelayedFeedbackACI:
                 continue
 
             sub = sub.sort_values("target_datetime").copy()
-            # Group matured rows into 24-hour evaluation cycles anchored to now_ts so each daily
-            # run performs exactly 1 ACI step per (province, bucket) even when h=12 (Day D 17:00)
-            # and h=24 (Day D+1 05:00) straddle midnight, while multi-day catch-ups remain sequential.
-            age_hours = (now_ts - sub["target_datetime"]).dt.total_seconds() / 3600.0
-            sub["_eval_cycle"] = -(np.floor(np.maximum(age_hours, 0.0) / 24.0).astype(int))
+            # Anchor 24-hour evaluation cycles to the latest matured target_datetime in this bucket so
+            # each daily run performs strictly 1 ACI step across all buckets (including h1_6 under cron
+            # jitter where h=1 can be >=24h old, h7_24 straddling midnight, and h73_168 sharing target
+            # timestamps), while multi-day catch-ups remain sequential in chronological order.
+            anchor_ts = sub["target_datetime"].max()
+            gap_hours = (anchor_ts - sub["target_datetime"]).dt.total_seconds() / 3600.0
+            sub["_eval_cycle"] = -(np.floor(np.maximum(gap_hours, 0.0) / 24.0).astype(int))
 
             gamma_b = float(gamma_map.get(str(b_name), DEFAULT_GAMMA_BY_BUCKET.get(str(b_name), 0.01)))
             a_lo = float(st_entry["alpha_lo"])
