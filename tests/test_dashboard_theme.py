@@ -1020,3 +1020,51 @@ def test_format_model_caption_with_load_quantiles_false_and_plotly_theme_none_as
             f"st.plotly_chart in {fname}:{call.lineno} must pass theme=None"
         )
 
+
+def test_plot_7day_forecast_caps_horizon_at_168h() -> None:
+    """plot_7day_forecast must plot at most 168 forecast hours (+1 anchor) even on legacy 186h CSVs."""
+    now_th = pd.Timestamp("2026-03-15 06:00:00")
+    hist_dts = pd.date_range(end=now_th - pd.Timedelta(hours=1), periods=200, freq="h")
+    fore_dts = pd.date_range(start=now_th, periods=186, freq="h")
+
+    rows = []
+    for dt in hist_dts:
+        rows.append(
+            {
+                "Datetime": dt,
+                "Province": "Chiang Mai",
+                "PM25": 25.0,
+                "predicted": 25.0,
+                "is_predicted": False,
+                "pm25_p50": np.nan,
+                "ci50_lower": np.nan,
+                "ci50_upper": np.nan,
+                "ci90_lower": np.nan,
+                "ci90_upper": np.nan,
+            }
+        )
+    for i, dt in enumerate(fore_dts):
+        p50 = 30.0 + (i % 10)
+        rows.append(
+            {
+                "Datetime": dt,
+                "Province": "Chiang Mai",
+                "PM25": np.nan,
+                "predicted": p50,
+                "is_predicted": True,
+                "pm25_p50": p50,
+                "ci50_lower": p50 - 5.0,
+                "ci50_upper": p50 + 5.0,
+                "ci90_lower": p50 - 10.0,
+                "ci90_upper": p50 + 10.0,
+            }
+        )
+    df_prov = pd.DataFrame(rows)
+    fig = components.plot_7day_forecast(df_prov, "Chiang Mai", now=now_th, dark_mode=False)
+
+    # Median centerline trace has 1 anchor + 168 forecast hours = 169 points (not 187)
+    p50_traces = [tr for tr in fig.data if getattr(tr, "mode", None) == "lines" and tr.name and ("P50" in tr.name or "ค่าคาดการณ์" in tr.name)]
+    assert len(p50_traces) == 1
+    assert len(p50_traces[0].x) == 169
+    assert pd.Timestamp(p50_traces[0].x[-1]) == fore_dts[167]
+

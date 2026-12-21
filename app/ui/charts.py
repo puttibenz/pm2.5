@@ -51,19 +51,21 @@ def plot_7day_forecast(
     if now is None:
         now = pd.Timestamp.now(tz=TIMEZONE).tz_localize(None).floor("h")
 
-    d = prov_data.sort_values("Datetime").tail(14 * 24).copy()
-    if "is_predicted" in d.columns:
-        if pd.api.types.is_bool_dtype(d["is_predicted"]):
-            is_pred_mask = d["is_predicted"].fillna(False)
+    d_all = prov_data.sort_values("Datetime").copy()
+    if "is_predicted" in d_all.columns:
+        if pd.api.types.is_bool_dtype(d_all["is_predicted"]):
+            is_pred_mask = d_all["is_predicted"].fillna(False)
         else:
-            is_pred_mask = d["is_predicted"].astype(str).str.strip().str.lower().isin({"true", "1", "1.0"})
-    elif "PM25" in d.columns:
-        is_pred_mask = pd.to_numeric(d["PM25"], errors="coerce").isna()
+            is_pred_mask = d_all["is_predicted"].astype(str).str.strip().str.lower().isin({"true", "1", "1.0"})
+    elif "PM25" in d_all.columns:
+        is_pred_mask = pd.to_numeric(d_all["PM25"], errors="coerce").isna()
     else:
-        is_pred_mask = pd.Series(True, index=d.index)
+        is_pred_mask = pd.Series(True, index=d_all.index)
 
-    hist = d[~is_pred_mask].copy()
-    fore_only = d[is_pred_mask].copy()
+    # Align plotted window strictly to 7d actual + 7d (168h) forecast matching KPIs/tables
+    hist = d_all[~is_pred_mask].tail(7 * 24).copy()
+    fore_only = d_all[is_pred_mask].head(7 * 24).copy()
+    d = pd.concat([hist, fore_only], ignore_index=True)
 
     prob_cols = ["pm25_p50", "ci50_lower", "ci50_upper", "ci90_lower", "ci90_upper"]
     has_prob = False

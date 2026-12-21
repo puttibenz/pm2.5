@@ -900,3 +900,28 @@ def test_train_xgboost_save_promoted_artifacts_ubj_preserves_v3_manifest(tmp_pat
     total_bytes = sum(p.stat().st_size for p in art_dir.rglob("*") if p.is_file())
     assert manifest["artifact_size_bytes"] == total_bytes
 
+
+def test_direct_predict_caps_horizon_at_168h_when_buffer_exceeds_7d() -> None:
+    """Even with 192h of future weather buffer rows, run_direct_predict outputs strictly 168h."""
+    bundle = load_model_bundle(REPO_ROOT / "artifacts")
+    feature_list = bundle["feature_list"]
+
+    now_th = pd.Timestamp("2026-03-15 06:00:00")
+    dates = pd.date_range("2026-03-08 06:00:00", periods=168 + 192, freq="h")
+    df_synth = _make_weather_rows(PROVINCES, dates, include_pm25=True, pm25_cutoff=now_th)
+    df_synth.loc[df_synth["Datetime"] >= now_th, "PM25"] = np.nan
+    df_synth["hotspot_count"] = 2.0
+    df_synth["frp_sum"] = 20.0
+    df_synth["frp_mean"] = 10.0
+
+    results, df_final = run_direct_predict(df_synth, bundle, feature_list)
+    assert len(results) == len(PROVINCES) * 168
+    origin_dt = now_th - pd.Timedelta(hours=1)
+    max_h = (pd.to_datetime(results["Datetime"]) - origin_dt).dt.total_seconds().max() / 3600.0
+    assert max_h == pytest.approx(168.0)
+
+    # Zero trailing unpredicted NaN rows in df_final
+    assert df_final["is_predicted"].sum() == len(PROVINCES) * 168
+    assert df_final["PM25"].notna().all()
+    assert df_final["Datetime"].max() == origin_dt + pd.Timedelta(hours=168)
+

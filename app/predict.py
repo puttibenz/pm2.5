@@ -474,6 +474,32 @@ def run_direct_predict(
             continue
 
         last_actual_idx = int(actual_indices.max())
+        raw_future_indices = np.arange(last_actual_idx + 1, len(p), dtype=int)
+        if len(raw_future_indices) == 0:
+            df_final_list.append(p)
+            continue
+
+        # Cap direct forecasts strictly to max_horizon_h (168h) so 8-day weather buffer rows
+        # never extrapolate beyond the h73_168 training boundary or leave trailing NaN rows.
+        max_horizon_h = max(int(h_hi) for _, _, h_hi in horizon_buckets)
+        origin_dt = pd.Timestamp(p.at[last_actual_idx, "Datetime"])
+        raw_dt_horizons = np.round(
+            (pd.to_datetime(p.loc[raw_future_indices, "Datetime"]) - origin_dt)
+            .dt.total_seconds()
+            .to_numpy(dtype=float)
+            / 3600.0
+        ).astype(int)
+        raw_pos_horizons = raw_future_indices - last_actual_idx
+        if (raw_dt_horizons >= 1).all():
+            keep_fut_mask = (raw_dt_horizons >= 1) & (raw_dt_horizons <= max_horizon_h)
+        else:
+            keep_fut_mask = raw_pos_horizons <= max_horizon_h
+        kept_future_indices = raw_future_indices[keep_fut_mask]
+        if len(kept_future_indices) < len(raw_future_indices):
+            keep_all_indices = np.concatenate(
+                [np.arange(0, last_actual_idx + 1, dtype=int), kept_future_indices]
+            )
+            p = p.iloc[keep_all_indices].reset_index(drop=True)
         future_indices = np.arange(last_actual_idx + 1, len(p), dtype=int)
         if len(future_indices) == 0:
             df_final_list.append(p)
@@ -487,7 +513,6 @@ def run_direct_predict(
             feature_list=cols,
         )
 
-        origin_dt = pd.Timestamp(p.at[last_actual_idx, "Datetime"])
         dt_horizons = np.round(
             (pd.to_datetime(p.loc[future_indices, "Datetime"]) - origin_dt)
             .dt.total_seconds()
