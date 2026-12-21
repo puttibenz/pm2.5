@@ -140,6 +140,70 @@ def test_aggregate_firms_daily_matching_outside_and_empty() -> None:
     assert (outside_daily[["hotspot_count", "frp_sum", "frp_mean"]] == 0.0).all().all()
 
 
+def test_aggregate_firms_daily_drops_incomplete_today_zeros_before_1500() -> None:
+    morning_now = pd.Timestamp("2026-03-15 06:23:00")
+    afternoon_now = pd.Timestamp("2026-03-15 15:30:00")
+
+    # (a) Empty raw FIRMS before 15:00 ICT -> empty result (no premature today=0.0 row)
+    empty_morning = aggregate_firms_daily(
+        pd.DataFrame(), now_th=morning_now, drop_incomplete_today_zeros=True
+    )
+    assert empty_morning.empty
+    assert list(empty_morning.columns) == ["date", "Province", "hotspot_count", "frp_sum", "frp_mean"]
+
+    # (b) Outside-province point on today before 15:00 ICT -> drops today, keeps earlier day
+    outside_today = pd.DataFrame(
+        [
+            {
+                "acq_date": "2026-03-14",
+                "latitude": PROVINCE_COORDS["Chiang Mai"]["lat"],
+                "longitude": PROVINCE_COORDS["Chiang Mai"]["lon"],
+                "frp": 12.0,
+            },
+            {
+                "acq_date": "2026-03-15",
+                "latitude": 13.7563,  # Bangkok (outside 8 provinces)
+                "longitude": 100.5018,
+                "frp": 88.0,
+            },
+        ]
+    )
+    dropped = aggregate_firms_daily(
+        outside_today, now_th=morning_now, drop_incomplete_today_zeros=True
+    )
+    assert set(dropped["date"]) == {pd.Timestamp("2026-03-14")}
+
+    # (c) Same outside-only today input at 15:30 ICT -> keeps today=0.0 rows
+    kept_afternoon = aggregate_firms_daily(
+        outside_today, now_th=afternoon_now, drop_incomplete_today_zeros=True
+    )
+    assert set(kept_afternoon["date"]) == {
+        pd.Timestamp("2026-03-14"),
+        pd.Timestamp("2026-03-15"),
+    }
+    assert (
+        kept_afternoon.loc[kept_afternoon["date"] == pd.Timestamp("2026-03-15"), "hotspot_count"] == 0.0
+    ).all()
+
+    # (d) Real inside-province hotspot on today before 15:00 ICT -> retains today rows
+    inside_today = pd.DataFrame(
+        [
+            {
+                "acq_date": "2026-03-15",
+                "latitude": PROVINCE_COORDS["Chiang Mai"]["lat"],
+                "longitude": PROVINCE_COORDS["Chiang Mai"]["lon"],
+                "frp": 15.0,
+            }
+        ]
+    )
+    kept_real = aggregate_firms_daily(
+        inside_today, now_th=morning_now, drop_incomplete_today_zeros=True
+    )
+    assert set(kept_real["date"]) == {pd.Timestamp("2026-03-15")}
+    cm_row = kept_real[kept_real["Province"] == "Chiang Mai"].iloc[0]
+    assert cm_row["hotspot_count"] == pytest.approx(1.0)
+
+
 def _create_valid_sanity_bundle(
     base_dir: Path,
     *,

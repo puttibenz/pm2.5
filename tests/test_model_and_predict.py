@@ -730,7 +730,7 @@ def test_causal_e2e_evaluate_then_predict_then_sanity_check(
 
 
 def test_load_data_hotspot_proxy_3day_causal_future_only(tmp_path: Path) -> None:
-    """Hotspot proxy uses exact 3-day trailing window <= now_th and fills future rows ONLY."""
+    """Hotspot proxy uses exact 4-calendar-day trailing window [latest-3d, latest] <= now_th and fills future rows ONLY."""
     raw_dir = tmp_path / "raw"
     proc_dir = tmp_path / "processed"
     raw_dir.mkdir(parents=True)
@@ -743,10 +743,9 @@ def test_load_data_hotspot_proxy_3day_causal_future_only(tmp_path: Path) -> None
     meteo_df.to_csv(raw_dir / "openmeteo_all_provinces.csv", index=False)
 
     # Provide FIRMS for Chiang Mai:
-    # - Mar 10: 100 (outside 3-day window)
+    # - Mar 10: 100 (outside 4-calendar-day window)
     # - Mar 11: MISSING (historical gap -> must stay 0.0, NOT be backfilled with proxy!)
-    # - Mar 12: 50  (outside exact 3-day window Mar 13, 14, 15!)
-    # - Mar 13: 3, Mar 14: 6, Mar 15: 9 -> exact 3-day trailing mean = (3+6+9)/3 = 6.0
+    # - Mar 12: 50, Mar 13: 3, Mar 14: 6, Mar 15: 9 -> exact 4-day trailing mean = (50+3+6+9)/4 = 17.0
     # - Mar 16: 9999 (future date > now_th -> MUST be ignored for causality!)
     firms_rows = []
     cm_counts = {
@@ -776,10 +775,68 @@ def test_load_data_hotspot_proxy_3day_causal_future_only(tmp_path: Path) -> None
     mar11_vals = cm.loc[cm["Datetime"].dt.normalize() == pd.Timestamp("2026-03-11"), "hotspot_count"]
     assert (mar11_vals == 0.0).all()
 
-    # Future rows on Mar 16 & Mar 17 must get exact 3-day proxy = 6.0 (ignoring Mar 12=50 & Mar 16=9999)
+    # Future rows on Mar 16 & Mar 17 must get exact 4-day proxy = 17.0 (ignoring Mar 10=100 & Mar 16=9999)
     fut_vals = cm.loc[cm["Datetime"] >= pd.Timestamp("2026-03-16 00:00:00"), "hotspot_count"]
     assert not fut_vals.empty
-    assert np.allclose(fut_vals.to_numpy(dtype=float), 6.0)
+    assert np.allclose(fut_vals.to_numpy(dtype=float), 17.0)
+
+
+def test_load_data_ignores_premature_today_zero_firms_before_1500(tmp_path: Path) -> None:
+    """All-zero today FIRMS row before 15:00 ICT must fall back to trailing 4-day proxy; after 15:00 ICT it is kept."""
+    raw_dir = tmp_path / "raw"
+    proc_dir = tmp_path / "processed"
+    raw_dir.mkdir(parents=True)
+    proc_dir.mkdir(parents=True)
+
+    dates = pd.date_range("2026-03-10 00:00:00", "2026-03-17 23:00:00", freq="h")
+    firms_rows = []
+    cm_counts = {
+        "2026-03-11": 10.0,
+        "2026-03-12": 20.0,
+        "2026-03-13": 30.0,
+        "2026-03-14": 40.0,
+        "2026-03-15": 0.0,  # premature zero across all provinces
+    }
+    for d_str, cnt in cm_counts.items():
+        for prov in PROVINCES:
+            firms_rows.append(
+                {
+                    "date": d_str,
+                    "Province": prov,
+                    "hotspot_count": cnt if prov == "Chiang Mai" else 0.0,
+                    "frp_sum": cnt * 10.0 if prov == "Chiang Mai" else 0.0,
+                    "frp_mean": 10.0 if (prov == "Chiang Mai" and cnt > 0) else 0.0,
+                }
+            )
+    pd.DataFrame(firms_rows).to_csv(proc_dir / "firms_daily_by_province.csv", index=False)
+
+    # 1. Morning run (06:00 ICT < 15:00): ignores Mar 15=0.0 -> proxy = mean(10,20,30,40) = 25.0
+    now_morning = pd.Timestamp("2026-03-15 06:00:00")
+    meteo_m = _make_weather_rows(PROVINCES, dates, include_pm25=True, pm25_cutoff=now_morning)
+    meteo_m.to_csv(raw_dir / "openmeteo_all_provinces.csv", index=False)
+    loaded_m = load_data(data_dir=tmp_path, now_th=now_morning)
+    cm_m = loaded_m[loaded_m["Province"] == "Chiang Mai"]
+    today_fut_m = cm_m.loc[
+        (cm_m["Datetime"] >= now_morning) & (cm_m["Datetime"].dt.normalize() == pd.Timestamp("2026-03-15")),
+        "hotspot_count",
+    ]
+    next_days_m = cm_m.loc[cm_m["Datetime"] >= pd.Timestamp("2026-03-16 00:00:00"), "hotspot_count"]
+    assert np.allclose(today_fut_m.to_numpy(dtype=float), 25.0)
+    assert np.allclose(next_days_m.to_numpy(dtype=float), 25.0)
+
+    # 2. Afternoon run (16:00 ICT >= 15:00): keeps Mar 15=0.0 -> future proxy = mean(20,30,40,0) = 22.5
+    now_afternoon = pd.Timestamp("2026-03-15 16:00:00")
+    meteo_a = _make_weather_rows(PROVINCES, dates, include_pm25=True, pm25_cutoff=now_afternoon)
+    meteo_a.to_csv(raw_dir / "openmeteo_all_provinces.csv", index=False)
+    loaded_a = load_data(data_dir=tmp_path, now_th=now_afternoon)
+    cm_a = loaded_a[loaded_a["Province"] == "Chiang Mai"]
+    today_fut_a = cm_a.loc[
+        (cm_a["Datetime"] >= now_afternoon) & (cm_a["Datetime"].dt.normalize() == pd.Timestamp("2026-03-15")),
+        "hotspot_count",
+    ]
+    next_days_a = cm_a.loc[cm_a["Datetime"] >= pd.Timestamp("2026-03-16 00:00:00"), "hotspot_count"]
+    assert np.allclose(today_fut_a.to_numpy(dtype=float), 0.0)
+    assert np.allclose(next_days_a.to_numpy(dtype=float), 22.5)
 
 
 def test_load_model_bundle_skip_quantiles() -> None:

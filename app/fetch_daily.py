@@ -437,11 +437,56 @@ def fetch_firms_with_fallback(
             }
 
 
-def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
+def _drop_incomplete_today_zeros(
+    hotspot_daily: pd.DataFrame,
+    ref_now: pd.Timestamp,
+) -> pd.DataFrame:
+    """Drop an all-zero today row before 15:00 ICT (prior to VIIRS afternoon overpass)."""
+    if hotspot_daily.empty or ref_now.hour >= 15:
+        return hotspot_daily
+    today_date = ref_now.normalize()
+    today_mask = hotspot_daily["date"] == today_date
+    if today_mask.any():
+        today_counts = pd.to_numeric(
+            hotspot_daily.loc[today_mask, "hotspot_count"], errors="coerce"
+        ).fillna(0.0)
+        if (today_counts <= 0.0).all():
+            print(
+                f"  Skipping incomplete all-zero FIRMS row for {today_date.date()} "
+                f"before 15:00 ICT (ref_now={ref_now.strftime('%H:%M')})"
+            )
+            return hotspot_daily.loc[~today_mask].reset_index(drop=True)
+    return hotspot_daily
+
+
+def _resolve_ref_now_th(now_th: pd.Timestamp | datetime | None) -> pd.Timestamp:
+    if now_th is None:
+        return pd.Timestamp.now(tz=TIMEZONE).tz_localize(None)
+    ts = pd.Timestamp(now_th)
+    if ts.tzinfo is not None:
+        ts = ts.tz_convert(TIMEZONE).tz_localize(None)
+    return ts
+
+
+def aggregate_firms_daily(
+    df: pd.DataFrame,
+    *,
+    now_th: pd.Timestamp | datetime | None = None,
+    drop_incomplete_today_zeros: bool = False,
+) -> pd.DataFrame:
     """
     Spatial join lat/lon → จังหวัด แล้ว aggregate เป็น daily × Province
     คืนค่า DataFrame ที่มีคอลัมน์: date, Province, hotspot_count, frp_sum, frp_mean
     """
+    empty_cols = ["date", "Province", "hotspot_count", "frp_sum", "frp_mean"]
+    ref_now = _resolve_ref_now_th(now_th)
+    if drop_incomplete_today_zeros and ref_now.hour < 15 and df.empty:
+        print(
+            f"  Skipping incomplete all-zero FIRMS row for {ref_now.date()} "
+            f"before 15:00 ICT (empty raw FIRMS)"
+        )
+        return pd.DataFrame(columns=empty_cols)
+
     # โหลด GeoJSON ภาคเหนือ 8 จังหวัด (filtered & EPSG:4326)
     north = gpd.read_file(GEO_PATH)
     if north.crs is None or north.crs.to_string() != "EPSG:4326":
@@ -460,9 +505,7 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
             freq="D",
         )
     else:
-        all_dates = pd.DatetimeIndex(
-            [pd.Timestamp.now(tz=TIMEZONE).tz_localize(None).normalize()]
-        )
+        all_dates = pd.DatetimeIndex([ref_now.normalize()])
 
     full_grid = pd.MultiIndex.from_product(
         [all_dates, TARGET_PROVINCES],
@@ -474,6 +517,8 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
         print("  Points matched to province: 0")
         hotspot_daily = full_grid.copy()
         hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        if drop_incomplete_today_zeros:
+            hotspot_daily = _drop_incomplete_today_zeros(hotspot_daily, ref_now)
         print(f"  FIRMS daily shape: {hotspot_daily.shape}")
         return hotspot_daily
 
@@ -483,6 +528,8 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
         print("  Points matched to province: 0")
         hotspot_daily = full_grid.copy()
         hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        if drop_incomplete_today_zeros:
+            hotspot_daily = _drop_incomplete_today_zeros(hotspot_daily, ref_now)
         print(f"  FIRMS daily shape: {hotspot_daily.shape}")
         return hotspot_daily
 
@@ -509,6 +556,8 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
     if joined.empty:
         hotspot_daily = full_grid.copy()
         hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        if drop_incomplete_today_zeros:
+            hotspot_daily = _drop_incomplete_today_zeros(hotspot_daily, ref_now)
         print(f"  FIRMS daily shape: {hotspot_daily.shape}")
         return hotspot_daily
 
@@ -518,6 +567,8 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
     if joined.empty:
         hotspot_daily = full_grid.copy()
         hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = 0.0
+        if drop_incomplete_today_zeros:
+            hotspot_daily = _drop_incomplete_today_zeros(hotspot_daily, ref_now)
         print(f"  FIRMS daily shape: {hotspot_daily.shape}")
         return hotspot_daily
 
@@ -537,6 +588,8 @@ def aggregate_firms_daily(df: pd.DataFrame) -> pd.DataFrame:
     hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]] = (
         hotspot_daily[["hotspot_count", "frp_sum", "frp_mean"]].fillna(0.0)
     )
+    if drop_incomplete_today_zeros:
+        hotspot_daily = _drop_incomplete_today_zeros(hotspot_daily, ref_now)
 
     print(f"  FIRMS daily shape: {hotspot_daily.shape}")
     return hotspot_daily
@@ -635,13 +688,20 @@ if __name__ == "__main__":
         print(f"  Saved -> firms_recent_hotspots.csv  ({len(firms_raw):,} rows)")
 
         # aggregate สำหรับ predict.py ใช้ต่อ
-        firms_df = aggregate_firms_daily(firms_raw)
-        append_to_master(
-            firms_df,
-            PROCESSED_DATA_DIR / "firms_daily_by_province.csv",
-            date_col="date",
-            key_cols=["date", "Province"],
+        firms_df = aggregate_firms_daily(
+            firms_raw,
+            now_th=datetime.now(BANGKOK_TZ),
+            drop_incomplete_today_zeros=True,
         )
+        if not firms_df.empty:
+            append_to_master(
+                firms_df,
+                PROCESSED_DATA_DIR / "firms_daily_by_province.csv",
+                date_col="date",
+                key_cols=["date", "Province"],
+            )
+        else:
+            print("  Skipping firms_daily_by_province.csv update (no complete daily rows).")
     else:
         print(f"  WARNING: FIRMS fetch ล้มเหลว ({firms_status['error']})")
         print("  ข้ามขั้นตอน FIRMS — เขียนไฟล์ hotspot ว่างแทนเพื่อไม่ให้ข้อมูลเก่าค้าง")

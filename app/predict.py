@@ -253,16 +253,32 @@ def load_data(
             .sort_values(["date", "Province"])
             .reset_index(drop=True)
         )
+        # Double-layer Day-D guard: before 15:00 ICT (VIIRS afternoon overpass ~13:30 + latency),
+        # ignore an incomplete all-zero row for today so today's remaining hours and the 4-day proxy
+        # inherit recent observed burning activity instead of being diluted by premature 0.0.
+        if not hotspot.empty and now_th.hour < 15:
+            today_date = now_th.normalize()
+            today_mask = hotspot["date"] == today_date
+            if today_mask.any():
+                today_counts = pd.to_numeric(
+                    hotspot.loc[today_mask, "hotspot_count"], errors="coerce"
+                ).fillna(0.0)
+                if (today_counts <= 0.0).all():
+                    print(
+                        f"  INFO: Ignoring incomplete all-zero FIRMS row for {today_date.date()} "
+                        f"(now_th={now_th.strftime('%H:%M')} < 15:00 ICT); using trailing 4-day proxy."
+                    )
+                    hotspot = hotspot[~today_mask].copy()
     else:
         hotspot = pd.DataFrame(
             columns=["date", "Province", "hotspot_count", "frp_sum", "frp_mean"]
         )
 
-    # สำหรับ Forecast อนาคต: ใช้ค่าเฉลี่ย 3 วันล่าสุดจริง (latest-2, latest-1, latest)
+    # สำหรับ Forecast อนาคต: ใช้ค่าเฉลี่ย 4 วันปฏิทินล่าสุด [latest-3d, latest] ตรงกับ rolling(4) ใน build_features.py
     if not hotspot.empty:
         latest_hs_date = hotspot["date"].max()
         recent_hotspot = hotspot[
-            hotspot["date"] > latest_hs_date - pd.Timedelta(days=3)
+            hotspot["date"] >= latest_hs_date - pd.Timedelta(days=3)
         ]
         hotspot_proxy = (
             recent_hotspot.groupby("Province")[["hotspot_count", "frp_sum", "frp_mean"]]
