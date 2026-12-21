@@ -109,6 +109,33 @@ def load_firms_data() -> pd.DataFrame:
     return _load_firms_data_cached(str(path), _file_mtime_key(path))
 
 
+def resolve_firms_available_days(
+    firms: pd.DataFrame,
+) -> tuple[int, pd.Timestamp | None, pd.Timestamp | None]:
+    """Return (available_calendar_days, min_acq_date, max_acq_date) for loaded FIRMS hotspots."""
+    if firms is None or firms.empty or "acq_date" not in firms.columns:
+        return 1, None, None
+    valid = pd.to_datetime(firms["acq_date"], errors="coerce").dropna().dt.normalize()
+    if valid.empty:
+        return 1, None, None
+    min_dt = pd.Timestamp(valid.min())
+    max_dt = pd.Timestamp(valid.max())
+    avail_days = max(1, int((max_dt - min_dt).days) + 1)
+    return avail_days, min_dt, max_dt
+
+
+def filter_firms_by_days(firms: pd.DataFrame, days_back: int) -> pd.DataFrame:
+    """Filter FIRMS hotspots to exact latest `days_back` calendar days (no +1 off-by-one)."""
+    if firms is None or firms.empty or "acq_date" not in firms.columns:
+        return firms
+    acq_dt = pd.to_datetime(firms["acq_date"], errors="coerce").dt.normalize()
+    if acq_dt.isna().all():
+        return firms
+    max_dt = acq_dt.max()
+    cutoff = max_dt - pd.Timedelta(days=max(int(days_back) - 1, 0))
+    return firms.loc[acq_dt >= cutoff]
+
+
 @st.cache_data(show_spinner="🧠 กำลังโหลด SHAP values...", ttl=3600)
 def _load_shap_data_cached(path_str: str, mtime: float) -> pd.DataFrame | None:
     _ = mtime

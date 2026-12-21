@@ -38,12 +38,14 @@ try:
         _resolve_shap_explain_context,
         _weighted_mean,
         _weighted_rmse,
+        filter_firms_by_days,
         load_aci_state,
         load_backtest_metrics,
         load_model_metrics,
         load_predictions_history,
         load_probabilistic_backtest_metrics,
         load_shap_data,
+        resolve_firms_available_days,
     )
     from app.ui.theme import (
         HOURLY_AQI_DISCLAIMER_TH,
@@ -85,12 +87,14 @@ except ImportError:  # pragma: no cover
         _resolve_shap_explain_context,
         _weighted_mean,
         _weighted_rmse,
+        filter_firms_by_days,
         load_aci_state,
         load_backtest_metrics,
         load_model_metrics,
         load_predictions_history,
         load_probabilistic_backtest_metrics,
         load_shap_data,
+        resolve_firms_available_days,
     )
     from ui.theme import (
         HOURLY_AQI_DISCLAIMER_TH,
@@ -495,18 +499,25 @@ def render_expert_dashboard(
 
     with tab3:
         if tab3.open:
+            avail_days, min_firms_dt, max_firms_dt = resolve_firms_available_days(firms)
             col_map, col_ctrl = st.columns([3, 1])
             with col_ctrl:
                 st.subheader("⚙️ ตั้งค่า")
-                days_back = st.slider("ย้อนหลัง (วัน)", 1, 90, 30)
+                if avail_days > 1:
+                    days_back = st.slider("ย้อนหลัง (วัน)", 1, avail_days, avail_days)
+                else:
+                    days_back = 1
+                    st.caption("ข้อมูลจุดความร้อนที่มีในระบบ: 1 วันล่าสุด")
                 top_n = st.slider("Top N จุดสำคัญ", 5, 50, 20)
                 wind_override = st.number_input("ทิศทางลม (องศา)", 0.0, 360.0, float(wind_deg) % 360.0, step=5.0)
+                if min_firms_dt is not None and max_firms_dt is not None:
+                    win_start = max(min_firms_dt, max_firms_dt - pd.Timedelta(days=max(days_back - 1, 0)))
+                    st.caption(
+                        f"ข้อมูลจริง: {win_start.strftime('%d %b')} – {max_firms_dt.strftime('%d %b %Y')} "
+                        f"(รวม {days_back} วัน)"
+                    )
             with col_map:
-                recent_firms_tab = (
-                    firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=days_back)]
-                    if not firms.empty and firms["acq_date"].notna().any()
-                    else firms
-                )
+                recent_firms_tab = filter_firms_by_days(firms, days_back)
                 st.plotly_chart(
                     plot_hotspot_priority_map(recent_firms_tab, province, wind_override, top_n, dark_mode=dark_mode),
                     width="stretch",

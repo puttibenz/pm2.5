@@ -1098,3 +1098,48 @@ def test_expert_kpi3_counts_exact_latest_firms_day(
     assert "FRP รวม <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;\">35</span> MW · 19 Dec" in html
     assert ">65</span> MW" not in html
 
+
+def test_firms_window_helpers_and_hotspot_tabs_dynamic_sliders(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify exact calendar-day FIRMS filtering (no off-by-one) and dynamic sliders on 4d and 1d data."""
+    from app.ui.data_loader import filter_firms_by_days, resolve_firms_available_days
+
+    firms_4d = pd.DataFrame(
+        {
+            "acq_date": pd.to_datetime(["2026-12-16", "2026-12-17", "2026-12-18", "2026-12-19"]),
+            "latitude": [18.80, 18.85, 18.90, 19.00],
+            "longitude": [99.00, 99.05, 99.10, 99.20],
+            "frp": [10.0, 15.0, 20.0, 25.0],
+        }
+    )
+    avail, min_dt, max_dt = resolve_firms_available_days(firms_4d)
+    assert avail == 4
+    assert min_dt == pd.Timestamp("2026-12-16")
+    assert max_dt == pd.Timestamp("2026-12-19")
+    assert len(filter_firms_by_days(firms_4d, 1)) == 1
+    assert len(filter_firms_by_days(firms_4d, 3)) == 3
+    assert len(filter_firms_by_days(firms_4d, 4)) == 4
+
+    firms_1d = firms_4d.tail(1).reset_index(drop=True)
+    assert resolve_firms_available_days(firms_1d)[0] == 1
+    assert resolve_firms_available_days(pd.DataFrame())[0] == 1
+
+    import ui.data_loader as ui_dl
+
+    for sample in (firms_4d, firms_1d):
+        monkeypatch.setattr(ui_dl, "load_firms_data", lambda s=sample: s)
+        at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
+        at.run()
+        at.session_state["simple_active_tab"] = app_main.SIMPLE_TAB_FIRE
+        at.run()
+        assert not at.exception
+        assert not at.error
+
+        expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+        expert_toggles[0].set_value(True).run()
+        at.session_state["expert_active_tab"] = app_main.EXPERT_TAB_MAP
+        at.run()
+        assert not at.exception
+        assert not at.error
+

@@ -15,7 +15,12 @@ try:
         summarize_nearby_hotspots,
     )
     from app.ui.charts import plot_7day_forecast, plot_hotspot_priority_map
-    from app.ui.data_loader import _resolve_shap_explain_context, load_shap_data
+    from app.ui.data_loader import (
+        _resolve_shap_explain_context,
+        filter_firms_by_days,
+        load_shap_data,
+        resolve_firms_available_days,
+    )
     from app.ui.theme import (
         HOURLY_AQI_DISCLAIMER_TH,
         PROVINCE_OPTIONS,
@@ -38,7 +43,12 @@ except ImportError:  # pragma: no cover
         summarize_nearby_hotspots,
     )
     from ui.charts import plot_7day_forecast, plot_hotspot_priority_map
-    from ui.data_loader import _resolve_shap_explain_context, load_shap_data
+    from ui.data_loader import (
+        _resolve_shap_explain_context,
+        filter_firms_by_days,
+        load_shap_data,
+        resolve_firms_available_days,
+    )
     from ui.theme import (
         HOURLY_AQI_DISCLAIMER_TH,
         PROVINCE_OPTIONS,
@@ -110,7 +120,13 @@ def render_simple_dashboard(
             args=("province_selector_main",),
         )
 
-    st.session_state.setdefault("simple_fire_days_back", 7)
+    avail_days, min_firms_dt, max_firms_dt = resolve_firms_available_days(firms)
+    if "simple_fire_days_back" not in st.session_state:
+        st.session_state["simple_fire_days_back"] = avail_days
+    else:
+        st.session_state["simple_fire_days_back"] = int(
+            min(max(int(st.session_state["simple_fire_days_back"]), 1), avail_days)
+        )
     st.session_state.setdefault("simple_fire_top_n", 20)
     if st.session_state.get("_simple_wind_prov") != province or "simple_fire_wind_deg" not in st.session_state:
         st.session_state["_simple_wind_prov"] = province
@@ -300,11 +316,12 @@ def render_simple_dashboard(
             top_n = int(st.session_state["simple_fire_top_n"])
             wind_override = float(st.session_state["simple_fire_wind_deg"]) % 360.0
 
-            recent_firms_tab = (
-                firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=days_back)]
-                if not firms.empty and firms["acq_date"].notna().any()
-                else firms
-            )
+            recent_firms_tab = filter_firms_by_days(firms, days_back)
+            if min_firms_dt is not None and max_firms_dt is not None:
+                win_start = max(min_firms_dt, max_firms_dt - pd.Timedelta(days=max(days_back - 1, 0)))
+                span_txt = f" · {win_start.strftime('%d %b')}–{max_firms_dt.strftime('%d %b')}"
+            else:
+                span_txt = ""
             hotspot_summary = summarize_nearby_hotspots(recent_firms_tab, province, radius_km=100.0)
             wind_label, wind_arrow = wind_deg_to_thai(wind_override)
             nearest_txt = (
@@ -323,7 +340,7 @@ def render_simple_dashboard(
                         {hotspot_summary['nearby_count']:,} <span style="font-size: 14px; font-weight: 600; color: {pal['text_muted']};">จุด</span>
                       </div>
                       <div style="font-size: 12px; color: {pal['text_body']}; margin-top: 4px;">
-                        ทั้งหมดในภูมิภาค {hotspot_summary['total_count']:,} จุด (ย้อนหลัง {days_back} วัน)
+                        ทั้งหมดในภูมิภาค {hotspot_summary['total_count']:,} จุด (ย้อนหลัง {days_back} วัน{span_txt})
                       </div>
                     </div>
                     """),
@@ -376,7 +393,10 @@ def render_simple_dashboard(
             with st.expander("⚙️ ปรับแต่งการแสดงผลแผนที่ (จำนวนวัน / ทิศลม)", expanded=False):
                 c_f1, c_f2, c_f3 = st.columns(3)
                 with c_f1:
-                    st.slider("แสดงจุดความร้อนย้อนหลัง (วัน)", 1, 90, key="simple_fire_days_back")
+                    if avail_days > 1:
+                        st.slider("แสดงจุดความร้อนย้อนหลัง (วัน)", 1, avail_days, key="simple_fire_days_back")
+                    else:
+                        st.caption("ข้อมูลจุดความร้อนที่มีในระบบ: 1 วันล่าสุด")
                 with c_f2:
                     st.slider("จำนวนจุดสำคัญที่เน้นบนแผนที่", 5, 50, key="simple_fire_top_n")
                 with c_f3:
