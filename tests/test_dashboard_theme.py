@@ -1068,3 +1068,33 @@ def test_plot_7day_forecast_caps_horizon_at_168h() -> None:
     assert len(p50_traces[0].x) == 169
     assert pd.Timestamp(p50_traces[0].x[-1]) == fore_dts[167]
 
+
+def test_expert_kpi3_counts_exact_latest_firms_day(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Expert KPI #3 ('จุดความร้อน (24h ล่าสุด)') must count exact max acq_date (1 day), not 2 days."""
+    firms_sample = pd.DataFrame(
+        {
+            "acq_date": pd.to_datetime(["2026-12-18", "2026-12-18", "2026-12-19"]),
+            "latitude": [18.80, 18.90, 19.00],
+            "longitude": [99.00, 99.10, 99.20],
+            "frp": [10.0, 20.0, 35.0],
+        }
+    )
+    import ui.data_loader as ui_dl
+
+    monkeypatch.setattr(ui_dl, "load_firms_data", lambda: firms_sample)
+
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
+    at.run()
+    expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+    assert len(expert_toggles) == 1
+    expert_toggles[0].set_value(True).run()
+    assert not at.exception
+    assert not at.error
+
+    html = "\n".join(m.value for m in at.markdown)
+    # Exactly 1 hotspot (FRP 35 MW on 19 Dec), NOT 3 hotspots (Dec 18 + Dec 19 = 65 MW)
+    assert "FRP รวม <span style=\"font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;\">35</span> MW · 19 Dec" in html
+    assert ">65</span> MW" not in html
+

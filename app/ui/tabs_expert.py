@@ -177,10 +177,20 @@ def render_expert_dashboard(
     )
 
     k1, k2, k3, k4 = st.columns(4)
-    recent_firms = (
-        firms[firms["acq_date"] >= firms["acq_date"].max() - pd.Timedelta(days=1)]
+    latest_firms_date = (
+        firms["acq_date"].max()
         if not firms.empty and firms["acq_date"].notna().any()
+        else pd.NaT
+    )
+    recent_firms = (
+        firms[firms["acq_date"] == latest_firms_date]
+        if pd.notna(latest_firms_date)
         else firms
+    )
+    firms_date_suffix = (
+        f" · {pd.Timestamp(latest_firms_date).strftime('%d %b')}"
+        if pd.notna(latest_firms_date)
+        else ""
     )
     info_now = pm25_level_info(pm25_now, dark_mode=dark_mode)
     k2_headline_val = p50_max_7d if (has_prob_fore and p50_max_7d is not None) else pm25_pred_max
@@ -273,7 +283,7 @@ def render_expert_dashboard(
                 <span style="font-size: 13px; font-weight: 600; color: {pal['text_muted']}; font-family: 'Prompt', sans-serif; margin-left: 4px;">จุด</span>
               </div>
               <div style="font-size: 12px; font-weight: 600; color: {pal['text_body']}; margin-top: 10px; font-family: 'Prompt', sans-serif;">
-                FRP รวม <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;">{recent_firms['frp'].sum() if not recent_firms.empty else 0:.0f}</span> MW
+                FRP รวม <span style="font-family: 'Plus Jakarta Sans', sans-serif; font-weight: 700; color: #ff7043;">{recent_firms['frp'].sum() if not recent_firms.empty else 0:.0f}</span> MW{firms_date_suffix}
               </div>
             </div>
             """),
