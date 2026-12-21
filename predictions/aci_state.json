@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at_utc": "2026-12-21T02:23:26.524901+00:00",
+  "updated_at_utc": "2026-12-21T06:59:48.234823+00:00",
   "alpha_target": 0.1,
   "alpha_min": 0.0025,
   "alpha_max": 0.25,
@@ -14,19 +14,19 @@
   "provinces": {
     "Chiang Mai": {
       "h1_6": {
-        "alpha_lo": 0.04825,
-        "alpha_hi": 0.04825,
-        "rolling_abs_residual_ema": 2.871137369301121,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.8378060524869456
+        "alpha_lo": 0.0485,
+        "alpha_hi": 0.0485,
+        "rolling_abs_residual_ema": 2.6251243376059037,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.8621351446139037
       },
       "h7_24": {
-        "alpha_lo": 0.05600000000000001,
-        "alpha_hi": 0.05600000000000001,
-        "rolling_abs_residual_ema": 4.9058093952230735,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
+        "alpha_lo": 0.05650000000000001,
+        "alpha_hi": 0.05650000000000001,
+        "rolling_abs_residual_ema": 4.225077804876199,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
         "rolling_picp_90": 1.0
       },
       "h25_48": {
@@ -56,20 +56,20 @@
     },
     "Chiang Rai": {
       "h1_6": {
-        "alpha_lo": 0.05075,
-        "alpha_hi": 0.0495,
-        "rolling_abs_residual_ema": 1.753129800368545,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.8950633175781249
+        "alpha_lo": 0.051000000000000004,
+        "alpha_hi": 0.04975,
+        "rolling_abs_residual_ema": 2.365350740927277,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.9108038199414061
       },
       "h7_24": {
-        "alpha_lo": 0.046000000000000006,
-        "alpha_hi": 0.042,
-        "rolling_abs_residual_ema": 5.257165602439817,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
-        "rolling_picp_90": 0.7829688393488915
+        "alpha_lo": 0.04650000000000001,
+        "alpha_hi": 0.0325,
+        "rolling_abs_residual_ema": 6.917891609127372,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
+        "rolling_picp_90": 0.6655235134465578
       },
       "h25_48": {
         "alpha_lo": 0.051750000000000004,
@@ -98,19 +98,19 @@
     },
     "Lampang": {
       "h1_6": {
-        "alpha_lo": 0.05075,
-        "alpha_hi": 0.04075000000000001,
-        "rolling_abs_residual_ema": 2.9953886516294768,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.7416897388222656
+        "alpha_lo": 0.051000000000000004,
+        "alpha_hi": 0.04100000000000001,
+        "rolling_abs_residual_ema": 2.6307697660020595,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.7804362779989258
       },
       "h7_24": {
-        "alpha_lo": 0.05600000000000001,
-        "alpha_hi": 0.05600000000000001,
-        "rolling_abs_residual_ema": 5.093299305193668,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
+        "alpha_lo": 0.05650000000000001,
+        "alpha_hi": 0.05650000000000001,
+        "rolling_abs_residual_ema": 4.727054603636352,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
         "rolling_picp_90": 1.0
       },
       "h25_48": {
@@ -140,20 +140,20 @@
     },
     "Lamphun": {
       "h1_6": {
-        "alpha_lo": 0.04825,
-        "alpha_hi": 0.04075,
-        "rolling_abs_residual_ema": 3.2804075253776475,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.7686462600592112
+        "alpha_lo": 0.0485,
+        "alpha_hi": 0.041,
+        "rolling_abs_residual_ema": 3.023677443152269,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.8033493210503295
       },
       "h7_24": {
-        "alpha_lo": 0.05600000000000001,
-        "alpha_hi": 0.041,
-        "rolling_abs_residual_ema": 3.313762223769666,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
-        "rolling_picp_90": 0.9417551502729005
+        "alpha_lo": 0.05650000000000001,
+        "alpha_hi": 0.0415,
+        "rolling_abs_residual_ema": 3.3638421738565216,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
+        "rolling_picp_90": 0.9504918777319654
       },
       "h25_48": {
         "alpha_lo": 0.04675000000000001,
@@ -182,20 +182,20 @@
     },
     "Mae Hong Son": {
       "h1_6": {
-        "alpha_lo": 0.05075,
-        "alpha_hi": 0.03450000000000002,
-        "rolling_abs_residual_ema": 2.882884191587359,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.7312681703368163
+        "alpha_lo": 0.051000000000000004,
+        "alpha_hi": 0.03475000000000002,
+        "rolling_abs_residual_ema": 2.68852307602522,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.7715779447862939
       },
       "h7_24": {
-        "alpha_lo": 0.016,
-        "alpha_hi": 0.036000000000000004,
-        "rolling_abs_residual_ema": 5.394558951273172,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
-        "rolling_picp_90": 0.526473680658203
+        "alpha_lo": 0.0165,
+        "alpha_hi": 0.036500000000000005,
+        "rolling_abs_residual_ema": 5.542591830355344,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
+        "rolling_picp_90": 0.5975026285594726
       },
       "h25_48": {
         "alpha_lo": 0.04175000000000001,
@@ -224,20 +224,20 @@
     },
     "Nan": {
       "h1_6": {
-        "alpha_lo": 0.053250000000000006,
-        "alpha_hi": 0.04075000000000001,
-        "rolling_abs_residual_ema": 2.7580599623006776,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.86063387930166
+        "alpha_lo": 0.053500000000000006,
+        "alpha_hi": 0.04100000000000001,
+        "rolling_abs_residual_ema": 2.426261640143381,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.8815387974064111
       },
       "h7_24": {
-        "alpha_lo": 0.051000000000000004,
-        "alpha_hi": 0.05600000000000001,
-        "rolling_abs_residual_ema": 3.7779464546154986,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
-        "rolling_picp_90": 0.9826287290287598
+        "alpha_lo": 0.051500000000000004,
+        "alpha_hi": 0.05650000000000001,
+        "rolling_abs_residual_ema": 3.4763410103136687,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
+        "rolling_picp_90": 0.9852344196744458
       },
       "h25_48": {
         "alpha_lo": 0.04675000000000001,
@@ -266,20 +266,20 @@
     },
     "Phayao": {
       "h1_6": {
-        "alpha_lo": 0.05075,
-        "alpha_hi": 0.0345,
-        "rolling_abs_residual_ema": 2.5063149260279842,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.7296816165542309
+        "alpha_lo": 0.051000000000000004,
+        "alpha_hi": 0.03475,
+        "rolling_abs_residual_ema": 2.1875218132910836,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.7702293740710963
       },
       "h7_24": {
-        "alpha_lo": 0.05600000000000001,
-        "alpha_hi": 0.036000000000000004,
-        "rolling_abs_residual_ema": 4.4691421054838125,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
-        "rolling_picp_90": 0.9295952605930322
+        "alpha_lo": 0.05650000000000001,
+        "alpha_hi": 0.036500000000000005,
+        "rolling_abs_residual_ema": 4.526522336163354,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
+        "rolling_picp_90": 0.9401559715040774
       },
       "h25_48": {
         "alpha_lo": 0.051750000000000004,
@@ -308,20 +308,20 @@
     },
     "Phrae": {
       "h1_6": {
-        "alpha_lo": 0.05075,
-        "alpha_hi": 0.038250000000000006,
-        "rolling_abs_residual_ema": 3.6989583591259705,
-        "last_matured_target_datetime": "2026-12-20T21:00:00",
-        "n_updates": 13,
-        "rolling_picp_90": 0.781947196879785
+        "alpha_lo": 0.051000000000000004,
+        "alpha_hi": 0.038500000000000006,
+        "rolling_abs_residual_ema": 3.3041151250095773,
+        "last_matured_target_datetime": "2026-12-21T09:00:00",
+        "n_updates": 14,
+        "rolling_picp_90": 0.8146551173478173
       },
       "h7_24": {
-        "alpha_lo": 0.036000000000000004,
-        "alpha_hi": 0.046000000000000006,
-        "rolling_abs_residual_ema": 7.070043803179778,
-        "last_matured_target_datetime": "2026-12-21T08:00:00",
-        "n_updates": 12,
-        "rolling_picp_90": 0.6720062499999999
+        "alpha_lo": 0.036500000000000005,
+        "alpha_hi": 0.04650000000000001,
+        "rolling_abs_residual_ema": 6.227396484872539,
+        "last_matured_target_datetime": "2026-12-21T12:00:00",
+        "n_updates": 13,
+        "rolling_picp_90": 0.7212053125
       },
       "h25_48": {
         "alpha_lo": 0.04675000000000001,
