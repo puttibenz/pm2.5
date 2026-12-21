@@ -12,6 +12,7 @@ import os
 import time
 from datetime import date, timedelta
 from io import StringIO
+from pathlib import Path
 
 import pandas as pd
 import requests
@@ -31,11 +32,18 @@ BBOX       = "97.3,17.5,101.5,20.5"  # ภาคเหนือทั้งห�
 START_DATE = date(2023, 1, 1)
 END_DATE   = date(2025, 12, 31)
 CHUNK_DAYS = 5                    # FIRMS archive รับได้สูงสุด 5 วันต่อ request
-OUTPUT_CSV = "firms_north2023-2025_viirs.csv"
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+OUTPUT_CSV = PROJECT_ROOT / "data" / "raw" / "firms_north2023-2025_viirs.csv"
 DELAY_SEC  = 2                    # หน่วงระหว่าง request เพื่อลดภาระ rate limit
 # ══════════════════════════════════════════
 
 BASE_URL = "https://firms.modaps.eosdis.nasa.gov/api/area/csv"
+
+
+def _redact_secret(text: str, secret: str | None) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "***REDACTED***")
+    return text
 
 
 def date_chunks(start: date, end: date, chunk: int):
@@ -72,7 +80,7 @@ def fetch_chunk(start: date, end: date) -> pd.DataFrame | None:
         print(f"\n  ⚠️  HTTP Error {status_code}: {start_str} ({days} วัน)")
         return None
     except Exception as e:
-        print(f"\n  ⚠️  Error: {e} — {start_str}")
+        print(f"\n  ⚠️  Error: {_redact_secret(str(e), MAP_KEY)} — {start_str}")
         return None
 
 
@@ -114,6 +122,7 @@ def main():
     result = result.sort_values('acq_date').reset_index(drop=True)
 
     # บันทึก
+    OUTPUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(OUTPUT_CSV, index=False, encoding="utf-8-sig")
 
     print(f"\n{'=' * 55}")

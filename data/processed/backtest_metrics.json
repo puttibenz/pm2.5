@@ -34,14 +34,15 @@
       }
     ],
     "models": {
-      "h1_6": "artifacts/models/xgb_h1_6.json",
-      "h7_24": "artifacts/models/xgb_h7_24.json",
-      "h25_48": "artifacts/models/xgb_h25_48.json",
-      "h49_72": "artifacts/models/xgb_h49_72.json",
-      "h73_168": "artifacts/models/xgb_h73_168.json"
+      "h1_6": "artifacts/models/xgb_h1_6.ubj",
+      "h7_24": "artifacts/models/xgb_h7_24.ubj",
+      "h25_48": "artifacts/models/xgb_h25_48.ubj",
+      "h49_72": "artifacts/models/xgb_h49_72.ubj",
+      "h73_168": "artifacts/models/xgb_h73_168.ubj"
     },
     "artifact_size_bytes": 7857551,
-    "data_path": "data/processed/openmeteo_firms_merged.csv",
+    "artifact_format_note": "Point models losslessly converted from .json (7,857,551 B) to .ubj in v3.0.0; Phase 2 point metrics unchanged.",
+    "data_path": "data/raw/openmeteo_all_provinces.csv + data/processed/firms_daily_by_province.csv (Phase 2 snapshot: openmeteo_firms_merged.csv)",
     "train_end": "2024-06-30 23:00:00",
     "val_end": "2024-12-31 23:00:00",
     "provinces": [

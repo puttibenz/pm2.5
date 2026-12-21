@@ -64,7 +64,7 @@ On calibration set $\mathcal{D}_{\text{cal}}^{(b)}$ of size $n_b$, define the fi
 $$\hat{Q}\!\left(\{s_i\}_{i=1}^{n_b};\; 1 - \beta\right) = s_{\left(\min\left(n_b,\;\max\left(1,\;\lceil (n_b + 1)(1 - \beta) \rceil\right)\right)\right)}$$
 where $s_{(1)} \le \dots \le s_{(n_b)}$ are the sorted calibration scores.
 
-> **Tail Safety (No Infinite Intervals):** When adaptive $\beta_t \le \frac{1}{n_b + 1}$ (or $\beta_t \le \alpha_{\min}$), $\hat{Q}$ applies a bounded linear tail cushion rather than diverging to $\pm\infty$: when $s_{(n_b)} > 0$, it scales smoothly up to $1.10\,s_{(n_b)}$ (i.e., `tail_cushion_cap = 1.10` in `src/modeling/conformal.py`, strictly within the $\le 1.25\,s_{(n_b)}$ design ceiling); when $s_{(n_b)} \le 0$ (all calibration residuals lie inside the raw quantile), it adds an additive safety margin up to $0.10 \cdot \max(|s_{(n_b)}|,\; 1.0)$ so the tail cushion still expands conservatively under extreme miscoverage.
+> **Tail Safety (No Infinite Intervals):** When adaptive $\beta_t \le \alpha_{\min}$ ($\alpha_{\min} = 0.0025$), `lookup_conformal_quantile()` in `src/modeling/conformal.py` prevents diverging intervals by applying a bounded tail adjustment to the interpolated finite-sample quantile $v = \hat{Q}(1 - \beta_t)$: when $v \ge 0$, it returns $\min\!\left(1.10\,v,\; \max\!\left(\text{tail\_cap\_factor} \cdot s_{(n_b)},\; v\right)\right)$ with `tail_cap_factor = 1.25`; when $v < 0$ (all relevant calibration residuals lie inside the raw quantile), it clamps conservatively to $s_{(n_b)}$ (`float(grid[-1])`).
 
 ### 3.4 Conformal Interval Construction & Monotonic Nesting
 Given current side miscoverage targets $(\alpha_{p,b,\text{lo}}^{(t_0)},\; \alpha_{p,b,\text{hi}}^{(t_0)})$ and scale $\hat{\sigma}_{p,t_0,b}$:

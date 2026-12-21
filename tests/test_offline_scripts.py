@@ -154,11 +154,17 @@ def test_merge_all_raw_data_synthetic(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(merge_raw_data, "RAW_DATA_DIR", tmp_path)
     merge_raw_data.merge_all_raw_data()
 
-    out_path = tmp_path / "openmeteo_all_provinces_2023-.csv"
+    out_path = tmp_path / "openmeteo_all_provinces.csv"
     assert out_path.exists()
     merged = pd.read_csv(out_path)
     assert len(merged) == 2
     assert list(merged.columns) == ["Datetime", "Province", "PM25", "temperature_2m"]
+
+    empty_dir = tmp_path / "empty_raw"
+    empty_dir.mkdir()
+    monkeypatch.setattr(merge_raw_data, "RAW_DATA_DIR", empty_dir)
+    with pytest.raises(FileNotFoundError):
+        merge_raw_data.merge_all_raw_data()
 
 
 def test_evaluate_pure_helpers(tmp_path: Path) -> None:
