@@ -17,7 +17,7 @@
 - **SHAP Explainability (24h Peak & Multi-Horizon Gain)** — อธิบายปัจจัยหลัก ณ ชั่วโมงที่พยากรณ์สูงสุดใน 24 ชม. ข้างหน้าด้วย TreeSHAP (`diurnal_baseline + expected_value + sum(shap)`) จาก Point Model โดยตรง รักษาค่า `TreeSHAP` additivity (`<= 0.5`) ไม่เปลี่ยนแปลง
 - **แผนที่จุดเสี่ยง (Hotspot Priority Map)** — คำนวณคะแนนความสำคัญจากค่า FRP, ระยะทาง และทิศทางลม พร้อมไฟล์ขอบเขตจังหวัด `data/geo/northern_8_provinces.geojson` ขนาดเบา (`~180 KB`)
 - **Live Calibration & Dual Backtest Dashboard** — ติดตามทั้ง MAE/RMSE, `PICP 90%`, `PICP 50%`, `MPIW 90%`, `Winkler Score 90%`, ผล `M0`–`M4` Probabilistic Backtest และสถานะ 40-State ACI แบบ Live ในแท็บ **📈 Model Performance**
-- **Light & Dark Mode Dashboard & Causal CI Pipeline** — รัน Pipeline อัตโนมัติทุกวัน **06:23 ICT** ตามลำดับ Causal (`evaluate_daily.py` ก่อน `predict.py`) พร้อม Gate ตรวจสอบ (`sanity_check.py` + `pytest`)
+- **Light & Dark Mode Dashboard & Causal CI Pipeline** — รัน Pipeline อัตโนมัติทุกวัน **17:17 ICT** ตามลำดับ Causal (`evaluate_daily.py` ก่อน `predict.py`) พร้อม Gate ตรวจสอบ (`sanity_check.py` + `pytest`)
 
 ---
 
@@ -52,7 +52,7 @@ Dashboard รองรับ 2 โหมดการแสดงผล (สล�
 pm2.5/
 ├── .github/
 │   └── workflows/
-│       ├── daily_fetch.yml                  # GitHub Actions — Pipeline รายวัน 06:23 ICT (evaluate_daily -> predict -> commit -> notify)
+│       ├── daily_fetch.yml                  # GitHub Actions — Pipeline รายวัน 17:17 ICT (evaluate_daily -> predict -> commit -> notify)
 │   │   └── ci.yml                           # GitHub Actions CI — ruff + mypy + pip-audit (advisory) + size gate + pytest -v + sanity_check + notify dry-run
 │   │
 ├── app/
@@ -409,7 +409,7 @@ streamlit run app/main.py
 
 ### 1. Daily Data Fetch & Forecast (`.github/workflows/daily_fetch.yml`)
 
-Pipeline รันอัตโนมัติทุกวัน **06:23 น. เวลาไทย (`23:23 UTC`)** เพื่อเลี่ยงคิวหนาแน่นช่วง `00:00 UTC` (หรือกดรันด้วยตนเองที่ **Actions → Daily PM2.5 Data Fetch → Run workflow**):
+Pipeline รันอัตโนมัติทุกวัน **17:17 น. เวลาไทย (`10:17 UTC`)** หลังดาวเทียม VIIRS รอบบ่ายผ่านภาคเหนือและเข้า NRT ครบแล้ว เพื่อพยากรณ์พีคฝุ่นเช้าวันถัดไป (`h=13..17`) และเลี่ยงคิวหนาแน่นช่วง `00:00 UTC` (หรือกดรันด้วยตนเองที่ **Actions → Daily PM2.5 Data Fetch → Run workflow**):
 
 ```text
 fetch_daily.py → evaluate_daily.py (Causal ACI Update) → predict.py → sanity_check.py (--check-freshness --require-probabilistic) → commit & push data/processed/ & predictions/ → notify.py --daily-summary

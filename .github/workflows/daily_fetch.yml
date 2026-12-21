@@ -5,11 +5,18 @@ name: Daily PM2.5 Data Fetch
 
 on:
   schedule:
-    # รันทุกวัน 23:23 UTC = 06:23 ICT (เวลาไทย) เพื่อเลี่ยงคิวหนาแน่นช่วง 00:00 UTC และให้ส่งทันช่วง 07:00 น.
-    - cron: "23 23 * * *"
+    # รันทุกวัน 10:17 UTC = 17:17 ICT (เวลาไทย) หลังดาวเทียม VIIRS NOAA-20/21 รอบบ่ายผ่านภาคเหนือและเข้า NRT ครบ
+    # เพื่อพยากรณ์พีคฝุ่นเช้าวันถัดไป (h=13..17) และหลีกเลี่ยงคิวหนาแน่นช่วง 00:00 UTC
+    - cron: "17 10 * * *"
 
   # กดรันมือได้จาก GitHub UI ด้วย
   workflow_dispatch:
+    inputs:
+      force_notify:
+        description: "Force resend Telegram/LINE notification even if identical message was already sent today"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -72,8 +79,20 @@ jobs:
             git push
           fi
 
-      # 8. ส่งแจ้งเตือน / สรุปรายเช้า (Telegram / LINE Messaging API)
+      # 8. ส่งแจ้งเตือน / สรุปรายวัน (Telegram / LINE Messaging API) พร้อมแคช dedup state รายวัน
       # รันหลัง push พร้อม continue-on-error เพื่อไม่ให้ปัญหาแจ้งเตือนทำข้อมูลรายวันและ ACI state หาย
+      - name: Resolve ICT date for notify cache
+        run: echo "TODAY_ICT=$(TZ=Asia/Bangkok date +%Y-%m-%d)" >> "$GITHUB_ENV"
+
+      - name: Restore notification dedup state
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: predictions/.notify_state.json
+          key: notify-state-${{ env.TODAY_ICT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            notify-state-${{ env.TODAY_ICT }}-
+
       - name: Send notifications
         continue-on-error: true
         env:
@@ -83,4 +102,17 @@ jobs:
           LINE_TO_ID: ${{ secrets.LINE_TO_ID }}
           DASHBOARD_URL: ${{ secrets.DASHBOARD_URL }}
           NOTIFY_DAILY_SUMMARY: "true"
-        run: python app/notify.py --daily-summary
+        run: |
+          if [ "${{ inputs.force_notify }}" = "true" ]; then
+            python app/notify.py --daily-summary --force
+          else
+            python app/notify.py --daily-summary
+          fi
+
+      - name: Save notification dedup state
+        if: always() && hashFiles('predictions/.notify_state.json') != ''
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: predictions/.notify_state.json
+          key: notify-state-${{ env.TODAY_ICT }}-${{ github.run_id }}-${{ github.run_attempt }}

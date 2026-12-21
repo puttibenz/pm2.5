@@ -310,6 +310,9 @@ def test_daily_fetch_workflow_enforces_causal_order() -> None:
     assert "concurrency:" in content, "daily_fetch.yml must define a concurrency group"
     assert "git pull --rebase --autostash" in content, "daily_fetch.yml must rebase before push"
     assert "continue-on-error: true" in content, "notify step must not abort after commit/push"
+    assert "17 10 * * *" in content, "daily_fetch.yml cron must run at 17:17 ICT (10:17 UTC)"
+    assert "force_notify" in content, "daily_fetch.yml must expose workflow_dispatch force_notify input"
+    assert "predictions/.notify_state.json" in content, "daily_fetch.yml must cache notify dedup state"
 
     ordered_commands = [
         "python app/fetch_daily.py",
@@ -318,7 +321,9 @@ def test_daily_fetch_workflow_enforces_causal_order() -> None:
         "python app/sanity_check.py --check-freshness --require-probabilistic",
         "git add data/processed/ predictions/",
         "git push",
+        "actions/cache/restore@v4",
         "python app/notify.py --daily-summary",
+        "actions/cache/save@v4",
     ]
     positions = [content.find(cmd) for cmd in ordered_commands]
     for cmd, pos in zip(ordered_commands, positions):
