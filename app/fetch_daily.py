@@ -1,4 +1,4 @@
-"""Daily Open-Meteo and NASA FIRMS VIIRS ingestion for all 8 northern Thai provinces (scheduled 23:23 UTC / 06:23 ICT)."""
+"""Daily Open-Meteo, NASA FIRMS VIIRS, and Thai ground-truth ingestion for 8 northern Thai provinces (scheduled 10:17 UTC / 17:17 ICT)."""
 
 from __future__ import annotations
 
@@ -708,5 +708,26 @@ if __name__ == "__main__":
         empty_hotspots = pd.DataFrame(columns=FIRMS_RECENT_COLUMNS)
         _atomic_write_csv(empty_hotspots, hotspot_path)
     print(f"  FIRMS section total: {time.monotonic() - t_firms:.1f}s")
+
+    # Thai Ground-Truth Cross-Check (Air4Thai PCD + GISTDA PM2.5 — non-blocking soft-fail)
+    print("\nThai Ground-Truth Cross-Check (Air4Thai + GISTDA):")
+    t_thai = time.monotonic()
+    try:
+        try:
+            from app.thai_obs import fetch_and_save_thai_observations
+        except ImportError:  # pragma: no cover
+            from thai_obs import fetch_and_save_thai_observations
+
+        fetch_and_save_thai_observations(
+            processed_dir=PROCESSED_DATA_DIR,
+            geo_path=GEO_PATH,
+            now_th=datetime.now(BANGKOK_TZ),
+        )
+    except Exception as exc:
+        print(
+            f"::warning title=Thai Ground-Truth Cross-Check Error::"
+            f"Unexpected error during Thai observations fetch: {type(exc).__name__}: {exc}"
+        )
+    print(f"  Thai cross-check total: {time.monotonic() - t_thai:.1f}s")
 
     print(f"\nDone in {time.monotonic() - t_start:.1f}s.")
