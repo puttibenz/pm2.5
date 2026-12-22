@@ -67,10 +67,11 @@ pm2.5/
 │   │   └── tabs_expert.py                   # Expert Mode (6 แท็บเชิงลึกสำหรับนักวิจัย)
 │   ├── aqi.py                               # ตัวแปลงเกณฑ์ PM2.5 กรมควบคุมมลพิษ (Thai PCD 2023 5-tier & Thai AQI sub-index)
 │   ├── config.py                            # ค่าคงที่กลาง (จังหวัด, horizons, timezone, thresholds)
-│   ├── fetch_daily.py                       # ดึง Open-Meteo + NASA FIRMS (VIIRS NOAA-20 / failover NOAA-21) & GeoJSON spatial join
-│   ├── evaluate_daily.py                    # ประเมินผลรายวัน (PICP/MPIW/Winkler + MAE/RMSE) & อัปเดต Causal ACI 40 states
+│   ├── thai_obs.py                          # ดึงข้อมูลอ้างอิงฝั่งไทย (Air4Thai Strict TLS+AIA & GISTDA pv_idn) แบบ soft-fail
+│   ├── fetch_daily.py                       # ดึง Open-Meteo + NASA FIRMS (VIIRS NOAA-20/21) + Thai Cross-Check (Air4Thai/GISTDA)
+│   ├── evaluate_daily.py                    # ประเมินผลรายวัน (CAMS + Causal ACI 40 states) และเทียบตรงหน่วยกับ Air4Thai/GISTDA
 │   ├── predict.py                           # ทำนาย Point + CQR-ACI Probabilistic Bands, SHAP 24h Peak, history upsert
-│   ├── sanity_check.py                      # 3-Point Gate + Freshness + FIRMS status check (`--strict-firms`)
+│   ├── sanity_check.py                      # 3-Point Gate + Freshness + FIRMS (`--strict-firms`) & Thai Obs (`--strict-thai-obs`)
 │   └── notify.py                            # แจ้งเตือน Watch/Confirmed 24h + Thai PCD AQI + FIRMS error note (Telegram/LINE)
 │
 ├── src/
@@ -104,17 +105,22 @@ pm2.5/
 │       ├── probabilistic_backtest_metrics.json # ผล Ablation M0–M4, Regimes, Wilcoxon & Cost-Sensitive Alerting (Phase 3)
 │       ├── dashboard_data.csv               # ข้อมูลจริงย้อนหลัง + พยากรณ์ 7 วันล่าสุดสำหรับ Dashboard
 │       ├── firms_status.json                # สถานะการดึงจุดความร้อน NASA FIRMS รอบล่าสุด (ok/fallback_ok/error)
+│       ├── thai_observations.csv            # ข้อมูลอ้างอิงฝั่งไทยรายวัน 8 จังหวัด (Air4Thai Primary/Median/Max + GISTDA 1h/24h)
+│       ├── air4thai_stations_latest.csv     # สถานะ 22 สถานี Air4Thai ล่าสุดใน 8 จังหวัดภาคเหนือ (สด/ค้าง >24 ชม.)
+│       ├── thai_obs_status.json             # สถานะการดึง Air4Thai & GISTDA รอบล่าสุด (ok/partial/error)
 │       ├── shap_latest.csv                  # SHAP values 24h peak ล่าสุด (8 จังหวัด × 59 features)
 │       └── openmeteo_firms_merged.csv.gz    # ชุดข้อมูลรวมรายชั่วโมง 2023–2025 บีบอัด lossless (210,432 แถว, 2.82 MiB)
 │
 ├── predictions/
 │   ├── predictions_7d.csv                   # ผลพยากรณ์ 7 วัน (Point + p50/ci50/ci90 + prob_gt_37_5/75_0)
 │   ├── predictions_history.csv              # ประวัติพยากรณ์แบบ long-format + quantile bands, alpha & sigma ที่ใช้
-│   ├── model_metrics.csv                    # ผลประเมินรายวัน (MAE/RMSE/Bias + PICP 90/50, MPIW 90, Winkler 90)
+│   ├── model_metrics.csv                    # ผลประเมินรายวันเทียบ Open-Meteo CAMS (MAE/RMSE/Bias + PICP 90/50, MPIW 90, Winkler 90)
+│   ├── thai_validation_metrics.csv          # ผลเทียบความคลาดเคลื่อนตรงหน่วยกับสถานี Air4Thai (24h) และดาวเทียม GISTDA (24h/1h)
 │   └── aci_state.json                       # สถานะ Delayed-Feedback ACI 40 states (8 จังหวัด × 5 horizon buckets)
 │
 ├── tests/
 │   ├── test_aqi.py                          # ทดสอบเกณฑ์ Thai PCD 2023 และ Thai AQI sub-index (PR #6)
+│   ├── test_thai_obs.py                     # ทดสอบ Strict AIA TLS, Point-in-Polygon Air4Thai, stale fallback, GISTDA & soft-fail
 │   ├── test_fetch_daily.py                  # ทดสอบ retry/redaction, 8d forecast, FIRMS NOAA-20/21 failover & upsert
 │   ├── test_conformal_aci.py                # ทดสอบ Quantile Rearrangement, CQR Bands, Zero Leakage & 40-State ACI
 │   ├── test_train_quantile.py               # ทดสอบ Blocked Temporal CV (7d purge), .json->.ubj parity & size gate
@@ -358,12 +364,21 @@ streamlit run app/main.py
 
 ---
 
-## 🆕 Changelog (`v3.0.2` → `v3.0.3` Optional Polish)
+## 🆕 Changelog (`v3.0.4` → `v3.0.5` Thai Ground-Truth Cross-Check)
+
+- **Thai Official Ground-Truth Ingestion (`app/thai_obs.py`):** เพิ่มการดึงข้อมูลอ้างอิงจาก **Air4Thai (กรมควบคุมมลพิษ — 22 สถานีภาคพื้นดินใน 8 จังหวัด)** และ **GISTDA PM2.5 (ดาวเทียมรายจังหวัด)** แบบ soft-fail แยกอิสระ (ไม่ทำให้ pipeline หลักล่ม) พร้อมตัวแก้ใบรับรอง **Strict TLS + RFC 5280 AIA** (ยึด Root CA จาก `certifi`, ไม่ปิด `verify`), จับคู่สถานีด้วย Point-in-Polygon (`northern_8_provinces.geojson`), กรองสถานีค้างเกิน `24 ชม.` และ fallback อัตโนมัติ, และแปลงรหัสจังหวัด `pv_idn` + เวลา ICT ของ GISTDA อย่างถูกต้อง
+- **Apples-to-Apples Validation & Sanity Gate (`app/evaluate_daily.py`, `app/sanity_check.py`):** เพิ่ม `evaluate_thai_validation()` เทียบค่าเฉลี่ย 24 ชม. ของพยากรณ์รอบก่อนหน้า (`predictions_7d.csv`) และ CAMS กับ Air4Thai (Primary/Median) และ GISTDA 24h (รวมทั้งเทียบ 1h กับ GISTDA 1h) บันทึกแยกใน `predictions/thai_validation_metrics.csv` โดยไม่แตะ `model_metrics.csv` และ `aci_state.json` พร้อมเพิ่มประตูตรวจ `thai_obs_status.json` (`--strict-thai-obs`) ใน `sanity_check.py`
+- **Dashboard Cross-Check & Data Provenance (`app/ui/`):** เพิ่มการ์ดเทียบสถานีจริง Air4Thai + รายสถานีแบบกดกางดูใน **Simple Mode**, เพิ่มส่วน **Thai Ground-Truth Cross-Check (Air4Thai & GISTDA)** พร้อมตารางเทียบ 8 จังหวัด, KPI/กราฟ MAE & Bias สะสม และรายชื่อ 22 สถานีใน **Expert Mode Tab 5**, พร้อมระบุชัดเจนว่าฐานข้อมูลหลักที่เทรนและพยากรณ์มาจากแบบจำลอง Open-Meteo (CAMS ~45 กม.)
+
+<details>
+<summary><b>ประวัติ v3.0.2 → v3.0.3 Optional Polish</b></summary>
 
 - **Legacy Cleanup & Archiving (`a69ed79`):** ถอด OOP wrappers ที่ไม่ได้ใช้งาน (`HotspotVolatilityScaler`, `AsymmetricCQRCalibrator`) ออกจาก `src/modeling/conformal.py` (คงฟังก์ชันบริสุทธิ์และ metric tests ครบถ้วน) และย้ายไฟล์สำรวจ Phase 1 (`notebooks/`, `picture/`, `pm25_features.json`, `xgb_predictions_test.csv`) ไปยัง `archive/phase1/` พร้อม README
-- **Dataset Compression & Offline Tests (`8b445f3`):** บีบอัด `data/processed/openmeteo_firms_merged.csv` (`17.64 MiB`) เป็น `.csv.gz` (`2.82 MiB`, exact DataFrame parity) พร้อม `resolve_merged_dataset_path()` ที่เชื่อมต่อทั้ง 4 สคริปต์โมเดล และเพิ่ม `tests/test_offline_scripts.py` (mocked 100%, รวมทั้งหมด **`128 passed` จาก 12 suites**)
+- **Dataset Compression & Offline Tests (`8b445f3`):** บีบอัด `data/processed/openmeteo_firms_merged.csv` (`17.64 MiB`) เป็น `.csv.gz` (`2.82 MiB`, exact DataFrame parity) พร้อม `resolve_merged_dataset_path()` ที่เชื่อมต่อทั้ง 4 สคริปต์โมเดล และเพิ่ม `tests/test_offline_scripts.py`
 - **Modular Streamlit UI (`ee0dfec`):** แยก `app/main.py` (`2,768` บรรทัด) และ `app/components.py` (`2,433` บรรทัด) ออกเป็นแพ็กเกจ `app/ui/` (6 โมดูล) พร้อมคง thin backward-compatible facades และอัปเดต AST `theme=None` check ให้สแกนทั้ง `app/main.py` และ `app/ui/*.py`
-- **Dev Tooling & CI Security (`7d740e6`):** เพิ่ม `.env.example`, `.pre-commit-config.yaml`, ปักหมุด `mypy==2.5.0` (blocking gate ใน `ci.yml`, `0` issues ข้าม 26 ไฟล์) และ `pip-audit==2.10.1` (advisory `continue-on-error: true`, `No known vulnerabilities found`)
+- **Dev Tooling & CI Security (`7d740e6`):** เพิ่ม `.env.example`, `.pre-commit-config.yaml`, ปักหมุด `mypy==2.5.0` (blocking gate ใน `ci.yml`) และ `pip-audit==2.10.1` (advisory `continue-on-error: true`)
+
+</details>
 
 <details>
 <summary><b>ประวัติ v3.0.1 → v3.0.2 Hotfix</b></summary>
@@ -449,11 +464,13 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 
 ## 📡 แหล่งข้อมูล
 
-| แหล่ง | ข้อมูล | ความถี่ |
-|---|---|---|
-| [NASA FIRMS VIIRS](https://firms.modaps.eosdis.nasa.gov/) | จุดความร้อน (Hotspot), Fire Radiative Power (FRP) — `VIIRS_NOAA20_NRT` + failover `VIIRS_NOAA21_NRT` | รายวัน |
-| [Open-Meteo](https://open-meteo.com/) | อุณหภูมิ, ความชื้น, ฝน, ลม, ความกดอากาศ | รายชั่วโมง |
-| [Open-Meteo Air Quality](https://open-meteo.com/) | PM2.5 (ค่าจริง + พยากรณ์สำหรับเทียบ Benchmark แบบ Live) | รายชั่วโมง |
+| แหล่ง | ข้อมูล | บทบาทในระบบ | ความถี่ |
+|---|---|---|---|
+| [NASA FIRMS VIIRS](https://firms.modaps.eosdis.nasa.gov/) | จุดความร้อน (Hotspot), Fire Radiative Power (FRP) — `VIIRS_NOAA20_NRT` + failover `VIIRS_NOAA21_NRT` | ฟีเจอร์ไฟป่า & แผนที่จุดเสี่ยง | รายวัน |
+| [Open-Meteo](https://open-meteo.com/) | อุณหภูมิ, ความชื้น, ฝน, ลม, ความกดอากาศ | ฟีเจอร์อุตุนิยมวิทยาย้อนหลัง + ล่วงหน้า 8 วัน | รายชั่วโมง |
+| [Open-Meteo Air Quality](https://open-meteo.com/en/docs/air-quality-api) | PM2.5 จากแบบจำลอง **CAMS Global Atmospheric Composition (~45 กม.)** (Model-estimated analysis & forecast proxy — ไม่ใช่ค่าจากสถานีภาคพื้นดิน) | ฐานข้อมูลหลักสำหรับเทรน, พยากรณ์ 7 วัน, ACI และ Benchmark | รายชั่วโมง |
+| [Air4Thai (กรมควบคุมมลพิษ)](https://air4thai.pcd.go.th/webV3/) | ค่าตรวจวัดจริง PM2.5 เฉลี่ย 24 ชม. และ Thai AQI จากสถานีภาคพื้นดินใน 8 จังหวัดภาคเหนือ (`22` สถานี) | Ground-Truth Cross-Check บน Dashboard & Validation Log (`24h vs 24h`) | รายวัน (Snapshot รอบ 17:17 น.) |
+| [GISTDA PM2.5](https://pm25.gistda.or.th/) | ค่าฝุ่น PM2.5 รายจังหวัดจากดาวเทียม (รายชั่วโมง + เฉลี่ย 24 ชม.) | Satellite Cross-Check & Validation Log (`24h/1h`) | รายวัน (Snapshot รอบ 17:17 น.) |
 
 ---
 
@@ -487,7 +504,7 @@ git filter-repo --invert-paths --path notebooks/gadm_thailand
 - **Dashboard** — Streamlit, Plotly (50%/90% Fan Charts)
 - **Data & Geospatial** — pandas, numpy, geopandas, shapely
 - **Testing & Automation** — pytest, GitHub Actions, Telegram Bot API, LINE Messaging API
-- **APIs** — NASA FIRMS, Open-Meteo
+- **APIs** — NASA FIRMS, Open-Meteo, Air4Thai (PCD), GISTDA PM2.5
 
 ---
 
