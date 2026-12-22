@@ -25,10 +25,12 @@ build/
 .coverage
 htmlcov/
 
-# Local thesis drafts & scratch figures (never commit)
+# Local thesis drafts, manuscripts & scratch figures (never commit)
 docs/methodology_draft*.docx
 docs/methodology_proposal_draft.docx
 docs/figures/
+docs/thesis/
+scripts/build_sp1_thesis/
 
 # Jupyter
 .ipynb_checkpoints/
