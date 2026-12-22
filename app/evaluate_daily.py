@@ -35,8 +35,48 @@ DEFAULT_RAW_DATA_PATH = ROOT / "data" / "raw" / "openmeteo_all_provinces.csv"
 DEFAULT_METRICS_PATH = PREDICTIONS_DIR / "model_metrics.csv"
 DEFAULT_ACI_STATE_PATH = PREDICTIONS_DIR / "aci_state.json"
 DEFAULT_CALIBRATION_PATH = ROOT / "artifacts" / "conformal_calibration.json"
+DEFAULT_THAI_OBS_PATH = ROOT / "data" / "processed" / "thai_observations.csv"
+DEFAULT_PRED_7D_PATH = PREDICTIONS_DIR / "predictions_7d.csv"
+DEFAULT_THAI_VAL_METRICS_PATH = PREDICTIONS_DIR / "thai_validation_metrics.csv"
 METRICS_PATH = DEFAULT_METRICS_PATH
 TIMEZONE = "Asia/Bangkok"
+
+THAI_VALIDATION_COLUMNS = [
+    "obs_date",
+    "Province",
+    "eval_obs_dt_24h",
+    "eval_obs_dt_1h",
+    "air4thai_primary_station_id",
+    "air4thai_primary_distance_km",
+    "air4thai_fresh_stations",
+    "air4thai_primary_pm25",
+    "air4thai_median_pm25",
+    "air4thai_max_pm25",
+    "gistda_pm25_24h",
+    "gistda_pm25_1h",
+    "cams_24h_mean",
+    "cams_24h_n_hours",
+    "xgb_24h_mean",
+    "p50_24h_mean",
+    "ci90_lo_24h_mean",
+    "ci90_hi_24h_mean",
+    "xgb_24h_n_hours",
+    "cams_1h",
+    "xgb_1h",
+    "p50_1h",
+    "bias_xgb_vs_air4thai_primary",
+    "abs_err_xgb_vs_air4thai_primary",
+    "bias_cams_vs_air4thai_primary",
+    "abs_err_cams_vs_air4thai_primary",
+    "bias_xgb_vs_air4thai_median",
+    "abs_err_xgb_vs_air4thai_median",
+    "bias_cams_vs_air4thai_median",
+    "abs_err_cams_vs_air4thai_median",
+    "bias_xgb_vs_gistda_24h",
+    "abs_err_xgb_vs_gistda_24h",
+    "bias_xgb_vs_gistda_1h",
+    "abs_err_xgb_vs_gistda_1h",
+]
 
 METRICS_COLUMNS = [
     "date",
@@ -427,6 +467,236 @@ def evaluate_predictions(
     return new_metrics
 
 
+def _compute_pair_err_cols(df: pd.DataFrame) -> pd.DataFrame:
+    """Populate signed bias (pred - obs) and absolute error columns consistently."""
+    pairs = (
+        ("xgb_24h_mean", "air4thai_primary_pm25", "xgb_vs_air4thai_primary"),
+        ("cams_24h_mean", "air4thai_primary_pm25", "cams_vs_air4thai_primary"),
+        ("xgb_24h_mean", "air4thai_median_pm25", "xgb_vs_air4thai_median"),
+        ("cams_24h_mean", "air4thai_median_pm25", "cams_vs_air4thai_median"),
+        ("xgb_24h_mean", "gistda_pm25_24h", "xgb_vs_gistda_24h"),
+        ("xgb_1h", "gistda_pm25_1h", "xgb_vs_gistda_1h"),
+    )
+    out = df.copy()
+    for pred_col, obs_col, suffix in pairs:
+        p_s = pd.to_numeric(out[pred_col], errors="coerce")
+        o_s = pd.to_numeric(out[obs_col], errors="coerce")
+        diff = p_s - o_s
+        out[f"bias_{suffix}"] = diff
+        out[f"abs_err_{suffix}"] = diff.abs()
+    return out
+
+
+def _safe_opt_float(val: Any) -> float:
+    try:
+        f = float(val)
+        return f if np.isfinite(f) else float("nan")
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def evaluate_thai_validation(
+    *,
+    thai_obs_path: Path | str = DEFAULT_THAI_OBS_PATH,
+    data_path: Path | str = DEFAULT_DATA_PATH,
+    raw_data_path: Path | str | None = None,
+    pred_7d_path: Path | str = DEFAULT_PRED_7D_PATH,
+    output_path: Path | str = DEFAULT_THAI_VAL_METRICS_PATH,
+    now_th: pd.Timestamp | datetime | str | None = None,
+    min_24h_points: int = 18,
+) -> pd.DataFrame:
+    """Evaluate apples-to-apples 24h & 1h errors against Thai ground-truth observations.
+
+    Runs strictly BEFORE ``predict.py`` overwrites ``predictions_7d.csv`` so yesterday's
+    full hourly forecast provides an exact 24-hour window matching Air4Thai/GISTDA 24h
+    averages without leaking post-hoc forecasts. Never touches ``model_metrics.csv`` or
+    ``aci_state.json``.
+    """
+    obs_p = Path(thai_obs_path)
+    out_p = Path(output_path)
+    if not obs_p.exists() or obs_p.stat().st_size == 0:
+        return pd.DataFrame(columns=THAI_VALIDATION_COLUMNS)
+
+    obs_df = _read_csv_safe(obs_p)
+    if obs_df.empty or not {"obs_date", "Province"}.issubset(obs_df.columns):
+        return pd.DataFrame(columns=THAI_VALIDATION_COLUMNS)
+
+    cutoff_now = _resolve_cutoff_now(now_th)
+    actual_df = _load_actuals(Path(data_path), raw_data_path, cutoff_now)
+
+    pred_p = Path(pred_7d_path)
+    pred_df = _read_csv_safe(pred_p) if pred_p.exists() else pd.DataFrame()
+    if not pred_df.empty and {"Province", "Datetime", "Predicted_PM25"}.issubset(pred_df.columns):
+        pred_df = pred_df.copy()
+        pred_df["Datetime"] = _parse_naive_bangkok_datetime(pred_df["Datetime"])
+        for col in ("Predicted_PM25", "pm25_p50", "ci90_lower", "ci90_upper"):
+            if col in pred_df.columns:
+                pred_df[col] = pd.to_numeric(pred_df[col], errors="coerce")
+            else:
+                pred_df[col] = np.nan
+        pred_df = pred_df[pred_df["Datetime"].notna() & pred_df["Predicted_PM25"].notna()].copy()
+    else:
+        pred_df = pd.DataFrame()
+
+    actual_by_prov: dict[str, pd.DataFrame] = (
+        {str(p): grp.sort_values("Datetime") for p, grp in actual_df.groupby("Province")}
+        if not actual_df.empty
+        else {}
+    )
+    pred_by_prov: dict[str, pd.DataFrame] = (
+        {str(p): grp.sort_values("Datetime") for p, grp in pred_df.groupby("Province")}
+        if not pred_df.empty
+        else {}
+    )
+
+    records: list[dict[str, Any]] = []
+    for _, row in obs_df.iterrows():
+        obs_date = str(row.get("obs_date") or "").strip()
+        prov = str(row.get("Province") or "").strip()
+        if not obs_date or not prov:
+            continue
+
+        air_dt = pd.to_datetime(row.get("air4thai_primary_obs_dt"), errors="coerce")
+        gis_dt = pd.to_datetime(row.get("gistda_obs_dt"), errors="coerce")
+        t_end_24h = air_dt if pd.notna(air_dt) else gis_dt
+        t_1h = gis_dt
+
+        cams_24h_mean = float("nan")
+        cams_24h_n = float("nan")
+        xgb_24h_mean = float("nan")
+        p50_24h_mean = float("nan")
+        ci90_lo_24h_mean = float("nan")
+        ci90_hi_24h_mean = float("nan")
+        xgb_24h_n = float("nan")
+
+        if pd.notna(t_end_24h):
+            t_end_ts = pd.Timestamp(t_end_24h).floor("h")
+            t_start_ts = t_end_ts - pd.Timedelta(hours=23)
+
+            act_p = actual_by_prov.get(prov)
+            if act_p is not None and not act_p.empty:
+                win_act = act_p[(act_p["Datetime"] >= t_start_ts) & (act_p["Datetime"] <= t_end_ts)]
+                if len(win_act) >= int(min_24h_points):
+                    cams_24h_mean = float(win_act["PM25"].mean())
+                    cams_24h_n = float(len(win_act))
+
+            prd_p = pred_by_prov.get(prov)
+            if prd_p is not None and not prd_p.empty:
+                win_prd = prd_p[(prd_p["Datetime"] >= t_start_ts) & (prd_p["Datetime"] <= t_end_ts)]
+                if len(win_prd) >= int(min_24h_points):
+                    xgb_24h_mean = float(win_prd["Predicted_PM25"].mean())
+                    xgb_24h_n = float(len(win_prd))
+                    if win_prd["pm25_p50"].notna().sum() >= int(min_24h_points):
+                        p50_24h_mean = float(win_prd["pm25_p50"].mean())
+                    if win_prd["ci90_lower"].notna().sum() >= int(min_24h_points):
+                        ci90_lo_24h_mean = float(win_prd["ci90_lower"].mean())
+                    if win_prd["ci90_upper"].notna().sum() >= int(min_24h_points):
+                        ci90_hi_24h_mean = float(win_prd["ci90_upper"].mean())
+
+        cams_1h = float("nan")
+        xgb_1h = float("nan")
+        p50_1h = float("nan")
+        if pd.notna(t_1h):
+            t_1h_ts = pd.Timestamp(t_1h).floor("h")
+            act_p = actual_by_prov.get(prov)
+            if act_p is not None and not act_p.empty:
+                m_act = act_p[act_p["Datetime"] == t_1h_ts]
+                if not m_act.empty:
+                    cams_1h = float(m_act["PM25"].iloc[-1])
+            prd_p = pred_by_prov.get(prov)
+            if prd_p is not None and not prd_p.empty:
+                m_prd = prd_p[prd_p["Datetime"] == t_1h_ts]
+                if not m_prd.empty:
+                    xgb_1h = float(m_prd["Predicted_PM25"].iloc[-1])
+                    if pd.notna(m_prd["pm25_p50"].iloc[-1]):
+                        p50_1h = float(m_prd["pm25_p50"].iloc[-1])
+
+        raw_stn_id = row.get("air4thai_primary_station_id")
+        stn_id = str(raw_stn_id).strip() if pd.notna(raw_stn_id) and str(raw_stn_id).strip() else None
+
+        records.append(
+            {
+                "obs_date": obs_date,
+                "Province": prov,
+                "eval_obs_dt_24h": (
+                    pd.Timestamp(t_end_24h).strftime("%Y-%m-%d %H:%M:%S")
+                    if pd.notna(t_end_24h)
+                    else None
+                ),
+                "eval_obs_dt_1h": (
+                    pd.Timestamp(t_1h).strftime("%Y-%m-%d %H:%M:%S") if pd.notna(t_1h) else None
+                ),
+                "air4thai_primary_station_id": stn_id,
+                "air4thai_primary_distance_km": _safe_opt_float(
+                    row.get("air4thai_primary_distance_km")
+                ),
+                "air4thai_fresh_stations": _safe_opt_float(row.get("air4thai_fresh_stations")),
+                "air4thai_primary_pm25": _safe_opt_float(row.get("air4thai_primary_pm25")),
+                "air4thai_median_pm25": _safe_opt_float(row.get("air4thai_median_pm25")),
+                "air4thai_max_pm25": _safe_opt_float(row.get("air4thai_max_pm25")),
+                "gistda_pm25_24h": _safe_opt_float(row.get("gistda_pm25_24h")),
+                "gistda_pm25_1h": _safe_opt_float(row.get("gistda_pm25_1h")),
+                "cams_24h_mean": cams_24h_mean,
+                "cams_24h_n_hours": cams_24h_n,
+                "xgb_24h_mean": xgb_24h_mean,
+                "p50_24h_mean": p50_24h_mean,
+                "ci90_lo_24h_mean": ci90_lo_24h_mean,
+                "ci90_hi_24h_mean": ci90_hi_24h_mean,
+                "xgb_24h_n_hours": xgb_24h_n,
+                "cams_1h": cams_1h,
+                "xgb_1h": xgb_1h,
+                "p50_1h": p50_1h,
+            }
+        )
+
+    if not records:
+        return pd.DataFrame(columns=THAI_VALIDATION_COLUMNS)
+
+    new_df = pd.DataFrame(records)
+    for col in THAI_VALIDATION_COLUMNS:
+        if col not in new_df.columns:
+            new_df[col] = np.nan
+    new_idx = (
+        new_df[THAI_VALIDATION_COLUMNS]
+        .drop_duplicates(subset=["obs_date", "Province"], keep="last")
+        .set_index(["obs_date", "Province"])
+    )
+
+    existing = _read_csv_safe(out_p)
+    if not existing.empty and {"obs_date", "Province"}.issubset(existing.columns):
+        existing = existing.copy()
+        for col in THAI_VALIDATION_COLUMNS:
+            if col not in existing.columns:
+                existing[col] = np.nan
+        existing["obs_date"] = existing["obs_date"].astype(str)
+        existing["Province"] = existing["Province"].astype(str)
+        existing_idx = (
+            existing[THAI_VALIDATION_COLUMNS]
+            .drop_duplicates(subset=["obs_date", "Province"], keep="last")
+            .set_index(["obs_date", "Province"])
+        )
+        # Non-destructive upsert: preserve previously matched xgb_*/cams_* values after window rolls forward
+        combined = new_idx.combine_first(existing_idx).reset_index()
+    else:
+        combined = new_idx.reset_index()
+
+    combined = _compute_pair_err_cols(combined)
+    combined = (
+        combined[THAI_VALIDATION_COLUMNS]
+        .sort_values(["obs_date", "Province"])
+        .reset_index(drop=True)
+    )
+    _atomic_write_csv(combined, out_p)
+
+    n_xgb_air = int(combined["abs_err_xgb_vs_air4thai_primary"].notna().sum())
+    n_cams_air = int(combined["abs_err_cams_vs_air4thai_primary"].notna().sum())
+    print(
+        f"   Saved Thai validation -> {out_p} ({len(combined)} rows; "
+        f"matched XGBoost vs Air4Thai={n_xgb_air}, CAMS vs Air4Thai={n_cams_air})"
+    )
+    return combined
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Evaluate PM2.5 forecast predictions against actuals.")
     parser.add_argument("--history-path", type=Path, default=DEFAULT_HISTORY_PATH)
@@ -435,6 +705,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--raw-data-path", type=Path, default=None)
     parser.add_argument("--aci-state-path", type=Path, default=None)
     parser.add_argument("--calibration-path", type=Path, default=None)
+    parser.add_argument("--thai-obs-path", type=Path, default=DEFAULT_THAI_OBS_PATH)
+    parser.add_argument("--pred-7d-path", type=Path, default=DEFAULT_PRED_7D_PATH)
+    parser.add_argument("--thai-val-metrics-path", type=Path, default=DEFAULT_THAI_VAL_METRICS_PATH)
     args = parser.parse_args(argv)
 
     start_ts = datetime.now(ZoneInfo(TIMEZONE))
@@ -447,6 +720,14 @@ def main(argv: list[str] | None = None) -> None:
         aci_state_path=args.aci_state_path,
         calibration_path=args.calibration_path,
     )
+    if args.thai_obs_path.exists():
+        evaluate_thai_validation(
+            thai_obs_path=args.thai_obs_path,
+            data_path=args.data_path,
+            raw_data_path=args.raw_data_path,
+            pred_7d_path=args.pred_7d_path,
+            output_path=args.thai_val_metrics_path,
+        )
 
 
 if __name__ == "__main__":

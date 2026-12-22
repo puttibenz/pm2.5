@@ -779,3 +779,110 @@ def test_n_samples_prob_and_h1_openmeteo_mask_and_legacy_14col_upsert(tmp_path: 
     assert len(saved) == 3
     old_row = saved[saved["date"] == "2026-03-14"].iloc[0]
     assert pd.isna(old_row["n_samples_prob"])
+
+
+def test_evaluate_thai_validation_apples_to_apples_and_non_destructive_upsert(
+    tmp_path: Path,
+) -> None:
+    obs_path = tmp_path / "thai_observations.csv"
+    data_path = tmp_path / "dashboard_data.csv"
+    pred_7d_path = tmp_path / "predictions_7d.csv"
+    out_path = tmp_path / "thai_validation_metrics.csv"
+
+    # Build 24 hourly timestamps: 2026-12-21 18:00 .. 2026-12-22 17:00
+    hours = pd.date_range("2026-12-21 18:00:00", periods=24, freq="h")
+    actual_rows = [
+        {"Datetime": ts.strftime("%Y-%m-%d %H:%M:%S"), "Province": "Chiang Mai", "PM25": 20.0, "is_predicted": False}
+        for ts in hours
+    ]
+    _write_actuals(data_path, actual_rows)
+
+    pred_rows = [
+        {
+            "Province": "Chiang Mai",
+            "Datetime": ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "Predicted_PM25": 24.0,
+            "pm25_p50": 23.0,
+            "ci90_lower": 15.0,
+            "ci90_upper": 32.0,
+        }
+        for ts in hours
+    ]
+    pd.DataFrame(pred_rows).to_csv(pred_7d_path, index=False)
+
+    pd.DataFrame(
+        [
+            {
+                "obs_date": "2026-12-22",
+                "Province": "Chiang Mai",
+                "fetched_at_ict": "2026-12-22 17:17:00",
+                "air4thai_primary_pm25": 18.0,
+                "air4thai_primary_station_id": "36t",
+                "air4thai_primary_station_name": "รร.ยุพราชฯ",
+                "air4thai_primary_distance_km": 0.6,
+                "air4thai_primary_obs_dt": "2026-12-22 17:00:00",
+                "air4thai_median_pm25": 21.0,
+                "air4thai_max_pm25": 29.0,
+                "air4thai_max_station_id": "o75",
+                "air4thai_max_station_name": "รพ.แม่แจ่ม",
+                "air4thai_fresh_stations": 6,
+                "air4thai_total_stations": 6,
+                "gistda_pm25_1h": 22.0,
+                "gistda_pm25_24h": 19.0,
+                "gistda_obs_dt": "2026-12-22 16:00:00",
+            }
+        ]
+    ).to_csv(obs_path, index=False)
+
+    # Run 1 BEFORE predict.py overwrites predictions_7d.csv (now_th=17:17 -> cutoff_now=17:00, 23 CAMS hrs >= 18)
+    res1 = evaluate_daily.evaluate_thai_validation(
+        thai_obs_path=obs_path,
+        data_path=data_path,
+        pred_7d_path=pred_7d_path,
+        output_path=out_path,
+        now_th="2026-12-22 17:17:00",
+    )
+    assert list(res1.columns) == evaluate_daily.THAI_VALIDATION_COLUMNS
+    row1 = res1.iloc[0]
+    assert row1["cams_24h_mean"] == pytest.approx(20.0)
+    assert row1["cams_24h_n_hours"] == pytest.approx(23.0)
+    assert row1["xgb_24h_mean"] == pytest.approx(24.0)
+    assert row1["p50_24h_mean"] == pytest.approx(23.0)
+    assert row1["xgb_24h_n_hours"] == pytest.approx(24.0)
+    assert row1["bias_xgb_vs_air4thai_primary"] == pytest.approx(6.0)
+    assert row1["abs_err_xgb_vs_air4thai_primary"] == pytest.approx(6.0)
+    assert row1["bias_cams_vs_air4thai_primary"] == pytest.approx(2.0)
+    assert row1["bias_xgb_vs_air4thai_median"] == pytest.approx(3.0)
+    assert row1["bias_xgb_vs_gistda_24h"] == pytest.approx(5.0)
+    assert row1["cams_1h"] == pytest.approx(20.0)
+    assert row1["xgb_1h"] == pytest.approx(24.0)
+    assert row1["bias_xgb_vs_gistda_1h"] == pytest.approx(2.0)
+
+    # Run 2 AFTER predict.py rolls predictions_7d.csv forward (18:00 onward -> 0 overlap with 2026-12-22 window)
+    future_hours = pd.date_range("2026-12-22 18:00:00", periods=24, freq="h")
+    pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Mai",
+                "Datetime": ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "Predicted_PM25": 99.0,
+                "pm25_p50": 99.0,
+                "ci90_lower": 80.0,
+                "ci90_upper": 120.0,
+            }
+            for ts in future_hours
+        ]
+    ).to_csv(pred_7d_path, index=False)
+
+    res2 = evaluate_daily.evaluate_thai_validation(
+        thai_obs_path=obs_path,
+        data_path=data_path,
+        pred_7d_path=pred_7d_path,
+        output_path=out_path,
+        now_th="2026-12-22 18:05:00",
+    )
+    # Must preserve Run 1's valid xgb_24h_mean=24.0 (not clobber with NaN or leak 99.0)
+    row2 = res2.iloc[0]
+    assert row2["xgb_24h_mean"] == pytest.approx(24.0)
+    assert row2["bias_xgb_vs_air4thai_primary"] == pytest.approx(6.0)
+

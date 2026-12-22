@@ -458,3 +458,61 @@ def test_sanity_check_firms_status_soft_warn_and_strict_mode(
     assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=False) is False
     assert run_sanity_checks(**paths, firms_status_path=status_path, strict_firms=True) is False
 
+
+def test_sanity_check_thai_obs_status_soft_warn_and_strict_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths = _create_valid_v3_sanity_bundle(tmp_path / "thai_status_bundle")
+    status_path = tmp_path / "thai_status_bundle" / "thai_obs_status.json"
+
+    # 1. ok and partial pass both normal and strict modes
+    for good_status in ("ok", "partial"):
+        status_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "status": good_status,
+                    "air4thai": {"status": "ok", "stations_fresh": 21},
+                    "gistda": {"status": "ok" if good_status == "ok" else "error", "provinces_matched": 8},
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert run_sanity_checks(**paths, thai_obs_status_path=status_path) is True
+        assert (
+            run_sanity_checks(**paths, thai_obs_status_path=status_path, strict_thai_obs=True)
+            is True
+        )
+
+    # 2. error passes with soft warning when strict_thai_obs=False, fails when strict_thai_obs=True
+    status_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "error",
+                "air4thai": {"status": "error", "error": "timeout"},
+                "gistda": {"status": "error", "error": "http 503"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    capsys.readouterr()
+    assert (
+        run_sanity_checks(**paths, thai_obs_status_path=status_path, strict_thai_obs=False) is True
+    )
+    assert "[WARN] thai_obs_status: error" in capsys.readouterr().out
+    assert (
+        run_sanity_checks(**paths, thai_obs_status_path=status_path, strict_thai_obs=True) is False
+    )
+
+    # 3. Corrupt JSON always fails regardless of strict_thai_obs
+    status_path.write_text("{corrupt", encoding="utf-8")
+    assert (
+        run_sanity_checks(**paths, thai_obs_status_path=status_path, strict_thai_obs=False)
+        is False
+    )
+    assert (
+        run_sanity_checks(**paths, thai_obs_status_path=status_path, strict_thai_obs=True) is False
+    )
+
+

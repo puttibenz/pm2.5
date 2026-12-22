@@ -33,6 +33,10 @@ DEFAULT_FEATURE_LIST_PATH = REPO_ROOT / "artifacts" / "feature_list.json"
 DEFAULT_MANIFEST_PATH = REPO_ROOT / "artifacts" / "model_manifest.json"
 DEFAULT_ACI_STATE_PATH = REPO_ROOT / "predictions" / "aci_state.json"
 DEFAULT_FIRMS_STATUS_PATH = REPO_ROOT / "data" / "processed" / "firms_status.json"
+DEFAULT_THAI_OBS_STATUS_PATH = REPO_ROOT / "data" / "processed" / "thai_obs_status.json"
+DEFAULT_THAI_OBS_PATH = REPO_ROOT / "data" / "processed" / "thai_observations.csv"
+DEFAULT_AIR4THAI_STATIONS_PATH = REPO_ROOT / "data" / "processed" / "air4thai_stations_latest.csv"
+DEFAULT_THAI_VAL_METRICS_PATH = REPO_ROOT / "predictions" / "thai_validation_metrics.csv"
 
 MIN_PRED_ROWS_PER_PROVINCE = 144
 REQUIRED_METRICS_COLS = [
@@ -874,6 +878,143 @@ def _check_firms_status(
     return f"firms_status: {status} (source={src}, rows={rows})"
 
 
+def _check_thai_obs_status(
+    status_path: Path,
+    errors: list[str],
+    *,
+    strict_thai_obs: bool = False,
+) -> str | None:
+    if not status_path.exists():
+        if strict_thai_obs:
+            errors.append(f"thai_obs_status.json not found: {status_path}")
+        return None
+
+    try:
+        payload = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"Failed to parse thai_obs_status.json ({status_path}): {exc}")
+        return None
+
+    if not isinstance(payload, dict):
+        errors.append("thai_obs_status.json root must be a JSON object")
+        return None
+
+    status = payload.get("status")
+    if status not in {"ok", "partial", "error"}:
+        errors.append(
+            f"thai_obs_status.json invalid status={status!r} (expected ok/partial/error)"
+        )
+        return None
+
+    raw_air = payload.get("air4thai")
+    raw_gis = payload.get("gistda")
+    air_info: dict[str, object] = raw_air if isinstance(raw_air, dict) else {}
+    gis_info: dict[str, object] = raw_gis if isinstance(raw_gis, dict) else {}
+    air_st = air_info.get("status", "unknown")
+    gis_st = gis_info.get("status", "unknown")
+
+    if status == "error":
+        msg = (
+            f"air4thai={air_info.get('error') or air_st}, "
+            f"gistda={gis_info.get('error') or gis_st}"
+        )
+        if strict_thai_obs:
+            errors.append(f"thai_obs_status.json reports total failure: {msg}")
+        else:
+            print(f"  [WARN] thai_obs_status: error ({msg})")
+        return "thai_obs_status: error (soft-warn)"
+
+    if status == "partial":
+        print(f"  [WARN] thai_obs_status: partial (air4thai={air_st}, gistda={gis_st})")
+        return f"thai_obs_status: partial (air4thai={air_st}, gistda={gis_st})"
+
+    return (
+        f"thai_obs_status: ok (air4thai_fresh={air_info.get('stations_fresh', 0)}, "
+        f"gistda_provs={gis_info.get('provinces_matched', 0)})"
+    )
+
+
+def _check_thai_obs_csvs(
+    obs_path: Path,
+    stations_path: Path,
+    val_metrics_path: Path,
+    errors: list[str],
+) -> str | None:
+    checked_parts: list[str] = []
+    if obs_path.exists() and obs_path.stat().st_size > 0:
+        try:
+            obs_df = pd.read_csv(obs_path)
+        except Exception as exc:
+            errors.append(f"Failed to read thai_observations.csv ({obs_path}): {exc}")
+        else:
+            req = {"obs_date", "Province"}
+            if not req.issubset(obs_df.columns):
+                errors.append(
+                    f"thai_observations.csv missing required columns: {sorted(req - set(obs_df.columns))}"
+                )
+            else:
+                for col in (
+                    "air4thai_primary_pm25",
+                    "air4thai_median_pm25",
+                    "air4thai_max_pm25",
+                    "gistda_pm25_1h",
+                    "gistda_pm25_24h",
+                ):
+                    if col in obs_df.columns:
+                        vals = pd.to_numeric(obs_df[col], errors="coerce").dropna()
+                        if not vals.empty and ((~np.isfinite(vals)).any() or (vals < 0.0).any()):
+                            errors.append(
+                                f"thai_observations.csv has negative or non-finite values in {col}"
+                            )
+                checked_parts.append(f"obs={len(obs_df)}")
+
+    if stations_path.exists() and stations_path.stat().st_size > 0:
+        try:
+            stn_df = pd.read_csv(stations_path)
+        except Exception as exc:
+            errors.append(f"Failed to read air4thai_stations_latest.csv ({stations_path}): {exc}")
+        else:
+            req_stn = {"Province", "station_id", "is_fresh", "pm25_24h"}
+            if not req_stn.issubset(stn_df.columns):
+                errors.append(
+                    f"air4thai_stations_latest.csv missing columns: {sorted(req_stn - set(stn_df.columns))}"
+                )
+            else:
+                vals = pd.to_numeric(stn_df["pm25_24h"], errors="coerce").dropna()
+                if not vals.empty and ((~np.isfinite(vals)).any() or (vals < 0.0).any()):
+                    errors.append("air4thai_stations_latest.csv has negative/non-finite pm25_24h")
+                checked_parts.append(f"stations={len(stn_df)}")
+
+    if val_metrics_path.exists() and val_metrics_path.stat().st_size > 0:
+        try:
+            val_df = pd.read_csv(val_metrics_path)
+        except Exception as exc:
+            errors.append(
+                f"Failed to read thai_validation_metrics.csv ({val_metrics_path}): {exc}"
+            )
+        else:
+            req_val = {"obs_date", "Province"}
+            if not req_val.issubset(val_df.columns):
+                errors.append(
+                    f"thai_validation_metrics.csv missing columns: {sorted(req_val - set(val_df.columns))}"
+                )
+            else:
+                for col in (
+                    "abs_err_xgb_vs_air4thai_primary",
+                    "abs_err_cams_vs_air4thai_primary",
+                    "abs_err_xgb_vs_gistda_24h",
+                ):
+                    if col in val_df.columns:
+                        vals = pd.to_numeric(val_df[col], errors="coerce").dropna()
+                        if not vals.empty and ((~np.isfinite(vals)).any() or (vals < 0.0).any()):
+                            errors.append(
+                                f"thai_validation_metrics.csv has invalid values in {col}"
+                            )
+                checked_parts.append(f"val_rows={len(val_df)}")
+
+    return f"thai_obs_csvs: {', '.join(checked_parts)}" if checked_parts else None
+
+
 def run_sanity_checks(
     pred_path: Path | str | None = None,
     shap_path: Path | str | None = None,
@@ -886,10 +1027,12 @@ def run_sanity_checks(
     aci_state_path: Path | str | None = None,
     metrics_path: Path | str | None = None,
     firms_status_path: Path | str | None = None,
+    thai_obs_status_path: Path | str | None = None,
     check_freshness: bool = False,
     max_age_hours: float = 36.0,
     require_probabilistic: bool = False,
     strict_firms: bool = False,
+    strict_thai_obs: bool = False,
     now_th: pd.Timestamp | datetime | str | None = None,
 ) -> bool:
     """
@@ -987,6 +1130,34 @@ def run_sanity_checks(
             DEFAULT_FIRMS_STATUS_PATH, errors, strict_firms=False
         )
 
+    thai_status_summary: str | None = None
+    if thai_obs_status_path is not None:
+        thai_status_summary = _check_thai_obs_status(
+            Path(thai_obs_status_path), errors, strict_thai_obs=strict_thai_obs
+        )
+    elif strict_thai_obs:
+        thai_status_summary = _check_thai_obs_status(
+            DEFAULT_THAI_OBS_STATUS_PATH, errors, strict_thai_obs=True
+        )
+    elif (
+        pred_path is None
+        and history_path is None
+        and dashboard_path is None
+        and DEFAULT_THAI_OBS_STATUS_PATH.exists()
+    ):
+        thai_status_summary = _check_thai_obs_status(
+            DEFAULT_THAI_OBS_STATUS_PATH, errors, strict_thai_obs=False
+        )
+
+    thai_csv_summary: str | None = None
+    if pred_path is None and history_path is None and dashboard_path is None:
+        thai_csv_summary = _check_thai_obs_csvs(
+            DEFAULT_THAI_OBS_PATH,
+            DEFAULT_AIR4THAI_STATIONS_PATH,
+            DEFAULT_THAI_VAL_METRICS_PATH,
+            errors,
+        )
+
     if errors:
         print(f"Sanity check FAILED ({len(errors)} issue(s)):")
         for err in errors:
@@ -1002,6 +1173,8 @@ def run_sanity_checks(
         metrics_summary,
         aci_summary,
         firms_summary,
+        thai_status_summary,
+        thai_csv_summary,
     ):
         if item:
             print(f"  [PASS] {item}")
@@ -1021,6 +1194,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--manifest-path", type=Path, default=None)
     parser.add_argument("--aci-state-path", type=Path, default=None)
     parser.add_argument("--firms-status-path", type=Path, default=None)
+    parser.add_argument("--thai-obs-status-path", type=Path, default=None)
     parser.add_argument(
         "--check-freshness",
         action="store_true",
@@ -1042,6 +1216,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail if firms_status.json is missing or reports status='error'.",
     )
+    parser.add_argument(
+        "--strict-thai-obs",
+        action="store_true",
+        help="Fail if thai_obs_status.json is missing or reports status='error'.",
+    )
     args = parser.parse_args(argv)
 
     passed = run_sanity_checks(
@@ -1054,10 +1233,12 @@ def main(argv: list[str] | None = None) -> int:
         manifest_path=args.manifest_path,
         aci_state_path=args.aci_state_path,
         firms_status_path=args.firms_status_path,
+        thai_obs_status_path=args.thai_obs_status_path,
         check_freshness=args.check_freshness,
         max_age_hours=args.max_age_hours,
         require_probabilistic=args.require_probabilistic,
         strict_firms=args.strict_firms,
+        strict_thai_obs=args.strict_thai_obs,
     )
     return 0 if passed else 1
 
