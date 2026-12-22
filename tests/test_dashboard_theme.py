@@ -1211,3 +1211,174 @@ def test_live_metrics_n_samples_prob_weighting_and_h1_openmeteo_mask() -> None:
     )
     assert _weighted_mean(mix, "picp_90", w_col="n_samples_prob") == pytest.approx(0.75)
 
+
+def test_thai_ground_truth_card_and_validation_summary_and_apptest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Light/Dark Air4Thai card (with HTML escape & stale fallback), summary helper, and AppTest."""
+    import json
+
+    from app.ui.data_loader import summarize_thai_validation
+
+    # 1. Card renders cleanly in Light & Dark modes and escapes station names
+    rendered_html: list[str] = []
+    obs_sample = {
+        "air4thai_primary_pm25": 15.8,
+        "air4thai_primary_station_id": "36t",
+        "air4thai_primary_station_name": "รร.ยุพราช <script>",
+        "air4thai_primary_distance_km": 0.6,
+        "air4thai_primary_obs_dt": "2026-12-22 17:00:00",
+        "air4thai_median_pm25": 21.8,
+        "air4thai_max_pm25": 29.1,
+        "air4thai_max_station_name": "รพ.แม่แจ่ม",
+        "air4thai_fresh_stations": 6,
+        "air4thai_total_stations": 6,
+        "gistda_pm25_1h": 21.9,
+        "gistda_pm25_24h": 22.0,
+    }
+    with monkeypatch.context() as mp:
+        mp.setattr(components.st, "markdown", lambda body, **kwargs: rendered_html.append(str(body)))
+        for dark in (False, True):
+            rendered_html.clear()
+            components.render_simple_thai_ground_truth_card("Chiang Mai", obs_sample, dark_mode=dark)
+            assert len(rendered_html) == 1
+            body = rendered_html[0]
+            assert "15.8" in body
+            assert "29.1" in body
+            assert "GISTDA" in body
+            assert "<script>" not in body
+            assert "&lt;script&gt;" in body
+            assert "\n\n" not in body
+
+        # All-stale Air4Thai fallback still renders cleanly when GISTDA is present
+        rendered_html.clear()
+        components.render_simple_thai_ground_truth_card(
+            "Mae Hong Son",
+            {
+                "air4thai_primary_pm25": np.nan,
+                "air4thai_fresh_stations": 0,
+                "air4thai_total_stations": 3,
+                "gistda_pm25_24h": 27.1,
+                "gistda_obs_dt": "2026-12-22 17:00:00",
+            },
+            dark_mode=False,
+        )
+        assert len(rendered_html) == 1
+        assert "ยังไม่มีสถานี Air4Thai" in rendered_html[0]
+        assert "27.1" in rendered_html[0]
+
+    # 2. summarize_thai_validation aggregates MAE, Bias, and Samples
+    val_df = pd.DataFrame(
+        [
+            {
+                "obs_date": "2026-12-22",
+                "Province": "Chiang Mai",
+                "bias_xgb_vs_air4thai_primary": 4.0,
+                "abs_err_xgb_vs_air4thai_primary": 4.0,
+                "bias_cams_vs_air4thai_primary": 2.0,
+                "abs_err_cams_vs_air4thai_primary": 2.0,
+                "bias_xgb_vs_air4thai_median": -1.0,
+                "abs_err_xgb_vs_air4thai_median": 1.0,
+                "bias_cams_vs_air4thai_median": -0.5,
+                "abs_err_cams_vs_air4thai_median": 0.5,
+                "bias_xgb_vs_gistda_24h": 2.5,
+                "abs_err_xgb_vs_gistda_24h": 2.5,
+                "bias_xgb_vs_gistda_1h": 1.5,
+                "abs_err_xgb_vs_gistda_1h": 1.5,
+            },
+            {
+                "obs_date": "2026-12-22",
+                "Province": "Nan",
+                "bias_xgb_vs_air4thai_primary": -2.0,
+                "abs_err_xgb_vs_air4thai_primary": 2.0,
+                "bias_cams_vs_air4thai_primary": -4.0,
+                "abs_err_cams_vs_air4thai_primary": 4.0,
+                "bias_xgb_vs_air4thai_median": 3.0,
+                "abs_err_xgb_vs_air4thai_median": 3.0,
+                "bias_cams_vs_air4thai_median": 1.5,
+                "abs_err_cams_vs_air4thai_median": 1.5,
+                "bias_xgb_vs_gistda_24h": -0.5,
+                "abs_err_xgb_vs_gistda_24h": 0.5,
+                "bias_xgb_vs_gistda_1h": 0.5,
+                "abs_err_xgb_vs_gistda_1h": 0.5,
+            },
+        ]
+    )
+    summary = summarize_thai_validation(val_df)
+    assert summary["n_days"] == 1
+    assert summary["metrics"]["xgb_vs_air4thai_primary"]["mae"] == pytest.approx(3.0)
+    assert summary["metrics"]["xgb_vs_air4thai_primary"]["bias"] == pytest.approx(1.0)
+    assert len(summary["chart_df"]) == 6
+
+    # 3. End-to-end AppTest with env-overridden Thai files (Simple Today + Expert Tab 5)
+    obs_csv = tmp_path / "thai_observations.csv"
+    stn_csv = tmp_path / "air4thai_stations_latest.csv"
+    val_csv = tmp_path / "thai_validation_metrics.csv"
+    stat_json = tmp_path / "thai_obs_status.json"
+
+    pd.DataFrame(
+        [
+            {
+                "obs_date": "2026-12-22",
+                "Province": "Chiang Mai",
+                **obs_sample,
+                "air4thai_primary_station_name": "รร.ยุพราชวิทยาลัย",
+                "gistda_obs_dt": "2026-12-22 17:00:00",
+            }
+        ]
+    ).to_csv(obs_csv, index=False)
+    pd.DataFrame(
+        [
+            {
+                "Province": "Chiang Mai",
+                "station_id": "36t",
+                "name_th": "รร.ยุพราชวิทยาลัย",
+                "area_th": "อ.เมือง, เชียงใหม่",
+                "lat": 18.79,
+                "lon": 98.98,
+                "distance_km": 0.6,
+                "obs_dt": "2026-12-22 17:00:00",
+                "age_hours": 0.3,
+                "is_fresh": True,
+                "is_primary": True,
+                "pm25_24h": 15.8,
+                "aqi": 28.0,
+            }
+        ]
+    ).to_csv(stn_csv, index=False)
+    val_df.to_csv(val_csv, index=False)
+    stat_json.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "status": "ok",
+                "obs_date": "2026-12-22",
+                "air4thai": {"status": "ok", "stations_fresh": 21, "stations_matched": 22, "aia_tls_fallback_used": True},
+                "gistda": {"status": "ok", "provinces_matched": 8},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PM25_THAI_OBSERVATIONS_PATH", str(obs_csv))
+    monkeypatch.setenv("PM25_AIR4THAI_STATIONS_PATH", str(stn_csv))
+    monkeypatch.setenv("PM25_THAI_VALIDATION_METRICS_PATH", str(val_csv))
+    monkeypatch.setenv("PM25_THAI_OBS_STATUS_PATH", str(stat_json))
+
+    at = AppTest.from_file(str(REPO_ROOT / "app" / "main.py"), default_timeout=60)
+    at.run()
+    assert not at.exception
+    assert not at.error
+    simple_md = "\n".join(m.value for m in at.markdown)
+    assert "thai-ground-truth-card" in simple_md
+
+    expert_toggles = [t for t in at.toggle if "ผู้เชี่ยวชาญ" in t.label]
+    expert_toggles[0].set_value(True).run()
+    at.session_state["expert_active_tab"] = app_main.EXPERT_TAB_PERF
+    at.run()
+    assert not at.exception
+    assert not at.error
+    expert_md = "\n".join(m.value for m in at.markdown)
+    assert "Thai Ground-Truth Cross-Check" in expert_md
+
+

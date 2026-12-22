@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
@@ -453,6 +455,124 @@ def render_simple_air_summary(
             ci90_upper_max=ci90_upper_max_24h if has_upper else None,
             dark_mode=dark_mode,
         )
+
+
+def render_simple_thai_ground_truth_card(
+    province: str,
+    obs_row: pd.Series | Mapping[str, Any],
+    *,
+    dark_mode: bool = False,
+) -> None:
+    """Render compact Thai official ground-truth comparison card (Air4Thai + GISTDA)."""
+    pal = get_theme_palette(dark_mode)
+    prov_th = get_province_display_name(province)
+
+    def _get(key: str) -> Any:
+        return obs_row.get(key) if isinstance(obs_row, Mapping) else (obs_row[key] if key in obs_row else None)
+
+    def _opt_float(key: str) -> float | None:
+        raw = _get(key)
+        try:
+            v = float(raw)
+            return v if np.isfinite(v) else None
+        except (TypeError, ValueError):
+            return None
+
+    primary_val = _opt_float("air4thai_primary_pm25")
+    median_val = _opt_float("air4thai_median_pm25")
+    max_val = _opt_float("air4thai_max_pm25")
+    dist_km = _opt_float("air4thai_primary_distance_km")
+    fresh_n = _opt_float("air4thai_fresh_stations")
+    total_n = _opt_float("air4thai_total_stations")
+    gistda_24h = _opt_float("gistda_pm25_24h")
+    gistda_1h = _opt_float("gistda_pm25_1h")
+
+    if primary_val is None and gistda_24h is None and gistda_1h is None:
+        return
+
+    raw_stn_name = _get("air4thai_primary_station_name")
+    stn_name = html.escape(str(raw_stn_name).strip()) if pd.notna(raw_stn_name) and str(raw_stn_name).strip() else "สถานีหลัก"
+    raw_stn_id = _get("air4thai_primary_station_id")
+    stn_id = html.escape(str(raw_stn_id).strip()) if pd.notna(raw_stn_id) and str(raw_stn_id).strip() else ""
+    raw_max_name = _get("air4thai_max_station_name")
+    max_name = html.escape(str(raw_max_name).strip()) if pd.notna(raw_max_name) and str(raw_max_name).strip() else ""
+
+    raw_obs_dt = _get("air4thai_primary_obs_dt") or _get("gistda_obs_dt")
+    obs_ts = pd.to_datetime(raw_obs_dt, errors="coerce")
+    obs_time_txt = f" · อัปเดต {format_thai_datetime(obs_ts)}" if pd.notna(obs_ts) else ""
+
+    fresh_txt = ""
+    if fresh_n is not None and total_n is not None and int(total_n) > 0:
+        fresh_txt = f" · สถานีปกติ {int(fresh_n)}/{int(total_n)} จุด"
+
+    if primary_val is not None:
+        info_a4t = classify_pm25(primary_val)
+        accent = info_a4t["hex_color"]
+        dist_txt = f" (ห่าง {dist_km:.1f} กม.)" if dist_km is not None else ""
+        id_txt = f" [{stn_id}]" if stn_id else ""
+        air_block = (
+            f"<div style=\"display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px;\">"
+            f"<span style=\"font-size: 24px; font-weight: 800; color: {pal['text_primary']}; font-family: 'Plus Jakarta Sans', sans-serif;\">{primary_val:.1f}</span>"
+            f"<span style=\"font-size: 12px; font-weight: 600; color: {pal['text_muted']};\">µg/m³ (เฉลี่ย 24 ชม.)</span>"
+            f"{render_pcd_pill_html(info_a4t, dark_mode=dark_mode, include_aqi=True, font_size_px=11)}"
+            f"</div>"
+            f"<div style=\"margin-top: 4px; font-size: 12.5px; color: {pal['text_body']};\">"
+            f"สถานีใกล้ตัวเมืองสุด: <b>{stn_name}</b>{id_txt}{dist_txt}"
+            f"</div>"
+        )
+    else:
+        accent = pal["border_card"]
+        air_block = (
+            f"<div style=\"font-size: 13px; font-weight: 600; color: {pal['text_muted']};\">"
+            f"⚠️ ยังไม่มีสถานี Air4Thai ในจ.{prov_th} ที่อัปเดตภายใน 24 ชม. ล่าสุด"
+            f"</div>"
+        )
+
+    extras: list[str] = []
+    if (
+        max_val is not None
+        and (primary_val is None or max_val > primary_val + 0.5)
+        and (fresh_n is None or int(fresh_n) > 1)
+    ):
+        max_loc = f" ({max_name})" if max_name else ""
+        extras.append(f"🔺 สูงสุดในจังหวัด: <b>{max_val:.1f}</b> µg/m³{max_loc}")
+    if median_val is not None and fresh_n is not None and int(fresh_n) > 1:
+        extras.append(f"📊 ค่ากลางจังหวัด: <b>{median_val:.1f}</b> µg/m³")
+    if gistda_24h is not None:
+        g1_txt = f" (ราย ชม. {gistda_1h:.1f})" if gistda_1h is not None else ""
+        extras.append(f"🛰️ ดาวเทียม GISTDA 24 ชม.: <b>{gistda_24h:.1f}</b> µg/m³{g1_txt}")
+
+    extras_html = (
+        f"<div style=\"margin-top: 8px; padding-top: 8px; border-top: 1px solid {pal['border_subtle']}; "
+        f"display: flex; flex-wrap: wrap; gap: 14px; font-size: 12.5px; color: {pal['text_body']};\">"
+        + "".join(f"<span>{item}</span>" for item in extras)
+        + "</div>"
+        if extras
+        else ""
+    )
+
+    st.markdown(
+        clean_html(f"""
+        <div class="thai-ground-truth-card" style="background: {pal['bg_card']};
+                    border: 1px solid {pal['border_card']};
+                    border-left: 5px solid {accent};
+                    box-shadow: {pal['shadow_card']};
+                    padding: 15px 20px;
+                    border-radius: 14px;
+                    margin-bottom: 14px;
+                    font-family: 'Prompt', sans-serif;">
+          <div style="font-size: 12.5px; font-weight: 700; color: {pal['text_muted']}; margin-bottom: 6px;">
+            📍 เทียบค่าจากสถานีตรวจวัดจริง Air4Thai (กรมควบคุมมลพิษ) · จ.{prov_th}{obs_time_txt}{fresh_txt}
+          </div>
+          {air_block}
+          {extras_html}
+          <div style="margin-top: 7px; font-size: 11px; color: {pal['text_muted']};">
+            ℹ️ ค่าหลักและพยากรณ์ 7 วันด้านบนอ้างอิงแบบจำลอง Open-Meteo (CAMS ~45 กม.) · แถบนี้แสดงค่าตรวจวัดจริงจากสถานี คพ. และดาวเทียม GISTDA เพื่อเปรียบเทียบ
+          </div>
+        </div>
+        """),
+        unsafe_allow_html=True,
+    )
 
 
 def render_alert_section(

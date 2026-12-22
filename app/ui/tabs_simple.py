@@ -12,13 +12,16 @@ try:
         get_plain_shap_factors_html,
         render_province_overview,
         render_simple_air_summary,
+        render_simple_thai_ground_truth_card,
         summarize_nearby_hotspots,
     )
     from app.ui.charts import plot_7day_forecast, plot_hotspot_priority_map
     from app.ui.data_loader import (
         _resolve_shap_explain_context,
         filter_firms_by_days,
+        load_air4thai_stations,
         load_shap_data,
+        load_thai_observations,
         resolve_firms_available_days,
     )
     from app.ui.theme import (
@@ -40,13 +43,16 @@ except ImportError:  # pragma: no cover
         get_plain_shap_factors_html,
         render_province_overview,
         render_simple_air_summary,
+        render_simple_thai_ground_truth_card,
         summarize_nearby_hotspots,
     )
     from ui.charts import plot_7day_forecast, plot_hotspot_priority_map
     from ui.data_loader import (
         _resolve_shap_explain_context,
         filter_firms_by_days,
+        load_air4thai_stations,
         load_shap_data,
+        load_thai_observations,
         resolve_firms_available_days,
     )
     from ui.theme import (
@@ -152,6 +158,44 @@ def render_simple_dashboard(
                 updated_dt=pd.Timestamp(latest["Datetime"]),
                 dark_mode=dark_mode,
             )
+
+            thai_obs_df = load_thai_observations()
+            if not thai_obs_df.empty:
+                prov_thai_obs = thai_obs_df[thai_obs_df["Province"] == province].sort_values("obs_date")
+                if not prov_thai_obs.empty:
+                    render_simple_thai_ground_truth_card(
+                        province=province,
+                        obs_row=prov_thai_obs.iloc[-1],
+                        dark_mode=dark_mode,
+                    )
+
+            air4thai_stns = load_air4thai_stations()
+            if not air4thai_stns.empty:
+                prov_stns = (
+                    air4thai_stns[air4thai_stns["Province"] == province]
+                    .sort_values(["distance_km", "station_id"])
+                    .copy()
+                )
+                if not prov_stns.empty:
+                    n_fresh_s = int(prov_stns["is_fresh"].sum()) if "is_fresh" in prov_stns.columns else 0
+                    with st.expander(
+                        f"📍 ดูรายสถานี Air4Thai ในจ.{prov_th} ({n_fresh_s}/{len(prov_stns)} สถานีปกติ)",
+                        expanded=False,
+                    ):
+                        disp_stns = pd.DataFrame(
+                            {
+                                "รหัส": prov_stns["station_id"],
+                                "ชื่อสถานี": prov_stns.get("name_th", ""),
+                                "ระยะห่าง (กม.)": prov_stns.get("distance_km", np.nan),
+                                "PM2.5 เฉลี่ย 24 ชม. (µg/m³)": prov_stns.get("pm25_24h", np.nan),
+                                "Thai AQI": prov_stns.get("aqi", np.nan),
+                                "อัปเดตล่าสุด": prov_stns.get("obs_dt", ""),
+                                "สถานะ": prov_stns["is_fresh"].map(
+                                    lambda ok: "✅ ปกติ" if bool(ok) else "⚠️ ค้าง >24 ชม."
+                                ),
+                            }
+                        )
+                        st.dataframe(disp_stns.round(1), width="stretch", hide_index=True)
 
             shap_df = load_shap_data()
             explained_dt, pm25_latest_pred, X_latest_full, explained_horizon_h = _resolve_shap_explain_context(

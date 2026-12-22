@@ -40,12 +40,17 @@ try:
         _weighted_rmse,
         filter_firms_by_days,
         load_aci_state,
+        load_air4thai_stations,
         load_backtest_metrics,
         load_model_metrics,
         load_predictions_history,
         load_probabilistic_backtest_metrics,
         load_shap_data,
+        load_thai_obs_status,
+        load_thai_observations,
+        load_thai_validation_metrics,
         resolve_firms_available_days,
+        summarize_thai_validation,
     )
     from app.ui.theme import (
         HOURLY_AQI_DISCLAIMER_TH,
@@ -89,12 +94,17 @@ except ImportError:  # pragma: no cover
         _weighted_rmse,
         filter_firms_by_days,
         load_aci_state,
+        load_air4thai_stations,
         load_backtest_metrics,
         load_model_metrics,
         load_predictions_history,
         load_probabilistic_backtest_metrics,
         load_shap_data,
+        load_thai_obs_status,
+        load_thai_observations,
+        load_thai_validation_metrics,
         resolve_firms_available_days,
+        summarize_thai_validation,
     )
     from ui.theme import (
         HOURLY_AQI_DISCLAIMER_TH,
@@ -634,6 +644,11 @@ def render_expert_dashboard(
                     eval_df.loc[eval_df["horizon_h"] <= 1, ["mae_openmeteo", "rmse_openmeteo"]] = np.nan
 
                 st.markdown("### 📡 Live Forecast Evaluation")
+                st.caption(
+                    "ℹ️ ฐานข้อมูลหลักสำหรับเทรนและประเมินผลแบบ Live ด้านล่างอ้างอิงจาก "
+                    "**Open-Meteo Air Quality (CAMS Global Model Analysis ~45 กม.)** "
+                    "ดูการเทียบกับสถานีตรวจวัดภาคพื้นดินของไทย (Air4Thai & GISTDA) ได้ที่หัวข้อด้านล่าง"
+                )
                 if eval_df.empty:
                     st.info(
                         "⏳ ระบบเพิ่งอัปเกรดเป็น long-format multi-horizon — "
@@ -1060,5 +1075,172 @@ def render_expert_dashboard(
                                 f"| อัปเดตสะสม: {total_updates:,} ครั้ง ({len(aci_df)} states)"
                             )
                             st.dataframe(aci_df.round(4), width="stretch", hide_index=True)
+
+                # Block 4: Thai Official Ground-Truth Cross-Check (Air4Thai PCD + GISTDA PM2.5)
+                st.divider()
+                st.markdown("### 🇹🇭 Thai Ground-Truth Cross-Check (Air4Thai & GISTDA)")
+                thai_status = load_thai_obs_status()
+                if thai_status is not None:
+                    raw_a4t = thai_status.get("air4thai")
+                    raw_gis = thai_status.get("gistda")
+                    a4t_meta: dict[str, object] = raw_a4t if isinstance(raw_a4t, dict) else {}
+                    gis_meta: dict[str, object] = raw_gis if isinstance(raw_gis, dict) else {}
+                    aia_txt = " · AIA TLS" if a4t_meta.get("aia_tls_fallback_used") else ""
+                    st.caption(
+                        f"สถานะล่าสุด ({thai_status.get('obs_date', '-')}) — "
+                        f"Overall: `{thai_status.get('status', 'unknown')}` | "
+                        f"Air4Thai: `{a4t_meta.get('status', '-')}` "
+                        f"({a4t_meta.get('stations_fresh', 0)}/{a4t_meta.get('stations_matched', 0)} สถานีสด{aia_txt}) | "
+                        f"GISTDA: `{gis_meta.get('status', '-')}` ({gis_meta.get('provinces_matched', 0)}/8 จังหวัด)"
+                    )
+
+                thai_obs_df = load_thai_observations()
+                thai_val_df = load_thai_validation_metrics()
+                air4thai_stns_df = load_air4thai_stations()
+
+                if thai_obs_df.empty and thai_val_df.empty:
+                    st.info(
+                        "⏳ ยังไม่มีข้อมูลอ้างอิงจากสถานี Air4Thai และ GISTDA ในคลัง — "
+                        "ระบบจะดึงและบันทึกอัตโนมัติในรอบ Daily Workflow ถัดไป (17:17 น.)"
+                    )
+                else:
+                    if not thai_obs_df.empty:
+                        latest_obs_date = str(thai_obs_df["obs_date"].max())
+                        latest_thai = (
+                            thai_obs_df[thai_obs_df["obs_date"] == latest_obs_date]
+                            .sort_values("Province")
+                            .copy()
+                        )
+                        st.markdown(f"#### 📍 ค่าเปรียบเทียบล่าสุด 8 จังหวัดภาคเหนือ ({latest_obs_date})")
+                        snap_tbl = pd.DataFrame(
+                            {
+                                "จังหวัด": latest_thai["Province"].map(get_province_display_name),
+                                "สถานีหลัก Air4Thai": latest_thai.apply(
+                                    lambda r: (
+                                        f"{r.get('air4thai_primary_station_id', '-')} "
+                                        f"({float(r['air4thai_primary_distance_km']):.1f} กม.)"
+                                        if pd.notna(r.get("air4thai_primary_station_id"))
+                                        and pd.notna(r.get("air4thai_primary_distance_km"))
+                                        else "-"
+                                    ),
+                                    axis=1,
+                                ),
+                                "Air4Thai Primary 24h": latest_thai.get("air4thai_primary_pm25", np.nan),
+                                "Air4Thai Median 24h": latest_thai.get("air4thai_median_pm25", np.nan),
+                                "Air4Thai Max 24h": latest_thai.get("air4thai_max_pm25", np.nan),
+                                "GISTDA 24h": latest_thai.get("gistda_pm25_24h", np.nan),
+                                "GISTDA 1h": latest_thai.get("gistda_pm25_1h", np.nan),
+                                "สถานีสด": latest_thai.apply(
+                                    lambda r: (
+                                        f"{int(r['air4thai_fresh_stations'])}/{int(r['air4thai_total_stations'])}"
+                                        if pd.notna(r.get("air4thai_fresh_stations"))
+                                        and pd.notna(r.get("air4thai_total_stations"))
+                                        else "-"
+                                    ),
+                                    axis=1,
+                                ),
+                            }
+                        )
+                        st.dataframe(snap_tbl.round(1), width="stretch", hide_index=True)
+
+                    val_summary = summarize_thai_validation(thai_val_df)
+                    val_metrics = val_summary["metrics"] if isinstance(val_summary.get("metrics"), dict) else {}
+                    val_chart_df = val_summary.get("chart_df")
+                    n_val_days = int(val_summary.get("n_days", 0)) if isinstance(val_summary.get("n_days"), int) else 0
+
+                    if isinstance(val_chart_df, pd.DataFrame) and not val_chart_df.empty:
+                        st.markdown(
+                            f"#### 📊 สถิติความคลาดเคลื่อนสะสมเทียบสถานีจริง ({n_val_days} วัน — เทียบตรงหน่วย 24h/1h)"
+                        )
+                        m_xgb_a4t = val_metrics.get("xgb_vs_air4thai_primary", {})
+                        m_cams_a4t = val_metrics.get("cams_vs_air4thai_primary", {})
+                        m_xgb_gis = val_metrics.get("xgb_vs_gistda_24h", {})
+
+                        tk1, tk2, tk3, tk4 = st.columns(4)
+                        tk1.metric(
+                            "MAE: XGBoost vs Air4Thai (24h)",
+                            f"{m_xgb_a4t['mae']:.2f} µg/m³" if m_xgb_a4t.get("mae") is not None else "N/A",
+                            delta=f"n={m_xgb_a4t.get('n', 0)}",
+                            delta_color="off",
+                        )
+                        tk2.metric(
+                            "MAE: CAMS vs Air4Thai (24h)",
+                            f"{m_cams_a4t['mae']:.2f} µg/m³" if m_cams_a4t.get("mae") is not None else "N/A",
+                            delta=f"n={m_cams_a4t.get('n', 0)}",
+                            delta_color="off",
+                        )
+                        tk3.metric(
+                            "Bias: XGBoost − Air4Thai",
+                            f"{m_xgb_a4t['bias']:+.2f} µg/m³" if m_xgb_a4t.get("bias") is not None else "N/A",
+                        )
+                        tk4.metric(
+                            "MAE: XGBoost vs GISTDA (24h)",
+                            f"{m_xgb_gis['mae']:.2f} µg/m³" if m_xgb_gis.get("mae") is not None else "N/A",
+                            delta=f"n={m_xgb_gis.get('n', 0)}",
+                            delta_color="off",
+                        )
+
+                        fig_thai_val = go.Figure()
+                        fig_thai_val.add_trace(
+                            go.Bar(
+                                name="MAE (µg/m³)",
+                                x=val_chart_df["Comparison"],
+                                y=val_chart_df["MAE (µg/m³)"],
+                                marker_color=pal["accent"],
+                            )
+                        )
+                        fig_thai_val.add_trace(
+                            go.Bar(
+                                name="Mean Bias (Pred − Obs)",
+                                x=val_chart_df["Comparison"],
+                                y=val_chart_df["Bias (µg/m³)"],
+                                marker_color=pal["forecast_line"],
+                            )
+                        )
+                        fig_thai_val.update_layout(
+                            title="เปรียบเทียบ MAE & Mean Bias กับสถานี Air4Thai และดาวเทียม GISTDA",
+                            barmode="group",
+                            xaxis_title="",
+                            yaxis_title="µg/m³",
+                            height=360,
+                            legend=dict(orientation="h", y=1.12),
+                        )
+                        _style_plotly_fig(fig_thai_val, pal)
+                        st.plotly_chart(fig_thai_val, width="stretch", theme=None)
+                    else:
+                        st.caption(
+                            "⏳ รอสะสมผลการจับคู่พยากรณ์ 24 ชม. กับสถานี Air4Thai / GISTDA "
+                            "(เริ่มบันทึกอัตโนมัติในรอบ `evaluate_daily.py` ถัดไป)"
+                        )
+
+                    if not air4thai_stns_df.empty:
+                        n_fresh_all = int(air4thai_stns_df["is_fresh"].sum()) if "is_fresh" in air4thai_stns_df.columns else 0
+                        with st.expander(
+                            f"📍 รายละเอียดสถานี Air4Thai ทั้ง 8 จังหวัด ({n_fresh_all}/{len(air4thai_stns_df)} สถานีปกติ)",
+                            expanded=False,
+                        ):
+                            stns_view = air4thai_stns_df.sort_values(
+                                ["Province", "distance_km", "station_id"]
+                            ).copy()
+                            stns_tbl = pd.DataFrame(
+                                {
+                                    "จังหวัด": stns_view["Province"].map(get_province_display_name),
+                                    "รหัส": stns_view["station_id"],
+                                    "ชื่อสถานี": stns_view.get("name_th", ""),
+                                    "ระยะห่าง (กม.)": stns_view.get("distance_km", np.nan),
+                                    "PM2.5 24h": stns_view.get("pm25_24h", np.nan),
+                                    "AQI": stns_view.get("aqi", np.nan),
+                                    "อัปเดตล่าสุด": stns_view.get("obs_dt", ""),
+                                    "สถานะ": stns_view.apply(
+                                        lambda r: (
+                                            "⭐ สถานีหลัก (ปกติ)"
+                                            if bool(r.get("is_primary"))
+                                            else ("✅ ปกติ" if bool(r.get("is_fresh")) else "⚠️ ค้าง >24 ชม.")
+                                        ),
+                                        axis=1,
+                                    ),
+                                }
+                            )
+                            st.dataframe(stns_tbl.round(1), width="stretch", hide_index=True)
             except Exception as e:
                 st.error(f"เกิดข้อผิดพลาดในการโหลดข้อมูลประสิทธิภาพโมเดล: {e}")

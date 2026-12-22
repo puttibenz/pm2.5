@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -297,6 +298,174 @@ def _load_aci_state_cached(path_str: str, mtime: float) -> dict | None:
 def load_aci_state() -> dict | None:
     path = ROOT / "predictions" / "aci_state.json"
     return _load_aci_state_cached(str(path), _file_mtime_key(path))
+
+
+@st.cache_data(show_spinner="📍 กำลังโหลดข้อมูลอ้างอิงฝั่งไทย...", ttl=1800)
+def _load_thai_observations_cached(path_str: str, mtime: float) -> pd.DataFrame:
+    _ = mtime
+    path = Path(path_str)
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    if df.empty or not {"obs_date", "Province"}.issubset(df.columns):
+        return pd.DataFrame()
+    df = df.copy()
+    df["obs_date"] = df["obs_date"].astype(str)
+    for col in (
+        "air4thai_primary_pm25",
+        "air4thai_primary_distance_km",
+        "air4thai_median_pm25",
+        "air4thai_max_pm25",
+        "air4thai_fresh_stations",
+        "air4thai_total_stations",
+        "gistda_pm25_1h",
+        "gistda_pm25_24h",
+    ):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
+def load_thai_observations() -> pd.DataFrame:
+    override = os.environ.get("PM25_THAI_OBSERVATIONS_PATH", "").strip()
+    path = Path(override) if override else (ROOT / "data" / "processed" / "thai_observations.csv")
+    return _load_thai_observations_cached(str(path), _file_mtime_key(path))
+
+
+@st.cache_data(show_spinner="📍 กำลังโหลดรายสถานี Air4Thai...", ttl=1800)
+def _load_air4thai_stations_cached(path_str: str, mtime: float) -> pd.DataFrame:
+    _ = mtime
+    path = Path(path_str)
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    if df.empty or not {"Province", "station_id"}.issubset(df.columns):
+        return pd.DataFrame()
+    df = df.copy()
+    for col in ("lat", "lon", "distance_km", "age_hours", "pm25_24h", "aqi"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    for bcol in ("is_fresh", "is_primary"):
+        if bcol in df.columns:
+            df[bcol] = df[bcol].astype(str).str.strip().str.lower().isin({"true", "1", "1.0"})
+    return df
+
+
+def load_air4thai_stations() -> pd.DataFrame:
+    override = os.environ.get("PM25_AIR4THAI_STATIONS_PATH", "").strip()
+    path = (
+        Path(override)
+        if override
+        else (ROOT / "data" / "processed" / "air4thai_stations_latest.csv")
+    )
+    return _load_air4thai_stations_cached(str(path), _file_mtime_key(path))
+
+
+@st.cache_data(show_spinner="🇹🇭 กำลังโหลดผลเทียบสถานีจริง...", ttl=1800)
+def _load_thai_validation_metrics_cached(path_str: str, mtime: float) -> pd.DataFrame:
+    _ = mtime
+    path = Path(path_str)
+    if not path.exists() or path.stat().st_size == 0:
+        return pd.DataFrame()
+    try:
+        df = pd.read_csv(path)
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
+    if df.empty or not {"obs_date", "Province"}.issubset(df.columns):
+        return pd.DataFrame()
+    df = df.copy()
+    df["obs_date"] = df["obs_date"].astype(str)
+    numeric_cols = [
+        c
+        for c in df.columns
+        if c not in {"obs_date", "Province", "eval_obs_dt_24h", "eval_obs_dt_1h", "air4thai_primary_station_id"}
+    ]
+    for col in numeric_cols:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
+def load_thai_validation_metrics() -> pd.DataFrame:
+    override = os.environ.get("PM25_THAI_VALIDATION_METRICS_PATH", "").strip()
+    path = (
+        Path(override)
+        if override
+        else (ROOT / "predictions" / "thai_validation_metrics.csv")
+    )
+    return _load_thai_validation_metrics_cached(str(path), _file_mtime_key(path))
+
+
+@st.cache_data(show_spinner=False, ttl=1800)
+def _load_thai_obs_status_cached(path_str: str, mtime: float) -> dict | None:
+    _ = mtime
+    path = Path(path_str)
+    if not path.exists() or path.stat().st_size == 0:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            payload = json.load(f)
+        return payload if isinstance(payload, dict) else None
+    except Exception:
+        return None
+
+
+def load_thai_obs_status() -> dict | None:
+    override = os.environ.get("PM25_THAI_OBS_STATUS_PATH", "").strip()
+    path = Path(override) if override else (ROOT / "data" / "processed" / "thai_obs_status.json")
+    return _load_thai_obs_status_cached(str(path), _file_mtime_key(path))
+
+
+def summarize_thai_validation(val_df: pd.DataFrame) -> dict[str, Any]:
+    """Summarize accumulated Thai ground-truth validation metrics across all matched rows."""
+    specs = (
+        ("xgb_vs_air4thai_primary", "XGBoost vs Air4Thai (Primary 24h)"),
+        ("cams_vs_air4thai_primary", "CAMS vs Air4Thai (Primary 24h)"),
+        ("xgb_vs_air4thai_median", "XGBoost vs Air4Thai (Median 24h)"),
+        ("cams_vs_air4thai_median", "CAMS vs Air4Thai (Median 24h)"),
+        ("xgb_vs_gistda_24h", "XGBoost vs GISTDA (24h)"),
+        ("xgb_vs_gistda_1h", "XGBoost vs GISTDA (1h)"),
+    )
+    metrics: dict[str, dict[str, float | int | None]] = {}
+    chart_rows: list[dict[str, object]] = []
+    if val_df is None or val_df.empty:
+        for key, _ in specs:
+            metrics[key] = {"mae": None, "bias": None, "n": 0}
+        return {"n_days": 0, "metrics": metrics, "chart_df": pd.DataFrame()}
+
+    n_days = int(val_df["obs_date"].dropna().nunique()) if "obs_date" in val_df.columns else 0
+    for key, label in specs:
+        abs_col = f"abs_err_{key}"
+        bias_col = f"bias_{key}"
+        if abs_col in val_df.columns and bias_col in val_df.columns:
+            abs_s = pd.to_numeric(val_df[abs_col], errors="coerce").dropna()
+            bias_s = pd.to_numeric(val_df[bias_col], errors="coerce").dropna()
+            n_valid = int(min(len(abs_s), len(bias_s)))
+            if n_valid > 0:
+                mae_v = float(abs_s.mean())
+                bias_v = float(bias_s.mean())
+                metrics[key] = {"mae": mae_v, "bias": bias_v, "n": n_valid}
+                chart_rows.append(
+                    {
+                        "Comparison": label,
+                        "MAE (µg/m³)": mae_v,
+                        "Bias (µg/m³)": bias_v,
+                        "Samples": n_valid,
+                    }
+                )
+                continue
+        metrics[key] = {"mae": None, "bias": None, "n": 0}
+
+    return {
+        "n_days": n_days,
+        "metrics": metrics,
+        "chart_df": pd.DataFrame(chart_rows),
+    }
 
 
 # ─── Performance & Evaluation Helpers ──────────────────────────────────────────

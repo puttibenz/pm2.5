@@ -18,6 +18,7 @@ try:
         render_alert_section,
         render_province_overview,
         render_simple_air_summary,
+        render_simple_thai_ground_truth_card,
         summarize_nearby_hotspots,
     )
     from app.ui.charts import (
@@ -53,6 +54,7 @@ except ImportError:  # pragma: no cover
         render_alert_section,
         render_province_overview,
         render_simple_air_summary,
+        render_simple_thai_ground_truth_card,
         summarize_nearby_hotspots,
     )
     from ui.charts import (
@@ -105,6 +107,7 @@ __all__ = [
     "render_pcd_pill_html",
     "render_province_overview",
     "render_simple_air_summary",
+    "render_simple_thai_ground_truth_card",
     "risk_tier_badge",
     "st",
     "summarize_nearby_hotspots",
