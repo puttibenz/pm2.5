@@ -1,10 +1,10 @@
 {
   "schema_version": 1,
-  "status": "error",
-  "source": null,
+  "status": "ok",
+  "source": "VIIRS_NOAA20_NRT",
   "primary_source": "VIIRS_NOAA20_NRT",
-  "fallback_used": true,
-  "rows": 0,
-  "error": "VIIRS_NOAA20_NRT: HTTPSConnectionPool(host='firms.modaps.eosdis.nasa.gov', port=443): Max retries exceeded with url: /api/area/csv/***/VIIRS_NOAA20_NRT/92.0,13.0,106.0,26.0/5 (Caused by NewConnectionError(\"HTTPSConnection(host='firms.modaps.eosdis.nasa.gov', port=443): Failed to establish a new connection: [Errno 101] Network is unreachable\")) | VIIRS_NOAA21_NRT: HTTPSConnectionPool(host='firms.modaps.eosdis.nasa.gov', port=443): Max retries exceeded with url: /api/area/csv/***/VIIRS_NOAA21_NRT/92.0,13.0,106.0,26.0/5 (Caused by NewConnectionError(\"HTTPSConnection(host='firms.modaps.eosdis.nasa.gov', port=443): Failed to establish a new connection: [Errno 101] Network is unreachable\"))",
-  "updated_at_utc": "2026-12-22T06:40:28.621556+00:00"
+  "fallback_used": false,
+  "rows": 3632,
+  "error": null,
+  "updated_at_utc": "2026-12-24T17:20:28.289132+00:00"
 }
