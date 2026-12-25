@@ -313,6 +313,9 @@ def test_daily_fetch_workflow_enforces_causal_order() -> None:
     assert "17 10 * * *" in content, "daily_fetch.yml cron must run at 17:17 ICT (10:17 UTC)"
     assert "force_notify" in content, "daily_fetch.yml must expose workflow_dispatch force_notify input"
     assert "predictions/.notify_state.json" in content, "daily_fetch.yml must cache notify dedup state"
+    assert "actions/checkout@v7" in content, "daily_fetch.yml must use Node 24 actions/checkout@v7"
+    assert "actions/setup-python@v7" in content, "daily_fetch.yml must use Node 24 actions/setup-python@v7"
+    assert "if: failure()" in content, "daily_fetch.yml must define an if: failure() admin alert step"
 
     ordered_commands = [
         "python app/fetch_daily.py",
@@ -321,9 +324,10 @@ def test_daily_fetch_workflow_enforces_causal_order() -> None:
         "python app/sanity_check.py --check-freshness --require-probabilistic",
         "git add data/processed/ predictions/",
         "git push",
-        "actions/cache/restore@v4",
+        "actions/cache/restore@v6",
         "python app/notify.py --daily-summary",
-        "actions/cache/save@v4",
+        "actions/cache/save@v6",
+        "python app/notify.py --failure-alert --channel telegram",
     ]
     positions = [content.find(cmd) for cmd in ordered_commands]
     for cmd, pos in zip(ordered_commands, positions):

@@ -33,11 +33,11 @@ jobs:
     steps:
       # 1. โหลด code จาก repo
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       # 2. ติดตั้ง Python
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: "pip"
@@ -50,6 +50,7 @@ jobs:
       # 4. รัน fetch script (Weather 8d + AQ 7d + FIRMS 5d NOAA-20/21 failover พร้อม composite-key upsert)
       # MAP_KEY เก็บใน GitHub Secrets (Settings → Secrets → Actions)
       - name: Fetch daily data
+        id: fetch
         env:
           MAP_KEY: ${{ secrets.MAP_KEY }}
           FIRMS_SOURCE: ${{ vars.FIRMS_SOURCE }}
@@ -57,17 +58,21 @@ jobs:
 
       # 5. ประเมินผลพยากรณ์ที่ครบกำหนดและอัปเดต ACI state แบบ Causal ก่อนพยากรณ์รอบใหม่
       - name: Evaluate realized predictions & update ACI
+        id: evaluate
         run: python app/evaluate_daily.py
 
       # 6. รัน predict script (ใช้ ACI state ล่าสุด) และตรวจ sanity check + freshness
       - name: Run predictions
+        id: predict
         run: python app/predict.py
 
       - name: Sanity check predictions, SHAP & ACI
+        id: sanity
         run: python app/sanity_check.py --check-freshness --require-probabilistic
 
       # 7. Commit และ push ไฟล์ CSV และ aci_state.json กลับเข้า repo ก่อนส่งแจ้งเตือน
       - name: Commit updated data
+        id: commit
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
@@ -85,7 +90,7 @@ jobs:
         run: echo "TODAY_ICT=$(TZ=Asia/Bangkok date +%Y-%m-%d)" >> "$GITHUB_ENV"
 
       - name: Restore notification dedup state
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         continue-on-error: true
         with:
           path: predictions/.notify_state.json
@@ -111,8 +116,36 @@ jobs:
 
       - name: Save notification dedup state
         if: always() && hashFiles('predictions/.notify_state.json') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         continue-on-error: true
         with:
           path: predictions/.notify_state.json
           key: notify-state-${{ env.TODAY_ICT }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # 9. แจ้งเตือนแอดมินทาง Telegram ทันทีหากขั้นตอนหลักของ pipeline ล้มเหลว
+      - name: Notify admin on workflow failure
+        if: failure()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          OUTCOME_FETCH: ${{ steps.fetch.outcome }}
+          OUTCOME_EVALUATE: ${{ steps.evaluate.outcome }}
+          OUTCOME_PREDICT: ${{ steps.predict.outcome }}
+          OUTCOME_SANITY: ${{ steps.sanity.outcome }}
+          OUTCOME_COMMIT: ${{ steps.commit.outcome }}
+        run: |
+          FAILED_STEP="setup/dependencies"
+          if [ "$OUTCOME_FETCH" = "failure" ]; then
+            FAILED_STEP="fetch_daily.py (Fetch daily data)"
+          elif [ "$OUTCOME_EVALUATE" = "failure" ]; then
+            FAILED_STEP="evaluate_daily.py (Evaluate & update ACI)"
+          elif [ "$OUTCOME_PREDICT" = "failure" ]; then
+            FAILED_STEP="predict.py (Run predictions)"
+          elif [ "$OUTCOME_SANITY" = "failure" ]; then
+            FAILED_STEP="sanity_check.py (Sanity check)"
+          elif [ "$OUTCOME_COMMIT" = "failure" ]; then
+            FAILED_STEP="git commit/push (Commit updated data)"
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          python app/notify.py --failure-alert --channel telegram --failed-step "$FAILED_STEP" --run-url "$RUN_URL"

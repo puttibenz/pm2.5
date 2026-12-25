@@ -923,3 +923,80 @@ def test_notify_appends_firms_warning_only_on_error(
     assert msg_calm_err is not None and notify.FIRMS_DEGRADED_NOTE_TH in msg_calm_err
     assert msg_alert_err is not None and notify.FIRMS_DEGRADED_NOTE_TH in msg_alert_err
 
+
+def test_failure_alert_telegram_only_ignores_line_and_skips_csv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "admin_tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "admin_chat")
+    monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "line_tok")
+    monkeypatch.setenv("LINE_TO_ID", "U_PUBLIC")
+    monkeypatch.setattr(notify, "DEFAULT_DATA_PATH", tmp_path / "missing_dashboard.csv")
+
+    tg_calls: list[tuple[str, str, str]] = []
+    line_calls: list[str] = []
+
+    def fake_tg(msg: str, token: str, chat_id: str, **kwargs) -> bool:
+        tg_calls.append((msg, token, chat_id))
+        return True
+
+    def fake_line(msg: str, token: str, to_id: str | None = None, **kwargs) -> bool:
+        line_calls.append(msg)
+        return True
+
+    monkeypatch.setattr(notify, "send_telegram", fake_tg)
+    monkeypatch.setattr(notify, "send_line_messaging", fake_line)
+
+    run_url = "https://github.com/puttibenz/pm2.5/actions/runs/51393881802"
+    ok = notify.run_failure_alert(
+        failed_step="fetch_daily.py (Fetch daily data)",
+        run_url=run_url,
+        now_th=pd.Timestamp("2026-12-25 00:25:00"),
+    )
+    assert ok is True
+    assert len(tg_calls) == 1
+    assert line_calls == []
+    msg, tok, cid = tg_calls[0]
+    assert tok == "admin_tok" and cid == "admin_chat"
+    assert "fetch_daily.py (Fetch daily data)" in msg
+    assert run_url in msg
+    assert "2026-12-25 00:25 ICT" in msg
+
+    # Explicit channel="all" opts into LINE as well
+    ok_all = notify.run_failure_alert(
+        failed_step="predict.py (Run predictions)",
+        channel="all",
+        now_th=pd.Timestamp("2026-12-25 00:25:00"),
+    )
+    assert ok_all is True
+    assert len(tg_calls) == 2
+    assert len(line_calls) == 1
+
+
+def test_failure_alert_dry_run_and_missing_telegram(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_CHAT_ID", raising=False)
+    monkeypatch.setenv("LINE_CHANNEL_ACCESS_TOKEN", "line_tok")
+
+    posted: list[str] = []
+    monkeypatch.setattr(notify.requests, "post", lambda url, **kwargs: posted.append(url))
+
+    assert (
+        notify.run_failure_alert(
+            failed_step="sanity_check.py (Sanity check)",
+            run_url="https://github.com/puttibenz/pm2.5/actions/runs/1",
+            dry_run=True,
+        )
+        is True
+    )
+    out = capsys.readouterr().out
+    assert "[DRY RUN] Failure alert message:" in out
+    assert "sanity_check.py (Sanity check)" in out
+    assert posted == []
+
+    # Missing Telegram creds with default telegram-only channel returns False cleanly
+    assert notify.run_failure_alert(failed_step="fetch", dry_run=False) is False
+    assert posted == []
+

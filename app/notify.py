@@ -778,6 +778,82 @@ def run_notify(
     return all_ok
 
 
+def format_failure_alert_message(
+    *,
+    workflow_name: str = "Daily PM2.5 Data Fetch",
+    failed_step: str = "unknown",
+    run_url: str | None = None,
+    now_th: pd.Timestamp | None = None,
+) -> str:
+    """Format a concise Thai admin failure alert for GitHub Actions pipeline errors."""
+    now_ref = (
+        pd.Timestamp.now(tz=TIMEZONE).tz_localize(None)
+        if now_th is None
+        else (
+            now_th.tz_convert(TIMEZONE).tz_localize(None)
+            if now_th.tzinfo is not None
+            else pd.Timestamp(now_th)
+        )
+    )
+    ts_str = now_ref.strftime("%Y-%m-%d %H:%M ICT")
+    step_clean = (failed_step or "unknown").strip() or "unknown"
+    wf_clean = (workflow_name or "Daily PM2.5 Data Fetch").strip() or "Daily PM2.5 Data Fetch"
+    lines = [
+        f"❌ แจ้งเตือนระบบขัดข้อง: {wf_clean} [{ts_str}]",
+        "",
+        f"• ขั้นตอนที่ล้มเหลว: {step_clean}",
+        "• ผลกระทบ: ข้อมูลพยากรณ์และสถานะ ACI รอบนี้ยังไม่ได้รับการอัปเดต",
+    ]
+    if run_url and str(run_url).strip():
+        lines.append(f"• ตรวจสอบ Log: {str(run_url).strip()}")
+    return "\n".join(lines)
+
+
+def run_failure_alert(
+    *,
+    workflow_name: str = "Daily PM2.5 Data Fetch",
+    failed_step: str = "unknown",
+    run_url: str | None = None,
+    dry_run: bool = False,
+    channel: str = "telegram",
+    now_th: pd.Timestamp | None = None,
+) -> bool:
+    """Send an operational failure alert (Telegram-only by default, bypasses CSV & dedup)."""
+    msg = format_failure_alert_message(
+        workflow_name=workflow_name,
+        failed_step=failed_step,
+        run_url=run_url,
+        now_th=now_th,
+    )
+    if dry_run:
+        print("\n[DRY RUN] Failure alert message:\n" + "-" * 40)
+        print(msg)
+        print("-" * 40)
+        return True
+
+    telegram_token = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+    telegram_chat_id = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+    telegram_configured = bool(telegram_token and telegram_chat_id)
+
+    line_token = (os.getenv("LINE_CHANNEL_ACCESS_TOKEN") or "").strip()
+    line_to_id = (os.getenv("LINE_TO_ID") or "").strip() or None
+    line_configured = channel == "all" and bool(line_token)
+
+    if not telegram_configured and not line_configured:
+        print(
+            "  Info: No failure-alert credentials configured for "
+            f"channel='{channel}'; skipping."
+        )
+        return False
+
+    results: list[bool] = []
+    if telegram_configured:
+        results.append(send_telegram(msg, telegram_token, telegram_chat_id))
+    if line_configured:
+        results.append(send_line_messaging(msg, line_token, line_to_id))
+    return all(results)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description="Send PM2.5 24h early-warning notifications."
@@ -825,7 +901,48 @@ if __name__ == "__main__":
         action="store_true",
         help="Exit non-zero if no forecast rows exist in the next 24h window.",
     )
+    parser.add_argument(
+        "--failure-alert",
+        action="store_true",
+        help="Send an operational workflow failure alert (bypasses CSV loading and daily dedup).",
+    )
+    parser.add_argument(
+        "--failed-step",
+        type=str,
+        default="unknown",
+        help="Failed workflow step label included in --failure-alert messages.",
+    )
+    parser.add_argument(
+        "--workflow-name",
+        type=str,
+        default="Daily PM2.5 Data Fetch",
+        help="Workflow name included in --failure-alert messages.",
+    )
+    parser.add_argument(
+        "--run-url",
+        type=str,
+        default=None,
+        help="Direct GitHub Actions run URL included in --failure-alert messages.",
+    )
+    parser.add_argument(
+        "--channel",
+        choices=("telegram", "all"),
+        default="telegram",
+        help="Target channel for --failure-alert (defaults to admin-only 'telegram').",
+    )
     args = parser.parse_args()
+
+    if args.failure_alert:
+        print("\nSending operational failure alert...")
+        ok = run_failure_alert(
+            workflow_name=args.workflow_name,
+            failed_step=args.failed_step,
+            run_url=args.run_url,
+            dry_run=args.dry_run,
+            channel=args.channel,
+        )
+        print("Done.")
+        sys.exit(0 if ok else 1)
 
     print("\nChecking for provinces needing notification...")
     ok = run_notify(
