@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
+from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 import geopandas as gpd
@@ -28,6 +29,24 @@ DEFAULT_FIRMS_SOURCE = "VIIRS_NOAA20_NRT"
 FALLBACK_FIRMS_SOURCE = "VIIRS_NOAA21_NRT"
 FIRMS_STATUS_FILENAME = "firms_status.json"
 MAX_RETRY_AFTER_SECONDS = 30.0
+OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+OPEN_METEO_AQ_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
+OPEN_METEO_WEATHER_HOURLY_VARS = (
+    "temperature_2m",
+    "relative_humidity_2m",
+    "precipitation",
+    "surface_pressure",
+    "wind_speed_10m",
+    "wind_direction_10m",
+)
+OPEN_METEO_BATCH_TIMEOUT = 45
+OPEN_METEO_BATCH_RETRIES = 3
+OPEN_METEO_BATCH_BACKOFF = 3.0
+OPEN_METEO_SINGLE_TIMEOUT = 60
+OPEN_METEO_SINGLE_RETRIES = 4
+OPEN_METEO_SINGLE_BACKOFF = 3.0
+OPEN_METEO_PROVINCE_SLEEP = 0.5
+OPEN_METEO_RETRY_COOLDOWN = 10.0
 
 
 def _redact_secret(text: str, secret: str | None = None) -> str:
@@ -180,40 +199,97 @@ BANGKOK_TZ = ZoneInfo(TIMEZONE)
 # ══════════════════════════════════════════════════════════════
 # 1. Open Meteo — ดึงข้อมูลอุตุนิยมวิทยา (8 วันล่วงหน้า) + PM2.5 (7 วันล่วงหน้า)
 # ══════════════════════════════════════════════════════════════
-def fetch_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
-    """ดึงข้อมูลรายชั่วโมงย้อนหลัง 10 วัน + ล่วงหน้า 8 วัน (ครอบคลุม horizon_h = 168 ครบถ้วน)"""
+def _normalize_open_meteo_batch_payload(
+    payload: object, expected_count: int
+) -> list[dict[str, Any]]:
+    """Normalize Open-Meteo multi-location JSON (single dict for N=1, list[dict] for N>1)."""
+    if expected_count == 1 and isinstance(payload, dict):
+        items: list[object] = [payload]
+    elif isinstance(payload, list):
+        items = payload
+    else:
+        raise ValueError(
+            f"Unexpected Open-Meteo batch payload type {type(payload).__name__} "
+            f"for {expected_count} locations"
+        )
+    if len(items) != expected_count:
+        raise ValueError(
+            f"Open-Meteo batch returned {len(items)} locations, expected {expected_count}"
+        )
+    normalized: list[dict[str, Any]] = []
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise ValueError(f"Open-Meteo batch item[{idx}] is not a JSON object")
+        hourly = item.get("hourly")
+        if not isinstance(hourly, dict):
+            raise ValueError(f"Open-Meteo batch item[{idx}] missing 'hourly' object")
+        normalized.append(item)
+    return normalized
 
-    url = "https://api.open-meteo.com/v1/forecast"
-    params = {
-        "latitude": lat,
-        "longitude": lon,
-        "hourly": ",".join([
-            "temperature_2m",
-            "relative_humidity_2m",
-            "precipitation",
-            "surface_pressure",
-            "wind_speed_10m",
-            "wind_direction_10m",
-        ]),
-        "past_days": 10,
-        "forecast_days": 8,
-        "timezone": "Asia/Bangkok",
-    }
 
-    r = _get_with_retry(url, params=params)
-    data = r.json()["hourly"]
-
-    df = pd.DataFrame(data)
+def _build_weather_df_from_hourly(hourly: dict[str, Any], province: str) -> pd.DataFrame:
+    missing = [k for k in ("time", *OPEN_METEO_WEATHER_HOURLY_VARS) if k not in hourly]
+    if missing:
+        raise ValueError(f"Open-Meteo weather payload for {province} missing keys: {missing}")
+    df = pd.DataFrame({k: hourly[k] for k in ("time", *OPEN_METEO_WEATHER_HOURLY_VARS)})
     df.rename(columns={"time": "Datetime"}, inplace=True)
     df["Datetime"] = pd.to_datetime(df["Datetime"])
     df["Province"] = province
     return df
 
 
-def fetch_pm25_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame:
+def _build_pm25_df_from_hourly(hourly: dict[str, Any], province: str) -> pd.DataFrame:
+    missing = [k for k in ("time", "pm2_5") if k not in hourly]
+    if missing:
+        raise ValueError(f"Open-Meteo air-quality payload for {province} missing keys: {missing}")
+    df = pd.DataFrame({"Datetime": hourly["time"], "PM25": hourly["pm2_5"]})
+    df["Datetime"] = pd.to_datetime(df["Datetime"])
+    df["Province"] = province
+    return df
+
+
+def fetch_open_meteo(
+    province: str,
+    lat: float,
+    lon: float,
+    *,
+    timeout: int = OPEN_METEO_SINGLE_TIMEOUT,
+    retries: int = OPEN_METEO_SINGLE_RETRIES,
+    backoff: float = OPEN_METEO_SINGLE_BACKOFF,
+) -> pd.DataFrame:
+    """ดึงข้อมูลรายชั่วโมงย้อนหลัง 10 วัน + ล่วงหน้า 8 วัน (ครอบคลุม horizon_h = 168 ครบถ้วน)"""
+
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "hourly": ",".join(OPEN_METEO_WEATHER_HOURLY_VARS),
+        "past_days": 10,
+        "forecast_days": 8,
+        "timezone": "Asia/Bangkok",
+    }
+
+    r = _get_with_retry(
+        OPEN_METEO_FORECAST_URL,
+        params=params,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
+    data = r.json()["hourly"]
+    return _build_weather_df_from_hourly(data, province)
+
+
+def fetch_pm25_open_meteo(
+    province: str,
+    lat: float,
+    lon: float,
+    *,
+    timeout: int = OPEN_METEO_SINGLE_TIMEOUT,
+    retries: int = OPEN_METEO_SINGLE_RETRIES,
+    backoff: float = OPEN_METEO_SINGLE_BACKOFF,
+) -> pd.DataFrame:
     """ดึง PM2.5 จาก air quality endpoint (ย้อนหลัง 10 วัน + ล่วงหน้า 7 วัน — คงที่ตามข้อจำกัด AQ API)"""
 
-    url = "https://air-quality-api.open-meteo.com/v1/air-quality"
     params = {
         "latitude": lat,
         "longitude": lon,
@@ -223,33 +299,182 @@ def fetch_pm25_open_meteo(province: str, lat: float, lon: float) -> pd.DataFrame
         "timezone": "Asia/Bangkok",
     }
 
-    r = _get_with_retry(url, params=params)
+    r = _get_with_retry(
+        OPEN_METEO_AQ_URL,
+        params=params,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
     data = r.json()["hourly"]
-
-    df = pd.DataFrame({"Datetime": data["time"], "PM25": data["pm2_5"]})
-    df["Datetime"] = pd.to_datetime(df["Datetime"])
-    df["Province"] = province
-    return df
+    return _build_pm25_df_from_hourly(data, province)
 
 
-def fetch_all_meteo(allow_partial: bool = False) -> pd.DataFrame:
-    """รวบรวมข้อมูลทุกจังหวัด (จะ raise RuntimeError หากมีจังหวัดล้มเหลว เว้นแต่ allow_partial=True)"""
+def fetch_open_meteo_batch(
+    cities: dict[str, dict[str, float]] | None = None,
+    *,
+    timeout: int = OPEN_METEO_BATCH_TIMEOUT,
+    retries: int = OPEN_METEO_BATCH_RETRIES,
+    backoff: float = OPEN_METEO_BATCH_BACKOFF,
+) -> dict[str, pd.DataFrame]:
+    """Fetch hourly weather (past 10d + forecast 8d) for all cities in a single batch HTTP call."""
+    resolved = cities if cities is not None else NORTHERN_CITIES
+    provinces = list(resolved.keys())
+    if not provinces:
+        return {}
+    params = {
+        "latitude": ",".join(str(resolved[p]["lat"]) for p in provinces),
+        "longitude": ",".join(str(resolved[p]["lon"]) for p in provinces),
+        "hourly": ",".join(OPEN_METEO_WEATHER_HOURLY_VARS),
+        "past_days": 10,
+        "forecast_days": 8,
+        "timezone": "Asia/Bangkok",
+    }
+    r = _get_with_retry(
+        OPEN_METEO_FORECAST_URL,
+        params=params,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
+    items = _normalize_open_meteo_batch_payload(r.json(), expected_count=len(provinces))
+    return {
+        prov: _build_weather_df_from_hourly(item["hourly"], prov)
+        for prov, item in zip(provinces, items)
+    }
+
+
+def fetch_pm25_open_meteo_batch(
+    cities: dict[str, dict[str, float]] | None = None,
+    *,
+    timeout: int = OPEN_METEO_BATCH_TIMEOUT,
+    retries: int = OPEN_METEO_BATCH_RETRIES,
+    backoff: float = OPEN_METEO_BATCH_BACKOFF,
+) -> dict[str, pd.DataFrame]:
+    """Fetch hourly PM2.5 (past 10d + forecast 7d) for all cities in a single batch HTTP call."""
+    resolved = cities if cities is not None else NORTHERN_CITIES
+    provinces = list(resolved.keys())
+    if not provinces:
+        return {}
+    params = {
+        "latitude": ",".join(str(resolved[p]["lat"]) for p in provinces),
+        "longitude": ",".join(str(resolved[p]["lon"]) for p in provinces),
+        "hourly": "pm2_5",
+        "past_days": 10,
+        "forecast_days": 7,
+        "timezone": "Asia/Bangkok",
+    }
+    r = _get_with_retry(
+        OPEN_METEO_AQ_URL,
+        params=params,
+        timeout=timeout,
+        retries=retries,
+        backoff=backoff,
+    )
+    items = _normalize_open_meteo_batch_payload(r.json(), expected_count=len(provinces))
+    return {
+        prov: _build_pm25_df_from_hourly(item["hourly"], prov)
+        for prov, item in zip(provinces, items)
+    }
+
+
+def _fetch_endpoint_all_provinces(
+    label: str,
+    cities: dict[str, dict[str, float]],
+    batch_fn: Callable[[dict[str, dict[str, float]]], dict[str, pd.DataFrame]],
+    single_fn: Callable[..., pd.DataFrame],
+    *,
+    use_batch: bool = True,
+) -> dict[str, pd.DataFrame]:
+    """Fetch one Open-Meteo endpoint with batch-first, per-province fallback, and cooldown retry."""
+    if use_batch:
+        t_batch = time.monotonic()
+        try:
+            batch_result = batch_fn(cities)
+            if set(batch_result.keys()) == set(cities.keys()):
+                print(
+                    f"  [batch] {label}: {len(batch_result)}/{len(cities)} provinces "
+                    f"in {time.monotonic() - t_batch:.1f}s"
+                )
+                return batch_result
+            missing = [p for p in cities if p not in batch_result]
+            print(
+                f"  [batch] {label}: incomplete ({len(batch_result)}/{len(cities)}, "
+                f"missing={', '.join(missing)}); falling back to per-province"
+            )
+        except Exception as exc:
+            print(
+                f"  [batch] {label} failed ({_redact_secret(str(exc))}); "
+                "falling back to per-province"
+            )
+
+    results: dict[str, pd.DataFrame] = {}
+    failed_pass1: list[str] = []
+    provinces = list(cities.keys())
+    for idx, province in enumerate(provinces):
+        coords = cities[province]
+        print(f"  Fetching {label}: {province}...")
+        try:
+            results[province] = single_fn(province, **coords)
+        except Exception as exc:
+            print(f"  ERROR {label} {province} (pass 1): {_redact_secret(str(exc))}")
+            failed_pass1.append(province)
+        if idx < len(provinces) - 1:
+            time.sleep(OPEN_METEO_PROVINCE_SLEEP)
+
+    if failed_pass1:
+        print(
+            f"  [retry pass 2] {label}: waiting {OPEN_METEO_RETRY_COOLDOWN:.0f}s "
+            f"before retrying {', '.join(failed_pass1)}..."
+        )
+        time.sleep(OPEN_METEO_RETRY_COOLDOWN)
+        for idx, province in enumerate(failed_pass1):
+            coords = cities[province]
+            print(f"  Retrying {label}: {province}...")
+            try:
+                results[province] = single_fn(province, **coords)
+                print(f"  [recovered] {label}: {province}")
+            except Exception as exc:
+                print(f"  ERROR {label} {province} (pass 2): {_redact_secret(str(exc))}")
+            if idx < len(failed_pass1) - 1:
+                time.sleep(OPEN_METEO_PROVINCE_SLEEP)
+
+    return results
+
+
+def fetch_all_meteo(allow_partial: bool = False, *, use_batch: bool = True) -> pd.DataFrame:
+    """รวบรวมข้อมูลทุกจังหวัด (Batch-first แยก endpoint + fallback รายจังหวัด + cooldown retry pass 2)"""
+    t0 = time.monotonic()
+    weather_by_prov = _fetch_endpoint_all_provinces(
+        "weather",
+        NORTHERN_CITIES,
+        fetch_open_meteo_batch,
+        fetch_open_meteo,
+        use_batch=use_batch,
+    )
+    pm25_by_prov = _fetch_endpoint_all_provinces(
+        "air-quality",
+        NORTHERN_CITIES,
+        fetch_pm25_open_meteo_batch,
+        fetch_pm25_open_meteo,
+        use_batch=use_batch,
+    )
+
     meteo_frames = []
     failed = []
-
-    t0 = time.monotonic()
-    for province, coords in NORTHERN_CITIES.items():
-        print(f"  Fetching meteo: {province}...")
-        try:
-            meteo = fetch_open_meteo(province, **coords)
-            pm25 = fetch_pm25_open_meteo(province, **coords)
-            combined = meteo.merge(pm25[["Datetime", "PM25", "Province"]],
-                                   on=["Datetime", "Province"], how="left")
-            meteo_frames.append(combined)
-            time.sleep(0.2)  # rate limit
-        except Exception as e:
-            print(f"  ERROR {province}: {_redact_secret(str(e))}")
+    for province in NORTHERN_CITIES:
+        meteo = weather_by_prov.get(province)
+        pm25 = pm25_by_prov.get(province)
+        if meteo is None or pm25 is None:
             failed.append(province)
+            continue
+        combined = meteo.merge(
+            pm25[["Datetime", "PM25", "Province"]],
+            on=["Datetime", "Province"],
+            how="left",
+        )
+        meteo_frames.append(combined)
+
     print(f"  Open-Meteo completed in {time.monotonic() - t0:.1f}s")
 
     if not meteo_frames:
@@ -333,6 +558,11 @@ def fetch_firms(
     mask = df["confidence"] != "l"
     if "type" in df.columns:
         mask = mask & (df["type"] == 0)
+    elif resolved_source.upper().endswith("_NRT"):
+        print(
+            f"  Info: 'type' column omitted by FIRMS NRT feed ({resolved_source}); "
+            "confidence filter applied"
+        )
     else:
         print("  WARNING: 'type' column missing from FIRMS response, skipping type filter")
     df = df[mask].copy()

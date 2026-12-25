@@ -256,9 +256,9 @@ def test_fetch_all_meteo_raises_on_partial_failure_unless_allowed(
     monkeypatch.setattr(fetch_daily, "fetch_pm25_open_meteo", fake_pm25)
 
     with pytest.raises(RuntimeError, match="Nan"):
-        fetch_daily.fetch_all_meteo(allow_partial=False)
+        fetch_daily.fetch_all_meteo(allow_partial=False, use_batch=False)
 
-    partial_df = fetch_daily.fetch_all_meteo(allow_partial=True)
+    partial_df = fetch_daily.fetch_all_meteo(allow_partial=True, use_batch=False)
     assert list(partial_df["Province"].unique()) == ["Chiang Mai"]
 
 
@@ -386,3 +386,176 @@ def test_requirements_pipeline_pins_match_requirements_txt() -> None:
     for pkg, spec in pipe_map.items():
         assert pkg in full_map, f"{pkg} missing from requirements.txt"
         assert spec == full_map[pkg], f"Version mismatch for {pkg}: {spec} != {full_map[pkg]}"
+
+
+def test_fetch_all_meteo_batch_success_and_single_city_dict(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, dict]] = []
+
+    def _weather_item(offset: float) -> dict:
+        return {
+            "hourly": {
+                "time": ["2026-12-25T00:00", "2026-12-25T01:00"],
+                "temperature_2m": [20.0 + offset, 21.0 + offset],
+                "relative_humidity_2m": [70.0, 68.0],
+                "precipitation": [0.0, 0.0],
+                "surface_pressure": [1010.0, 1009.5],
+                "wind_speed_10m": [3.0, 3.5],
+                "wind_direction_10m": [180.0, 190.0],
+            }
+        }
+
+    def _pm_item(base: float) -> dict:
+        return {
+            "hourly": {
+                "time": ["2026-12-25T00:00", "2026-12-25T01:00"],
+                "pm2_5": [base, base + 1.5],
+            }
+        }
+
+    # 1. Two-province batch returns list payloads -> exactly 2 HTTP calls total
+    monkeypatch.setattr(
+        fetch_daily,
+        "NORTHERN_CITIES",
+        {
+            "Chiang Mai": {"lat": 18.7883, "lon": 98.9853},
+            "Nan": {"lat": 18.7756, "lon": 100.7730},
+        },
+    )
+
+    def fake_get_two(url: str, params: dict | None = None, **kwargs):
+        calls.append((url, dict(params or {})))
+        if "air-quality" in url:
+            return _mock_response(200, json_data=[_pm_item(24.0), _pm_item(33.0)])
+        return _mock_response(200, json_data=[_weather_item(0.0), _weather_item(2.0)])
+
+    monkeypatch.setattr(fetch_daily, "_get_with_retry", fake_get_two)
+    df = fetch_daily.fetch_all_meteo(allow_partial=False, use_batch=True)
+    assert len(calls) == 2
+    assert calls[0][1]["forecast_days"] == 8
+    assert calls[1][1]["forecast_days"] == 7
+    assert list(df["Province"].unique()) == ["Chiang Mai", "Nan"]
+    assert len(df) == 4
+    nan_row0 = df[(df["Province"] == "Nan") & (df["Datetime"] == pd.Timestamp("2026-12-25 00:00:00"))].iloc[0]
+    assert float(nan_row0["temperature_2m"]) == pytest.approx(22.0)
+    assert float(nan_row0["PM25"]) == pytest.approx(33.0)
+
+    # 2. Single-province batch returns dict (not list) -> normalized cleanly
+    def fake_get_one(url: str, params: dict | None = None, **kwargs):
+        if "air-quality" in url:
+            return _mock_response(200, json_data=_pm_item(18.0))
+        return _mock_response(200, json_data=_weather_item(1.0))
+
+    monkeypatch.setattr(fetch_daily, "_get_with_retry", fake_get_one)
+    single_city = {"Chiang Mai": {"lat": 18.7883, "lon": 98.9853}}
+    w_one = fetch_daily.fetch_open_meteo_batch(single_city)
+    a_one = fetch_daily.fetch_pm25_open_meteo_batch(single_city)
+    assert list(w_one.keys()) == ["Chiang Mai"] and len(w_one["Chiang Mai"]) == 2
+    assert list(a_one.keys()) == ["Chiang Mai"] and float(a_one["Chiang Mai"]["PM25"].iloc[0]) == pytest.approx(18.0)
+
+
+def test_fetch_all_meteo_batch_fallback_is_decoupled_per_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fetch_daily.time, "sleep", lambda _: None)
+    monkeypatch.setattr(
+        fetch_daily,
+        "NORTHERN_CITIES",
+        {
+            "Chiang Mai": {"lat": 18.7883, "lon": 98.9853},
+            "Nan": {"lat": 18.7756, "lon": 100.7730},
+        },
+    )
+
+    events: list[str] = []
+
+    def fake_weather_batch(cities):
+        events.append("weather_batch")
+        return {
+            p: pd.DataFrame({"Datetime": [pd.Timestamp("2026-12-25 00:00:00")], "Province": [p], "temperature_2m": [25.0]})
+            for p in cities
+        }
+
+    def fake_weather_single(province: str, lat: float, lon: float):
+        events.append(f"weather_single:{province}")
+        raise AssertionError("Weather should not fall back when weather batch succeeded")
+
+    def fake_pm_batch(cities):
+        events.append("pm_batch")
+        raise requests.exceptions.ReadTimeout("Simulated AQ batch timeout")
+
+    def fake_pm_single(province: str, lat: float, lon: float):
+        events.append(f"pm_single:{province}")
+        return pd.DataFrame({"Datetime": [pd.Timestamp("2026-12-25 00:00:00")], "Province": [province], "PM25": [30.0]})
+
+    monkeypatch.setattr(fetch_daily, "fetch_open_meteo_batch", fake_weather_batch)
+    monkeypatch.setattr(fetch_daily, "fetch_open_meteo", fake_weather_single)
+    monkeypatch.setattr(fetch_daily, "fetch_pm25_open_meteo_batch", fake_pm_batch)
+    monkeypatch.setattr(fetch_daily, "fetch_pm25_open_meteo", fake_pm_single)
+
+    df = fetch_daily.fetch_all_meteo(allow_partial=False, use_batch=True)
+    assert len(df) == 2
+    assert set(df["Province"]) == {"Chiang Mai", "Nan"}
+    assert events == ["weather_batch", "pm_batch", "pm_single:Chiang Mai", "pm_single:Nan"]
+
+
+def test_fetch_all_meteo_cooldown_second_pass_recovers_nan(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+    monkeypatch.setattr(fetch_daily.time, "sleep", lambda s: sleeps.append(float(s)))
+    monkeypatch.setattr(
+        fetch_daily,
+        "NORTHERN_CITIES",
+        {
+            "Chiang Mai": {"lat": 18.7883, "lon": 98.9853},
+            "Nan": {"lat": 18.7756, "lon": 100.7730},
+        },
+    )
+
+    nan_attempts = {"weather": 0}
+
+    def fake_weather(province: str, lat: float, lon: float) -> pd.DataFrame:
+        if province == "Nan":
+            nan_attempts["weather"] += 1
+            if nan_attempts["weather"] == 1:
+                raise requests.exceptions.ReadTimeout("Transient pass-1 timeout")
+        return pd.DataFrame(
+            {"Datetime": [pd.Timestamp("2026-12-25 00:00:00")], "Province": [province], "temperature_2m": [24.0]}
+        )
+
+    def fake_pm25(province: str, lat: float, lon: float) -> pd.DataFrame:
+        return pd.DataFrame(
+            {"Datetime": [pd.Timestamp("2026-12-25 00:00:00")], "Province": [province], "PM25": [28.0]}
+        )
+
+    monkeypatch.setattr(fetch_daily, "fetch_open_meteo", fake_weather)
+    monkeypatch.setattr(fetch_daily, "fetch_pm25_open_meteo", fake_pm25)
+
+    df = fetch_daily.fetch_all_meteo(allow_partial=False, use_batch=False)
+    assert nan_attempts["weather"] == 2
+    assert set(df["Province"]) == {"Chiang Mai", "Nan"}
+    assert fetch_daily.OPEN_METEO_RETRY_COOLDOWN in sleeps
+
+
+def test_fetch_firms_nrt_missing_type_logs_info_not_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_no_type = "latitude,longitude,acq_date,frp,confidence\n18.80,98.95,2026-12-25,14.0,n\n18.81,98.96,2026-12-25,10.0,l\n"
+    monkeypatch.setattr(
+        fetch_daily,
+        "_get_with_retry",
+        lambda url, **kwargs: _mock_response(200, text=csv_no_type),
+    )
+
+    df_nrt = fetch_daily.fetch_firms(days_back=5, api_key="KEY1", source="VIIRS_NOAA20_NRT")
+    out_nrt = capsys.readouterr().out
+    assert len(df_nrt) == 1
+    assert "Info: 'type' column omitted by FIRMS NRT feed" in out_nrt
+    assert "WARNING:" not in out_nrt
+
+    df_sp = fetch_daily.fetch_firms(days_back=5, api_key="KEY1", source="VIIRS_NOAA20_SP")
+    out_sp = capsys.readouterr().out
+    assert len(df_sp) == 1
+    assert "WARNING: 'type' column missing from FIRMS response" in out_sp
