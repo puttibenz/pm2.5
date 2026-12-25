@@ -1,4 +1,4 @@
-# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.3`)
+# 🌫️ PM2.5 Early Warning System — ภาคเหนือไทย (`v3.0.6`)
 
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://5t4stradfd2gjqkwszcvyr.streamlit.app/)
 
@@ -364,11 +364,20 @@ streamlit run app/main.py
 
 ---
 
-## 🆕 Changelog (`v3.0.4` → `v3.0.5` Thai Ground-Truth Cross-Check)
+## 🆕 Changelog (`v3.0.5` → `v3.0.6` Pipeline Ops Reliability & Alerting Hardening)
+
+- **Open-Meteo Batch-First + Per-Province Fallback (`app/fetch_daily.py`):** ลดจำนวน HTTP calls ต่อรอบจาก 16 ครั้ง (แยกทีละจังหวัดที่เคย timeout บน `Nan` วันที่ `22–23 ธ.ค. 2026`) เหลือ **2 batch calls** (`forecast` 8d + `air-quality` 7d สำหรับทั้ง 8 จังหวัด) พร้อม fallback อิสระแยก endpoint (`timeout=60s`, `retries=4`, `backoff=3s`, `0.5s` pacing) และรอบเก็บตก cooldown `10s`
+- **Admin Telegram Failure Alert (`app/notify.py`, `.github/workflows/daily_fetch.yml`):** เพิ่มโหมด `--failure-alert` (ส่งเฉพาะ Telegram แอดมินเป็นค่าเริ่มต้น ไม่โหลด CSV และไม่โดน SHA-256 dedup บล็อก) ผูกกับ `if: failure()` พร้อมระบุชื่อ step ที่พังและลิงก์ตรงไปยัง GitHub Actions run log
+- **GitHub Actions Node 24 & FIRMS NRT Log Hygiene:** อัปเกรด `actions/checkout@v7`, `actions/setup-python@v7` และ `actions/cache/{restore,save}@v6` ในทั้ง `daily_fetch.yml` และ `ci.yml` (เลิกพึ่ง Node 20 ที่ถูก deprecated) และปรับ log คอลัมน์ `type` ที่หายปกติในฟีด `_NRT` ของ NASA FIRMS จาก `WARNING:` เป็น `Info:`
+
+<details>
+<summary><b>ประวัติ v3.0.4 → v3.0.5 Thai Ground-Truth Cross-Check</b></summary>
 
 - **Thai Official Ground-Truth Ingestion (`app/thai_obs.py`):** เพิ่มการดึงข้อมูลอ้างอิงจาก **Air4Thai (กรมควบคุมมลพิษ — 22 สถานีภาคพื้นดินใน 8 จังหวัด)** และ **GISTDA PM2.5 (ดาวเทียมรายจังหวัด)** แบบ soft-fail แยกอิสระ (ไม่ทำให้ pipeline หลักล่ม) พร้อมตัวแก้ใบรับรอง **Strict TLS + RFC 5280 AIA** (ยึด Root CA จาก `certifi`, ไม่ปิด `verify`), จับคู่สถานีด้วย Point-in-Polygon (`northern_8_provinces.geojson`), กรองสถานีค้างเกิน `24 ชม.` และ fallback อัตโนมัติ, และแปลงรหัสจังหวัด `pv_idn` + เวลา ICT ของ GISTDA อย่างถูกต้อง
 - **Apples-to-Apples Validation & Sanity Gate (`app/evaluate_daily.py`, `app/sanity_check.py`):** เพิ่ม `evaluate_thai_validation()` เทียบค่าเฉลี่ย 24 ชม. ของพยากรณ์รอบก่อนหน้า (`predictions_7d.csv`) และ CAMS กับ Air4Thai (Primary/Median) และ GISTDA 24h (รวมทั้งเทียบ 1h กับ GISTDA 1h) บันทึกแยกใน `predictions/thai_validation_metrics.csv` โดยไม่แตะ `model_metrics.csv` และ `aci_state.json` พร้อมเพิ่มประตูตรวจ `thai_obs_status.json` (`--strict-thai-obs`) ใน `sanity_check.py`
 - **Dashboard Cross-Check & Data Provenance (`app/ui/`):** เพิ่มการ์ดเทียบสถานีจริง Air4Thai + รายสถานีแบบกดกางดูใน **Simple Mode**, เพิ่มส่วน **Thai Ground-Truth Cross-Check (Air4Thai & GISTDA)** พร้อมตารางเทียบ 8 จังหวัด, KPI/กราฟ MAE & Bias สะสม และรายชื่อ 22 สถานีใน **Expert Mode Tab 5**, พร้อมระบุชัดเจนว่าฐานข้อมูลหลักที่เทรนและพยากรณ์มาจากแบบจำลอง Open-Meteo (CAMS ~45 กม.)
+
+</details>
 
 <details>
 <summary><b>ประวัติ v3.0.2 → v3.0.3 Optional Polish</b></summary>

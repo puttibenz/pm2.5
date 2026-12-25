@@ -1,6 +1,6 @@
 # PROGRESS.md — Probabilistic PM2.5 Upgrade Tracker
 
-> Active Branch: `main` | Baseline Commit: `f041f3c` | Last Updated: `2026-12-22`
+> Active Branch: `main` | Baseline Commit: `f041f3c` | Last Updated: `2026-12-25`
 
 ---
 
@@ -52,6 +52,10 @@
 | D42 | `v3.0.5` Spatial Mapping, 24h Freshness & Dual CSV | Map Air4Thai stations via Point-in-Polygon against `northern_8_provinces.geojson` (excluding false positives like `86t` Phitsanulok), drop stale stations `>24h` with automatic nearest-fresh fallback (`58t` → `o64`), map GISTDA strictly via `pv_idn` + ICT timestamp fix, and persist both daily 8-province summary (`thai_observations.csv`, non-clobbering upsert) and 22-station snapshot (`air4thai_stations_latest.csv`) | 2026-12-22 |
 | D43 | `v3.0.5` Apples-to-Apples Ground-Truth Validation | Add decoupled `evaluate_thai_validation()` in `app/evaluate_daily.py` matching Air4Thai/GISTDA 24h averages against trailing 24h means (`>=18h`) of CAMS actuals and yesterday's `predictions_7d.csv` (before `predict.py` overwrites it) plus 1h GISTDA pairs; non-destructive upsert to `predictions/thai_validation_metrics.csv` | 2026-12-22 |
 | D44 | `v3.0.5` Dashboard Views, Sanity Gate & Provenance | Add theme-aware Air4Thai comparison card + station expander in Simple Mode (`tabs_simple.py`/`cards.py`), Block 4 Cross-Check (8-province table, accumulated MAE/Bias KPIs + `theme=None` chart, 22-station expander) in Expert Tab 5 (`tabs_expert.py`), `--strict-thai-obs` gate in `sanity_check.py`, and clarify CAMS proxy vs Thai ground truth in UI & `README.md` | 2026-12-22 |
+| D45 | `v3.0.6` Ops Reliability Scope | Bundle Open-Meteo batch/fallback + Telegram `if: failure()` workflow alert + Node 24 GitHub Actions bump (`daily_fetch.yml`, `ci.yml`) + FIRMS NRT `'type'` log polish; keep external cron-job.org trigger out of scope | 2026-12-25 |
+| D46 | `v3.0.6` Open-Meteo Batch-First & Fallback | Replace 16 sequential calls with 2 batch calls (`forecast` 8d + `air-quality` 7d) normalized for N=1 dict & N>1 list; decoupled per-endpoint fallback (`timeout=60s`, `retries=4`, `backoff=3.0s`, `0.5s` pacing) + `10s` cooldown retry pass 2 | 2026-12-25 |
+| D47 | `v3.0.6` Admin Telegram Failure Alert | Add `--failure-alert` CLI mode to `app/notify.py` defaulting to admin-only `--channel telegram` (bypasses CSV loading & SHA-256 dedup, reuses `send_telegram()` retry/redaction), wired via `if: failure()` + `continue-on-error: true` in `daily_fetch.yml` | 2026-12-25 |
+| D48 | `v3.0.6` Git Handoff Policy | Rebase local `main` onto `origin/main` (`59be180`) first, commit locally as modular Conventional Commits, pass all CI gates locally, and stop before `git push` | 2026-12-25 |
 
 ---
 
@@ -128,6 +132,12 @@
 - [x] **Phase 3 (`e8d6193`):** Integrated env-overridable cached Thai loaders + `summarize_thai_validation()` in `app/ui/data_loader.py`, WCAG AA Light/Dark Air4Thai card (with HTML escaping & all-stale fallback) + station expander in Simple Mode, Block 4 Thai Ground-Truth Cross-Check in Expert Tab 5 (`theme=None` Plotly chart), and verified via unit + `AppTest` in `tests/test_dashboard_theme.py`
 - [x] **Phase 4:** Synced `README.md` (explicit CAMS ~45 km proxy provenance + Air4Thai & GISTDA data sources) & `PROGRESS.md` (`D40`–`D44`) and verified all release gates
 
+### `v3.0.6` Pipeline Ops Reliability & Alerting Hardening (Zero Model Retrain)
+- [x] **Phase 1:** Upgraded `app/fetch_daily.py` to Open-Meteo Batch-First (2 calls for 8 provinces, N=1 dict & N>1 list normalizer) with decoupled per-endpoint fallback (`timeout=60s`, `retries=4`, `backoff=3.0s`, `0.5s` pacing) and `10s` cooldown retry pass 2; downgraded expected missing `type` column log on FIRMS `_NRT` feeds from `WARNING:` to `Info:`; expanded `tests/test_fetch_daily.py` (+4 tests)
+- [x] **Phase 2:** Added `--failure-alert` mode (`format_failure_alert_message`, `run_failure_alert`, Telegram-only default bypassing CSV & daily dedup) in `app/notify.py` and expanded `tests/test_notify.py` (+2 tests)
+- [x] **Phase 3:** Upgraded `actions/checkout@v7`, `actions/setup-python@v7`, and `actions/cache/{restore,save}@v6` (Node 24) in `daily_fetch.yml` & `ci.yml`, added step IDs + `if: failure()` Telegram admin alert step to `daily_fetch.yml`, and updated `tests/test_sanity_check_probabilistic.py` causal order & Node 24 assertions
+- [x] **Phase 4:** Synced `README.md` & `PROGRESS.md` (`D45`–`D48`), verified all release gates (154 tests across 14 suites, `ruff`, `mypy`, artifact size `11.31 MiB`, `sanity_check.py`, `notify.py` dry-runs, live Open-Meteo batch smoke test, zero prod mutation)
+
 ---
 
 ## 3. Verification Gates Tracker
@@ -140,8 +150,8 @@
 | Quantile Monotonicity & Non-Negativity | `0 <= ci90_lo <= ci50_lo <= p50 <= ci50_hi <= ci90_hi` | Enforced in `app/predict.py`, `app/sanity_check.py`, and Phase 1–6 pytest suites | All Gates Passed |
 | Zero Future Leakage (ACI + Split) | `target_datetime <= t_0`; `Cal 2024` 100% OOS | Verified in offline benchmark (`Test 2025`) + causal E2E `evaluate_daily -> predict -> sanity_check` + `daily_fetch.yml` order test | All Gates Passed |
 | Phase 3 Offline Ablation (`M4` vs `M0–M3`) | Beat `M0–M3` overall & burning (`p_holm < 0.05`) | `M4 Winkler_90=35.43` (`p_holm <= 0.0279` vs all overall; `<= 1.27e-5` burning); `79,063 B` JSON | All Gates Passed |
-| Full `pytest -v` Suite | 100% Pass | `v3.0.5` Final: `145 passed in 46.51s` across **all 13 test suites** (`aqi`, `benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `fetch_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `offline_scripts`, `sanity_check_probabilistic`, `thai_obs`, `train_quantile`) + `ruff check .` (`0` errors) + `mypy app src` (`0` issues, 27 files) | All Gates Passed |
-| Pipeline Sanity & Notify Dry-Run | Exit `0` | `python app/sanity_check.py --check-freshness --require-probabilistic` PASSED on `2026-12-20` live data (`aci_state: 40 states, total_updates=272`, `max_shap_diff=8.34e-07`, `horizons=8`); `python app/notify.py --dry-run --daily-summary` Exit `0` | All Gates Passed |
+| Full `pytest -v` Suite | 100% Pass | `v3.0.6` Final: `154 passed` across **all 14 test suites** (`aqi`, `benchmark_probabilistic`, `conformal_aci`, `dashboard_theme`, `evaluate_daily`, `fetch_daily`, `geo_and_sanity`, `model_and_predict`, `notify`, `offline_scripts`, `sanity_check_probabilistic`, `thai_obs`, `train_quantile`, `validate_cams_air4thai`) + `ruff check app src tests` (`0` errors) + `mypy app src` (`0` issues, 28 files) | All Gates Passed |
+| Pipeline Sanity & Notify Dry-Run | Exit `0` | `python app/sanity_check.py --check-freshness --require-probabilistic` PASSED on `2026-12-25` live data (`aci_state: 40 states, total_updates=472`, `firms_status: ok`, `thai_obs_status: ok`); `notify.py --dry-run --daily-summary` & `--failure-alert --dry-run` Exit `0` | All Gates Passed |
 
 ---
 
