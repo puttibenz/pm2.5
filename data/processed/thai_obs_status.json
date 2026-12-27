@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "status": "ok",
-  "obs_date": "2026-12-26",
-  "updated_at_utc": "2026-12-26T16:29:22.550604+00:00",
+  "status": "partial",
+  "obs_date": "2026-12-28",
+  "updated_at_utc": "2026-12-27T17:00:17.759733+00:00",
   "max_stale_hours": 24.0,
   "air4thai": {
     "status": "ok",
@@ -13,8 +13,8 @@
     "error": null
   },
   "gistda": {
-    "status": "ok",
-    "provinces_matched": 8,
-    "error": null
+    "status": "error",
+    "provinces_matched": 0,
+    "error": "HTTPError: 503 Server Error: Service Unavailable for url: https://pm25.gistda.or.th/rest/getPm25byProvince"
   }
 }
