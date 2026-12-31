@@ -4,7 +4,7 @@
   "source": "VIIRS_NOAA20_NRT",
   "primary_source": "VIIRS_NOAA20_NRT",
   "fallback_used": false,
-  "rows": 6318,
+  "rows": 5763,
   "error": null,
-  "updated_at_utc": "2026-12-30T22:20:34.188088+00:00"
+  "updated_at_utc": "2026-12-31T17:57:28.632670+00:00"
 }
